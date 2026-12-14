@@ -238,6 +238,10 @@ impl UserRepository for RemoteAccountRepo {
         self.get(&format!("/internal/users/by-device?device_id={}", urlencoding(device_id))).await
     }
 
+    async fn find_username_user(&self, username: &str) -> RepoResult<Option<UserRecord>> {
+        self.get(&format!("/internal/users/by-username?username={}", urlencoding(username))).await
+    }
+
     async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord> {
         self.post("/internal/users/update-identity", serde_json::json!({ "user": user }), 0).await
     }

@@ -351,6 +351,25 @@ impl UserRepository for PostgresRepo {
         }))
     }
 
+    async fn find_username_user(&self, username: &str) -> RepoResult<Option<UserRecord>> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users \
+             WHERE lower(username) = lower($1)",
+        ).bind(username).fetch_optional(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|row| UserRecord {
+            id: row.get("id"), display_name: row.get("display_name"),
+            username: row.try_get("username").ok().flatten(),
+            google_sub: row.try_get("google_sub").ok().flatten(),
+            avatar_id: row.try_get("avatar_id").unwrap_or(1),
+            created_at: row.get("created_at"),
+            username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+        }))
+    }
+
     async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord> {
         sqlx::query(
             "UPDATE users SET display_name = $2, username = $3, google_sub = $4, \

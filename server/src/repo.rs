@@ -112,6 +112,8 @@ pub trait UserRepository: Send + Sync {
     async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>>;
     async fn find_email_user(&self, email: &str) -> RepoResult<Option<UserRecord>>;
     async fn find_device_user(&self, device_id: &str) -> RepoResult<Option<UserRecord>>;
+    /// Referral code lookup: the code is the inviter's username.
+    async fn find_username_user(&self, username: &str) -> RepoResult<Option<UserRecord>>;
     /// Persists identity fields (username/google/email/device/
     /// display/avatar) of an existing user; used to attach a
     /// Google/email identity to the device account and to clear
@@ -414,6 +416,13 @@ impl UserRepository for InMemoryRepo {
     async fn find_device_user(&self, device_id: &str) -> RepoResult<Option<UserRecord>> {
         Ok(self.users.lock().expect("repo lock").values()
             .find(|u| u.device_id.as_deref() == Some(device_id)).cloned())
+    }
+
+    async fn find_username_user(&self, username: &str) -> RepoResult<Option<UserRecord>> {
+        Ok(self.users.lock().expect("repo lock").values()
+            .find(|u| u.username.as_deref()
+                .map(|n| n.eq_ignore_ascii_case(username)).unwrap_or(false))
+            .cloned())
     }
 
     async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord> {

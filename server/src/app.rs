@@ -371,6 +371,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/auth/username/check", get(check_username))
         .route("/wallet", get(wallet_balance))
         .route("/wallet/daily-reward", post(daily_reward))
+        .route("/wallet/referral", get(referral_info).post(referral_claim))
         .route("/wallet/rewarded-ad", post(rewarded_ad))
         .route("/ws", get(ws_upgrade))
         // Two-server account sync (docs/two-server-sync.md): the
@@ -386,6 +387,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/users/by-google", get(internal_find_google_user))
         .route("/internal/users/by-email", get(internal_find_email_user))
         .route("/internal/users/by-device", get(internal_find_device_user))
+        .route("/internal/users/by-username", get(internal_find_username_user))
         .route("/internal/users/update-identity", post(internal_update_identity))
         .route("/internal/rating/merge", post(internal_rating_merge))
         .route("/internal/users/{id}", get(internal_get_user))
@@ -605,6 +607,18 @@ async fn internal_find_device_user(
 ) -> Response {
     if let Err(r) = sync_authorized(&state, &headers) { return r; }
     internal_result(state.users.find_device_user(q.device_id.as_deref().unwrap_or("")).await)
+}
+
+#[derive(Deserialize)]
+struct InternalByUsernameQuery { username: Option<String> }
+
+async fn internal_find_username_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<InternalByUsernameQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.find_username_user(q.username.as_deref().unwrap_or("")).await)
 }
 
 #[derive(Deserialize)]
@@ -1016,6 +1030,173 @@ async fn daily_reward(
         Err(err) => {
             tracing::error!(%err, "daily reward credit failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "wallet failed").into_response()
+        }
+    }
+}
+
+/// Referral reward (owner 2026-12-15): invite friends with a
+/// shareable link; when a NEW friend installs and registers and
+/// enters the inviter's code (= username), the inviter gets
+/// ۵۰۰ شاهی. Server-side, once per invited account ever:
+/// the invited account is marked in inventory and the credit
+/// reference is idempotent per invited account.
+const REFERRAL_REWARD_SHAHI: i64 = 500;
+const REFERRAL_NEW_ACCOUNT_WINDOW_SECS: i64 = 7 * 24 * 3600;
+const REFERRAL_CLAIMED_ITEM: &str = "referral_claimed";
+
+fn referral_error(status: StatusCode, error: &str, message_fa: &str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({ "error": error, "message_fa": message_fa })),
+    )
+        .into_response()
+}
+
+async fn referral_info(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let user = state.users.get_user(user_id).await.ok().flatten();
+    let code = user.and_then(|u| u.username);
+    let ledger = state.wallets.ledger(user_id).await.unwrap_or_default();
+    let invited = ledger.iter().filter(|e| e.reason == "referral").count();
+    let earned: i64 = ledger
+        .iter()
+        .filter(|e| e.reason == "referral")
+        .map(|e| e.delta_shahi)
+        .sum();
+    let claimed = state
+        .wallets
+        .inventory(user_id)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|i| i == REFERRAL_CLAIMED_ITEM);
+    Json(serde_json::json!({
+        "code": code,
+        "link": code.as_ref().map(|c| format!("https://bazi-hokmshah.ir/?ref={c}")),
+        "reward_shahi": REFERRAL_REWARD_SHAHI,
+        "invited_count": invited,
+        "earned_shahi": earned,
+        "already_claimed": claimed,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ReferralClaimRequest {
+    code: String,
+}
+
+async fn referral_claim(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ReferralClaimRequest>,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(code) = crate::auth::validate_username(&req.code) else {
+        return referral_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_code",
+            "کد دعوت درست نیست",
+        );
+    };
+    let Some(me) = state.users.get_user(user_id).await.ok().flatten() else {
+        return referral_error(StatusCode::UNAUTHORIZED, "unauthorized", "اول وارد شو");
+    };
+    if me.username.is_none() {
+        return referral_error(
+            StatusCode::BAD_REQUEST,
+            "needs_username",
+            "اول نام کاربری‌ات را برگزین، بعد کد دعوت را بزن",
+        );
+    }
+    // Only a freshly registered friend counts (owner: «دوست تازه
+    // ثبت‌نام کرد»); old accounts cannot farm each other.
+    if crate::repo::now_unix() - me.created_at > REFERRAL_NEW_ACCOUNT_WINDOW_SECS {
+        return referral_error(
+            StatusCode::BAD_REQUEST,
+            "not_new_account",
+            "کد دعوت فقط برای حساب تازه است",
+        );
+    }
+    let inventory = state.wallets.inventory(user_id).await.unwrap_or_default();
+    if inventory.iter().any(|i| i == REFERRAL_CLAIMED_ITEM) {
+        return referral_error(
+            StatusCode::CONFLICT,
+            "already_claimed",
+            "کد دعوت را پیش‌تر زده‌ای",
+        );
+    }
+    let Some(inviter) = state
+        .users
+        .find_username_user(&code)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return referral_error(
+            StatusCode::NOT_FOUND,
+            "code_not_found",
+            "این کد دعوت پیدا نشد",
+        );
+    };
+    let same_device = match (&me.device_id, &inviter.device_id) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    };
+    if inviter.id == user_id || same_device {
+        return referral_error(
+            StatusCode::BAD_REQUEST,
+            "self_referral",
+            "کد دعوت خودت را نمی‌توانی بزنی",
+        );
+    }
+    // Mark first (idempotent), then credit the inviter once per
+    // invited account (idempotent reference) — replays never pay
+    // twice.
+    if state
+        .wallets
+        .grant_item(user_id, REFERRAL_CLAIMED_ITEM)
+        .await
+        .is_err()
+    {
+        return referral_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "wallet_failed",
+            "نشد؛ دوباره بکوش",
+        );
+    }
+    let reference = format!("referral:{user_id}");
+    match state
+        .wallets
+        .credit(
+            inviter.id,
+            REFERRAL_REWARD_SHAHI,
+            "referral",
+            Some(&reference),
+        )
+        .await
+    {
+        Ok(_) => Json(serde_json::json!({
+            "claimed": true,
+            "reward_shahi": REFERRAL_REWARD_SHAHI,
+            "inviter": inviter.username,
+            "message_fa": "کد دعوت پذیرفته شد؛ پاداش به دعوت‌کننده رسید",
+        }))
+        .into_response(),
+        Err(err) => {
+            tracing::error!(%err, "referral credit failed");
+            referral_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "wallet_failed",
+                "نشد؛ دوباره بکوش",
+            )
         }
     }
 }
@@ -3020,6 +3201,56 @@ mod tests {
         ).await.unwrap();
         assert_eq!(again.id, device.id);
         assert_eq!(again.username.as_deref(), Some("mehran99"));
+    }
+
+#[tokio::test]
+    async fn referral_pays_inviter_500_once() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let state = AppState::with_account_repos(
+            ServerConfig::default(),
+            repo.clone(), repo.clone(), repo.clone(),
+            Arc::new(crate::repo::InMemoryPresence::new()),
+            repo.clone(), repo.clone(),
+        );
+        let inviter = state.users
+            .get_or_create_device_user("device-inviter-1", "inviter1").await.unwrap();
+        let inviter = state.users.set_username(inviter.id, "inviter1", 1).await.unwrap();
+        let friend = state.users
+            .get_or_create_device_user("device-friend-1", "friend1").await.unwrap();
+        let friend = state.users.set_username(friend.id, "friend1", 1).await.unwrap();
+        let headers_for = |user: &crate::repo::UserRecord| {
+            let token = issue_token(
+                &state.config.jwt_secret, user, state.config.jwt_ttl,
+            ).unwrap();
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "authorization",
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        };
+        // Self-referral is refused and pays nothing.
+        let resp = referral_claim(
+            State(state.clone()), headers_for(&inviter),
+            Json(ReferralClaimRequest { code: "inviter1".into() }),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.wallets.balance(inviter.id).await.unwrap(), 0);
+        // New friend registers with the code: inviter +500.
+        let resp = referral_claim(
+            State(state.clone()), headers_for(&friend),
+            Json(ReferralClaimRequest { code: "Inviter1".into() }),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.wallets.balance(inviter.id).await.unwrap(), 500);
+        // Replay / second code from the same friend pays nothing.
+        let resp = referral_claim(
+            State(state.clone()), headers_for(&friend),
+            Json(ReferralClaimRequest { code: "inviter1".into() }),
+        ).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(state.wallets.balance(inviter.id).await.unwrap(), 500);
+        assert_eq!(REFERRAL_REWARD_SHAHI, 500);
     }
 
     #[test]
