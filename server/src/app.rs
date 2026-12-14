@@ -51,6 +51,8 @@ pub struct AppState {
     user_limiter: RateLimiter,
     ip_limiter: RateLimiter,
     chat_limiter: RateLimiter,
+    /// Public lobby: one message (or invite) per user per 30s.
+    lobby_limiter: RateLimiter,
     supervisor_tx: mpsc::Sender<ActorEvent>,
 }
 
@@ -153,6 +155,7 @@ impl AppState {
             user_limiter: RateLimiter::new(config.user_rate.0, config.user_rate.1),
             ip_limiter: RateLimiter::new(config.ip_rate.0, config.ip_rate.1),
             chat_limiter: RateLimiter::new(config.chat_rate.0, config.chat_rate.1),
+            lobby_limiter: RateLimiter::new(1.0, 1.0 / 30.0),
             guest_auth: GuestProvider::new(users.clone()),
             email_codes: Mutex::new(HashMap::new()),
             config,
@@ -1614,6 +1617,9 @@ impl AppState {
                 self.send_friend_list(user_id);
                 Ok(())
             }
+            ClientMsg::LobbyInvite { game } => {
+                self.lobby_invite(user_id, display_name, tx, game).await
+            }
             ClientMsg::GameInvite { user_id: target } => {
                 self.game_invite(user_id, display_name, target)
             }
@@ -1706,10 +1712,10 @@ impl AppState {
         display_name: &str,
         text: String,
     ) -> Result<(), ProtocolError> {
-        if !self.chat_limiter.check(&user_id.to_string()) {
+        if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
                 "rate_limited",
-                "پیام‌ها زیاد است، کمی صبر کن",
+                format!("برای پیام بعدی {wait} ثانیه صبر کن"),
             ));
         }
         let text = crate::chat::sanitize_chat(&text)
@@ -1738,6 +1744,66 @@ impl AppState {
         .to_wire();
         for tx in targets {
             let _ = tx.try_send(wire.clone());
+        }
+        Ok(())
+    }
+
+    /// Creates a waiting room for the sender and invites everyone
+    /// in the public lobby to join it with one tap. Same 30s
+    /// cooldown as lobby messages, so invites cannot spam.
+    async fn lobby_invite(
+        self: &Arc<Self>,
+        user_id: Uuid,
+        display_name: &str,
+        tx: &mpsc::Sender<String>,
+        game: GameKind,
+    ) -> Result<(), ProtocolError> {
+        if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
+            return Err(ProtocolError::new(
+                "rate_limited",
+                format!("برای فراخوان بعدی {wait} ثانیه صبر کن"),
+            ));
+        }
+        self.create_room(user_id, display_name, tx, game, None, Some(true), None, None)
+            .await?;
+        let (code, targets) = {
+            let reg = self.registry.lock().expect("registry lock");
+            let (room_id, _) = reg
+                .user_seat
+                .get(&user_id)
+                .copied()
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            let code = reg
+                .rooms
+                .get(&room_id)
+                .and_then(|r| r.code.clone())
+                .ok_or_else(|| ProtocolError::new("no_room_code", "نشانه سرا ساخته نشد"))?;
+            let targets = reg
+                .lobby_members
+                .iter()
+                .filter(|id| **id != user_id)
+                .filter(|id| {
+                    !reg.lobby_muted
+                        .get(id)
+                        .map(|m| m.contains(&user_id))
+                        .unwrap_or(false)
+                })
+                .filter_map(|id| reg.online.get(id).map(|(_, t)| t.clone()))
+                .collect::<Vec<_>>();
+            (code, targets)
+        };
+        let wire = ServerMsg::LobbyInvite {
+            from: PublicUser {
+                user_id,
+                display_name: display_name.to_string(),
+                online: true,
+            },
+            code,
+            game,
+        }
+        .to_wire();
+        for t in targets {
+            let _ = t.try_send(wire.clone());
         }
         Ok(())
     }

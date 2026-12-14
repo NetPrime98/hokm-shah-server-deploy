@@ -252,6 +252,11 @@ pub enum ClientMsg {
     LobbyChat {
         text: String,
     },
+    /// Create a waiting room and invite everyone in the public
+    /// lobby to join it with one tap.
+    LobbyInvite {
+        game: GameKind,
+    },
     LobbyMute {
         user_id: Uuid,
         muted: bool,
@@ -404,6 +409,12 @@ pub enum ServerMsg {
         display_name: String,
         text: String,
     },
+    /// Public-lobby game invite: join `code` with one tap.
+    LobbyInvite {
+        from: PublicUser,
+        code: String,
+        game: GameKind,
+    },
     LobbyPresence {
         users: Vec<PublicUser>,
         /// Every connected user on the server (not only lobby members).
@@ -450,18 +461,18 @@ impl ServerMsg {
 #[derive(Debug, Clone)]
 pub struct ProtocolError {
     pub code: &'static str,
-    pub message_fa: &'static str,
+    pub message_fa: std::borrow::Cow<'static, str>,
 }
 
 impl ProtocolError {
-    pub fn new(code: &'static str, message_fa: &'static str) -> Self {
-        Self { code, message_fa }
+    pub fn new(code: &'static str, message_fa: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self { code, message_fa: message_fa.into() }
     }
     pub fn malformed() -> Self {
         Self::new("malformed_message", "پیام نامعتبر است")
     }
     pub fn to_server_msg(&self) -> ServerMsg {
-        ServerMsg::error(self.code, self.message_fa)
+        ServerMsg::error(self.code, &self.message_fa)
     }
 }
 

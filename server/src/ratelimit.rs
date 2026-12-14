@@ -54,6 +54,21 @@ impl RateLimiter {
         }
     }
 
+    /// Like `check`, but on refusal returns whole seconds to wait.
+    pub fn check_wait(&self, key: &str) -> Option<u64> {
+        let mut buckets = self.buckets.lock().expect("rate limiter lock");
+        let bucket = buckets
+            .entry(key.to_string())
+            .or_insert_with(|| TokenBucket::new(self.capacity, self.refill_per_sec));
+        if bucket.try_take(Instant::now()) {
+            None
+        } else if self.refill_per_sec > 0.0 {
+            Some(((1.0 - bucket.tokens) / self.refill_per_sec).ceil() as u64)
+        } else {
+            Some(0)
+        }
+    }
+
     /// Returns true if `key` may proceed.
     pub fn check(&self, key: &str) -> bool {
         let mut buckets = self.buckets.lock().expect("rate limiter lock");
