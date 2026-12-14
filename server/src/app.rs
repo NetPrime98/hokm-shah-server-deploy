@@ -279,7 +279,11 @@ impl AppState {
     ) -> Result<RoomSettings, ProtocolError> {
         let settings = RoomSettings {
             bot_fill: bot_fill.unwrap_or(true),
-            bot_fill_timeout_ms: bot_fill_timeout_ms.unwrap_or(15_000),
+            // Online bots fill empty seats quickly when no real
+            // player is waiting: cap the wait at 8s even for older
+            // app builds that ask for 15s. Bots have no account and
+            // never take Shahi (entry/prize logic is human-only).
+            bot_fill_timeout_ms: bot_fill_timeout_ms.unwrap_or(8_000).min(8_000),
             turn_timeout_ms: turn_timeout_ms
                 .unwrap_or(self.config.default_turn_timeout.as_millis() as u64),
         };
@@ -954,7 +958,7 @@ async fn email_request(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"رایانامه درست نیست"}))).into_response();
     };
     let (Some(host), Some(from)) = (state.config.smtp_host.clone(), state.config.smtp_from.clone()) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_not_configured","message_fa":"فرستادن نشانه به رایانامه هنوز روشن نشده؛ چون مهمان وارد شو"}))).into_response();
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_not_configured","message_fa":"ورود با رایانامه هنوز فعال نیست؛ با گوگل یا مهمان وارد شو"}))).into_response();
     };
     let now = crate::repo::now_unix();
     {
