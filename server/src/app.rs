@@ -26,7 +26,7 @@ use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -89,6 +89,66 @@ struct QueueEntry {
     tx: mpsc::Sender<String>,
     rules: RoomRules,
     settings: RoomSettings,
+    /// سطح بازیکن at queue time: quick-match seats only
+    /// same-level players together (owner 2026-12-14).
+    level: i64,
+}
+
+/// One replayable public-lobby item (chat or invite). Kept so a
+/// player who switches to another app and returns resyncs the
+/// messages sent while away instead of seeing a dead, empty chat.
+#[derive(Clone)]
+enum LobbyHistoryItem {
+    Chat {
+        id: u64,
+        user_id: Uuid,
+        display_name: String,
+        text: String,
+    },
+    Invite {
+        id: u64,
+        from: PublicUser,
+        code: String,
+        game: GameKind,
+    },
+}
+
+impl LobbyHistoryItem {
+    fn sender(&self) -> Uuid {
+        match self {
+            LobbyHistoryItem::Chat { user_id, .. } => *user_id,
+            LobbyHistoryItem::Invite { from, .. } => from.user_id,
+        }
+    }
+
+    fn to_wire(&self) -> String {
+        match self {
+            LobbyHistoryItem::Chat {
+                id,
+                user_id,
+                display_name,
+                text,
+            } => ServerMsg::LobbyChat {
+                id: *id,
+                user_id: *user_id,
+                display_name: display_name.clone(),
+                text: text.clone(),
+            }
+            .to_wire(),
+            LobbyHistoryItem::Invite {
+                id,
+                from,
+                code,
+                game,
+            } => ServerMsg::LobbyInvite {
+                id: *id,
+                from: from.clone(),
+                code: code.clone(),
+                game: *game,
+            }
+            .to_wire(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -105,6 +165,9 @@ struct Registry {
     /// Public lobby chat members + per-user mutes.
     lobby_members: HashSet<Uuid>,
     lobby_muted: HashMap<Uuid, HashSet<Uuid>>,
+    /// Last lobby items for reconnect resync (capped in push).
+    lobby_history: VecDeque<LobbyHistoryItem>,
+    lobby_next_id: u64,
     /// Pending friend requests (from, to) + accepted friendships
     /// (normalized pairs). Persisted in Postgres schema 0004; the
     /// in-memory registry is authoritative for this milestone.
@@ -307,6 +370,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/auth/username", post(set_username))
         .route("/auth/username/check", get(check_username))
         .route("/wallet", get(wallet_balance))
+        .route("/wallet/daily-reward", post(daily_reward))
         .route("/wallet/rewarded-ad", post(rewarded_ad))
         .route("/ws", get(ws_upgrade))
         // Two-server account sync (docs/two-server-sync.md): the
@@ -356,6 +420,7 @@ async fn leaderboard(
             "rank": index + 1,
             "display_name": name,
             "points": row.points,
+            "level": row.level(),
             "tier": row.tier_name(),
             "wins": row.wins,
             "losses": row.losses,
@@ -894,6 +959,65 @@ async fn wallet_balance(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     }
     let balance = state.wallets.balance(user_id).await.unwrap_or(0);
     Json(serde_json::json!({"balance_shahi": balance})).into_response()
+}
+
+/// Daily login reward: ۵۰ شاهی once per Tehran calendar day.
+/// The ledger reference makes it idempotent on the account primary,
+/// so reopening the app (or switching gameplay servers) can never
+/// grant it twice for the same day.
+const DAILY_REWARD_SHAHI: i64 = 50;
+
+fn tehran_day_key(unix_seconds: i64) -> String {
+    // Iran is UTC+03:30 year-round (no DST since 2023).
+    let days = (unix_seconds + 3 * 3600 + 30 * 60).div_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+async fn daily_reward(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let ledger = state.wallets.ledger(user_id).await.unwrap_or_default();
+    if ledger.is_empty() {
+        let _ = state.wallets.credit(user_id, 200, "starter", Some("starter")).await;
+    }
+    let day = tehran_day_key(crate::repo::now_unix());
+    let reference = format!("daily_reward:{day}");
+    let already_claimed = ledger
+        .iter()
+        .any(|e| e.reference.as_deref() == Some(reference.as_str()));
+    match state
+        .wallets
+        .credit(user_id, DAILY_REWARD_SHAHI, "daily_reward", Some(&reference))
+        .await
+    {
+        Ok(balance) => Json(serde_json::json!({
+            "balance_shahi": balance,
+            "reward_shahi": DAILY_REWARD_SHAHI,
+            "claimed": !already_claimed,
+            "already_claimed": already_claimed,
+            "day": day,
+        }))
+        .into_response(),
+        Err(err) => {
+            tracing::error!(%err, "daily reward credit failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "wallet failed").into_response()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1690,10 +1814,34 @@ impl AppState {
         }
     }
 
+    fn push_lobby_history(reg: &mut Registry, item: LobbyHistoryItem) {
+        reg.lobby_history.push_back(item);
+        while reg.lobby_history.len() > 50 {
+            reg.lobby_history.pop_front();
+        }
+    }
+
     fn lobby_join(&self, user_id: Uuid) {
-        {
+        let (history, target) = {
             let mut reg = self.registry.lock().expect("registry lock");
             reg.lobby_members.insert(user_id);
+            let muted = reg.lobby_muted.get(&user_id).cloned().unwrap_or_default();
+            let history: Vec<String> = reg
+                .lobby_history
+                .iter()
+                .filter(|item| !muted.contains(&item.sender()))
+                .map(|item| item.to_wire())
+                .collect();
+            let target = reg.online.get(&user_id).map(|(_, tx)| tx.clone());
+            (history, target)
+        };
+        // Resync: replay recent messages to the (re)joining user
+        // only. Clients dedupe by message id, so returning from
+        // another app shows what was missed without duplicates.
+        if let Some(tx) = target {
+            for wire in history {
+                let _ = tx.try_send(wire);
+            }
         }
         self.broadcast_lobby_presence();
     }
@@ -1720,12 +1868,24 @@ impl AppState {
         }
         let text = crate::chat::sanitize_chat(&text)
             .ok_or_else(|| ProtocolError::new("malformed_message", "پیام نامعتبر است"))?;
-        let targets = {
-            let reg = self.registry.lock().expect("registry lock");
+        let (id, targets) = {
+            let mut reg = self.registry.lock().expect("registry lock");
             if !reg.lobby_members.contains(&user_id) {
                 return Err(ProtocolError::new("not_in_lobby", "اول وارد چت عمومی شو"));
             }
-            reg.lobby_members
+            reg.lobby_next_id += 1;
+            let id = reg.lobby_next_id;
+            Self::push_lobby_history(
+                &mut reg,
+                LobbyHistoryItem::Chat {
+                    id,
+                    user_id,
+                    display_name: display_name.to_string(),
+                    text: text.clone(),
+                },
+            );
+            let targets = reg
+                .lobby_members
                 .iter()
                 .filter(|id| {
                     !reg.lobby_muted
@@ -1734,9 +1894,11 @@ impl AppState {
                         .unwrap_or(false)
                 })
                 .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (id, targets)
         };
         let wire = ServerMsg::LobbyChat {
+            id,
             user_id,
             display_name: display_name.to_string(),
             text,
@@ -1766,8 +1928,13 @@ impl AppState {
         }
         self.create_room(user_id, display_name, tx, game, None, Some(true), None, None)
             .await?;
-        let (code, targets) = {
-            let reg = self.registry.lock().expect("registry lock");
+        let from = PublicUser {
+            user_id,
+            display_name: display_name.to_string(),
+            online: true,
+        };
+        let (id, code, targets) = {
+            let mut reg = self.registry.lock().expect("registry lock");
             let (room_id, _) = reg
                 .user_seat
                 .get(&user_id)
@@ -1778,6 +1945,17 @@ impl AppState {
                 .get(&room_id)
                 .and_then(|r| r.code.clone())
                 .ok_or_else(|| ProtocolError::new("no_room_code", "نشانه سرا ساخته نشد"))?;
+            reg.lobby_next_id += 1;
+            let id = reg.lobby_next_id;
+            Self::push_lobby_history(
+                &mut reg,
+                LobbyHistoryItem::Invite {
+                    id,
+                    from: from.clone(),
+                    code: code.clone(),
+                    game,
+                },
+            );
             let targets = reg
                 .lobby_members
                 .iter()
@@ -1790,14 +1968,11 @@ impl AppState {
                 })
                 .filter_map(|id| reg.online.get(id).map(|(_, t)| t.clone()))
                 .collect::<Vec<_>>();
-            (code, targets)
+            (id, code, targets)
         };
         let wire = ServerMsg::LobbyInvite {
-            from: PublicUser {
-                user_id,
-                display_name: display_name.to_string(),
-                online: true,
-            },
+            id,
+            from,
             code,
             game,
         }
@@ -2111,27 +2286,33 @@ impl AppState {
         let player_count = rules.player_count();
         let key = (game, player_count);
         let settings = self.settings_from(Some(true), bot_fill_timeout_ms, turn_timeout_ms)?;
-        let (waiting, generation, timeout_ms) = {
+        // سطح بازیکن: same-level matchmaking (owner 2026-12-14).
+        let level = self
+            .ratings
+            .rating(user_id)
+            .await
+            .map(|r| r.level())
+            .unwrap_or_else(|_| crate::rating::level_for(crate::rating::START, 0));
+        let (waiting, timeout_ms) = {
             let mut reg = self.registry.lock().expect("registry lock");
             self.ensure_free(&reg, user_id)?;
-            let (waiting, timeout_ms) = {
-                let queue = reg.queues.entry(key).or_default();
-                queue.push(QueueEntry {
-                    user_id,
-                    display_name: display_name.to_string(),
-                    tx: tx.clone(),
-                    rules,
-                    settings,
-                });
-                (queue.len(), queue[0].settings.bot_fill_timeout_ms)
-            };
+            let timeout_ms = settings.bot_fill_timeout_ms;
+            let queue = reg.queues.entry(key).or_default();
+            queue.push(QueueEntry {
+                user_id,
+                display_name: display_name.to_string(),
+                tx: tx.clone(),
+                rules,
+                settings,
+                level,
+            });
+            // Waiting = same-level players only: other levels
+            // are never seated with this player.
+            let waiting = queue.iter().filter(|e| e.level == level).count();
             reg.queued_users.insert(user_id, key);
-            let generation = {
-                let g = reg.queue_generation.entry(key).or_insert(0);
-                *g += 1;
-                *g
-            };
-            (waiting, generation, timeout_ms)
+            let generation = reg.queue_generation.entry(key).or_insert(0);
+            *generation += 1;
+            (waiting, timeout_ms)
         };
         let _ = tx.try_send(
             ServerMsg::QueueState {
@@ -2142,40 +2323,93 @@ impl AppState {
             .to_wire(),
         );
         if waiting >= player_count as usize {
-            self.form_quick_match(game, player_count, false).await;
+            self.form_quick_match(game, player_count, false, None).await;
         } else {
-            // Bot-fill timer: if this queue generation is still waiting
-            // after the timeout, match with bots filling empty seats.
+            // Bot-fill timer per waiting player: after the
+            // timeout, seat the same-level players who are
+            // queued and fill the rest with bots — never pull
+            // in a different level to fill the table.
             let state = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
                 let still = {
                     let reg = state.registry.lock().expect("registry lock");
-                    reg.queue_generation.get(&key).copied() == Some(generation)
-                        && reg.queues.get(&key).is_some_and(|q| !q.is_empty())
+                    reg.queued_users.contains_key(&user_id)
                 };
                 if still {
-                    state.form_quick_match(game, player_count, true).await;
+                    state
+                        .form_quick_match(game, player_count, true, Some(user_id))
+                        .await;
                 }
             });
         }
         Ok(())
     }
 
-    /// Forms a quick-match room from the queue head. With `bot_fill`,
-    /// fewer than `player_count` humans is fine; otherwise exactly
-    /// `player_count` are taken.
-    async fn form_quick_match(self: &Arc<Self>, game: GameKind, player_count: u8, bot_fill: bool) {
+    /// Forms a quick-match room from same-level queued players
+    /// (owner 2026-12-14: «هر سطح کاربر با همان سطح رقابت کند»).
+    /// With `bot_fill`, fewer than `player_count` humans of that
+    /// level is fine (bots fill); otherwise a full same-level
+    /// group is required. `anchor` pins the level to that
+    /// player's (bot-fill timer); without it, the first level
+    /// group that can fill a table is seated.
+    async fn form_quick_match(
+        self: &Arc<Self>,
+        game: GameKind,
+        player_count: u8,
+        bot_fill: bool,
+        anchor: Option<Uuid>,
+    ) {
         let key = (game, player_count);
         let room_id = {
             let mut reg = self.registry.lock().expect("registry lock");
             let entries: Vec<QueueEntry> = {
                 let queue = reg.queues.entry(key).or_default();
-                if queue.is_empty() || (!bot_fill && queue.len() < player_count as usize) {
+                if queue.is_empty() {
                     return;
                 }
-                let take = queue.len().min(player_count as usize);
-                queue.drain(..take).collect()
+                let level = match anchor {
+                    Some(user_id) => match queue.iter().find(|e| e.user_id == user_id) {
+                        Some(entry) => entry.level,
+                        None => return,
+                    },
+                    None => {
+                        // First queued level with a full table.
+                        let mut found = None;
+                        for entry in queue.iter() {
+                            let count =
+                                queue.iter().filter(|e| e.level == entry.level).count();
+                            if count >= player_count as usize {
+                                found = Some(entry.level);
+                                break;
+                            }
+                        }
+                        match found {
+                            Some(level) => level,
+                            None => return,
+                        }
+                    }
+                };
+                let same_level = queue.iter().filter(|e| e.level == level).count();
+                if !bot_fill && same_level < player_count as usize {
+                    return;
+                }
+                // Take up to player_count same-level entries in
+                // queue order; other levels stay queued.
+                let mut taken: Vec<QueueEntry> = Vec::new();
+                let mut rest: Vec<QueueEntry> = Vec::new();
+                for entry in queue.drain(..) {
+                    if entry.level == level && taken.len() < player_count as usize {
+                        taken.push(entry);
+                    } else {
+                        rest.push(entry);
+                    }
+                }
+                *queue = rest;
+                if taken.is_empty() {
+                    return;
+                }
+                taken
             };
             for entry in &entries {
                 reg.queued_users.remove(&entry.user_id);
@@ -2786,6 +3020,15 @@ mod tests {
         ).await.unwrap();
         assert_eq!(again.id, device.id);
         assert_eq!(again.username.as_deref(), Some("mehran99"));
+    }
+
+    #[test]
+    fn daily_reward_day_uses_tehran_calendar() {
+        // 2026-12-14T20:29:59Z is 23:59:59 in Tehran;
+        // one second later the Tehran day rolls over.
+        assert_eq!(tehran_day_key(1_797_280_199), "2026-12-14");
+        assert_eq!(tehran_day_key(1_797_280_200), "2026-12-15");
+        assert_eq!(DAILY_REWARD_SHAHI, 50);
     }
 
     #[test]

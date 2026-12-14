@@ -405,12 +405,17 @@ pub enum ServerMsg {
     },
     ReportAck,
     LobbyChat {
+        /// Monotonic lobby message id: lets clients dedupe the
+        /// history replayed on reconnect (returning from another
+        /// app must resync, not duplicate).
+        id: u64,
         user_id: Uuid,
         display_name: String,
         text: String,
     },
     /// Public-lobby game invite: join `code` with one tap.
     LobbyInvite {
+        id: u64,
         from: PublicUser,
         code: String,
         game: GameKind,

@@ -45,6 +45,28 @@ impl RatingRecord {
     pub fn tier_name(&self) -> &'static str {
         tier_name(self.points)
     }
+
+    /// سطح (level) for matchmaking/display: wins/losses via
+    /// points, activity via finished matches.
+    pub fn level(&self) -> i64 {
+        level_for(self.points, self.wins + self.losses)
+    }
+}
+
+/// سطح بازیکن (player level, owner 2026-12-14: «هر سطح کاربر با
+/// همان سطح رقابت کند» + «برد/باخت و فعالیت بازی روی سطح اثر
+/// بگذارد، ولی هم‌سطح‌سازی عادلانه بماند»): skill (rating
+/// points from wins/losses) is the main driver — level 1 at the
+/// start points, +1 level per 100 points above start, cap 20.
+/// Activity adds a small capped bonus (+1 effective point per
+/// finished online match, max +50 = half a level), so an active
+/// player levels a little faster but can never be matched a
+/// whole level above their skill. Online quick-match only
+/// seats players of the same level together.
+pub fn level_for(points: i64, matches: i64) -> i64 {
+    let activity_bonus = matches.clamp(0, 50);
+    let effective = points + activity_bonus;
+    (1 + (effective - START).max(0) / 100).min(20)
 }
 
 pub fn tier_name(points: i64) -> &'static str {
@@ -114,6 +136,22 @@ mod tests {
         r.points = FLOOR + 1;
         apply(&mut r, 1000, false, 1);
         assert_eq!(r.points, FLOOR);
+    }
+
+    #[test]
+    fn levels() {
+        assert_eq!(level_for(500, 0), 1);
+        assert_eq!(level_for(1000, 0), 1);
+        assert_eq!(level_for(1099, 0), 1);
+        assert_eq!(level_for(1100, 0), 2);
+        assert_eq!(level_for(1800, 0), 9);
+        assert_eq!(level_for(99999, 0), 20);
+        // Activity: +1/match capped at +50 (half a level), so it
+        // can tip a borderline player up one level but never
+        // lifts a beginner into a stronger bracket alone.
+        assert_eq!(level_for(1060, 50), 2);
+        assert_eq!(level_for(1000, 10_000), 1);
+        assert_eq!(level_for(1049, 50), 1);
     }
 
     #[test]
