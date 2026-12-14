@@ -1,0 +1,975 @@
+//! Integration tests: real WebSocket clients against a real server.
+//! Full Hokm + Shelem + Haft va Chahar matches (incl. 2-player),
+//! quick-match bot fill, reconnect/resync,
+//! seq idempotency, illegal-action rejection, turn-timeout auto-play,
+//! and a hidden-card leakage scan over every outbound frame.
+
+use futures_util::{SinkExt, StreamExt};
+use hokm_engine::bot::{choose_action, choose_haft_va_chahar_action, choose_shelem_action};
+use hokm_engine::haft_va_chahar::{Action as HaftAction, Phase as HaftPhase};
+use hokm_engine::hokm::{Action as HokmAction, Phase as HokmPhase};
+use hokm_engine::projection::{
+    HaftVaChaharPlayerView, PlayerView, ShelemPlayerView, ShelemViewPhase, ViewPhase,
+};
+use hokm_engine::shelem::{Action as ShelemAction, Phase as ShelemPhase};
+use hokm_engine::{HaftVaChaharRuleSet, HokmRuleSet, Seat, ShelemRuleSet};
+use hokm_server::repo::{InMemoryPresence, InMemoryRepo};
+use hokm_server::{build_app, AppState, ServerConfig};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::Message;
+
+const FIXED_SEED: [u8; 32] = [42u8; 32];
+
+async fn spawn_server() -> (String, Arc<InMemoryRepo>) {
+    let repo = Arc::new(InMemoryRepo::new());
+    let config = ServerConfig {
+        jwt_secret: "test-secret".into(),
+        bot_delay: Duration::from_millis(5),
+        fixed_seed: Some(FIXED_SEED),
+        user_rate: (100_000.0, 100_000.0),
+        ip_rate: (100_000.0, 100_000.0),
+        ..Default::default()
+    };
+    let state = AppState::new(
+        config,
+        repo.clone(),
+        repo.clone(),
+        repo.clone(),
+        Arc::new(InMemoryPresence::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    (addr, repo)
+}
+
+async fn http(addr: &str, request: &str) -> (u16, Value) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).await.unwrap();
+    let status: u16 = buf
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = buf.split("\r\n\r\n").nth(1).unwrap_or("");
+    (status, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+async fn guest_login(addr: &str, name: &str) -> (String, String) {
+    let body = json!({"display_name": name}).to_string();
+    let request = format!(
+        "POST /auth/guest HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, value) = http(addr, &request).await;
+    assert_eq!(status, 200, "guest login failed: {value}");
+    (
+        value["user_id"].as_str().unwrap().to_string(),
+        value["token"].as_str().unwrap().to_string(),
+    )
+}
+
+struct Client {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    seq: u64,
+    raw: Vec<String>,
+    seat: Option<u8>,
+    last_state: Option<Value>,
+}
+
+impl Client {
+    async fn connect(addr: &str, token: &str) -> Self {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token={token}"))
+            .await
+            .expect("ws connect");
+        let mut client = Self {
+            ws,
+            seq: 0,
+            raw: Vec::new(),
+            seat: None,
+            last_state: None,
+        };
+        let welcome = client.recv().await;
+        assert_eq!(welcome["type"], "welcome");
+        client
+    }
+
+    async fn send(&mut self, value: Value) {
+        self.ws
+            .send(Message::Text(value.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    async fn recv(&mut self) -> Value {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(15), self.ws.next())
+                .await
+                .expect("recv timeout")
+                .expect("stream ended")
+                .expect("ws error");
+            if let Message::Text(text) = frame {
+                self.raw.push(text.to_string());
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["type"] == "state" {
+                    self.last_state = Some(value.clone());
+                }
+                if value["type"] == "room_state" || value["type"] == "state" {
+                    if let Some(seat) = value["your_seat"].as_u64() {
+                        self.seat = Some(seat as u8);
+                    }
+                }
+                return value;
+            }
+        }
+    }
+
+    async fn recv_until<F: Fn(&Value) -> bool>(&mut self, pred: F) -> Value {
+        loop {
+            let value = self.recv().await;
+            if pred(&value) {
+                return value;
+            }
+        }
+    }
+
+    async fn act(&mut self, intent: Value) -> u64 {
+        self.seq += 1;
+        let seq = self.seq;
+        self.send(json!({"v":1,"type":"action","seq":seq,"action":intent}))
+            .await;
+        seq
+    }
+}
+
+fn hokm_intent(action: HokmAction) -> Value {
+    match action {
+        HokmAction::ChooseTrump { suit, .. } => {
+            json!({"kind":"choose_trump","suit":serde_json::to_value(suit).unwrap()})
+        }
+        HokmAction::PlayCard { card, .. } => {
+            json!({"kind":"play_card","card":serde_json::to_value(card).unwrap()})
+        }
+    }
+}
+
+fn haft_intent(action: HaftAction) -> Value {
+    match action {
+        HaftAction::PlayCard { card, capture, .. } => json!({
+            "kind":"play_card",
+            "card":serde_json::to_value(card).unwrap(),
+            "capture":serde_json::to_value(capture).unwrap(),
+        }),
+    }
+}
+
+fn shelem_intent(action: ShelemAction) -> Value {
+    match action {
+        ShelemAction::Bid { amount, .. } => json!({"kind":"bid","amount":amount}),
+        ShelemAction::Pass { .. } => json!({"kind":"pass"}),
+        ShelemAction::Discard { cards, .. } => {
+            json!({"kind":"discard","cards":serde_json::to_value(cards).unwrap()})
+        }
+        ShelemAction::PlayCard { card, .. } => {
+            json!({"kind":"play_card","card":serde_json::to_value(card).unwrap()})
+        }
+    }
+}
+
+/// Plays a full match with the engine bot driving this client.
+/// Returns (final view, all raw frames received).
+async fn auto_play(mut client: Client, game: &str) -> (Value, Vec<String>) {
+    let mut pending: Option<u64> = None;
+    loop {
+        let msg = client.recv().await;
+        match msg["type"].as_str() {
+            Some("ack") => pending = None,
+            Some("error") => {
+                panic!("unexpected error during auto-play: {msg}");
+            }
+            Some("state") => {
+                let view = msg["view"].clone();
+                let phase = &view["phase"];
+                // Haft view has no phase; match end is `winner != null`.
+                let is_end = phase.get("MatchEnd").is_some()
+                    || (game == "haft" && !view["winner"].is_null());
+                if is_end {
+                    return (view, client.raw);
+                }
+                if pending.is_some() {
+                    continue;
+                }
+                let intent = if game == "haft" {
+                    let view: HaftVaChaharPlayerView = serde_json::from_value(view).unwrap();
+                    if view.turn == Some(view.seat) {
+                        choose_haft_va_chahar_action(&view).map(haft_intent)
+                    } else {
+                        None
+                    }
+                } else if game == "hokm" {
+                    let view: PlayerView = serde_json::from_value(view).unwrap();
+                    let my_turn = match &view.phase {
+                        ViewPhase::TrumpSelection => view.hakem == view.seat,
+                        ViewPhase::Playing { turn, .. } => *turn == view.seat,
+                        ViewPhase::MatchEnd { .. } => false,
+                    };
+                    if my_turn {
+                        choose_action(&view).map(hokm_intent)
+                    } else {
+                        None
+                    }
+                } else {
+                    let view: ShelemPlayerView = serde_json::from_value(view).unwrap();
+                    let my_turn = match &view.phase {
+                        ShelemViewPhase::Bidding { turn, .. } => *turn == view.seat,
+                        ShelemViewPhase::Discard { declarer, .. } => *declarer == view.seat,
+                        ShelemViewPhase::Playing { turn, .. } => *turn == view.seat,
+                        ShelemViewPhase::MatchEnd { .. } => false,
+                    };
+                    if my_turn {
+                        choose_shelem_action(&view).map(shelem_intent)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(intent) = intent {
+                    pending = Some(client.act(intent).await);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every card object in a state frame must be public or the receiver's
+/// own: own_hand, current/last trick, played-card history, or a public event card.
+fn assert_no_leakage(raw_frames: &[String]) {
+    let seed_hex: String = FIXED_SEED.iter().map(|b| format!("{b:02x}")).collect();
+    for frame in raw_frames {
+        assert!(!frame.contains(&seed_hex), "seed leaked in frame: {frame}");
+        assert!(!frame.contains("\"seed\""), "seed field leaked: {frame}");
+        let value: Value = serde_json::from_str(frame).unwrap();
+        if value["type"] != "state" {
+            continue;
+        }
+        let view = &value["view"];
+        let mut allowed: HashSet<String> = HashSet::new();
+        collect_cards(&view["own_hand"], &mut allowed);
+        collect_cards(&view["current_trick"], &mut allowed);
+        collect_cards(&view["last_trick"], &mut allowed);
+        // Cards already played in completed tricks are public history.
+        collect_cards(&view["played_cards"], &mut allowed);
+        // Haft va Chahar: face-up زمین + last play are public.
+        collect_cards(&view["table"], &mut allowed);
+        collect_cards(&view["last_play"], &mut allowed);
+        collect_cards(&value["events"], &mut allowed);
+        let mut present: HashSet<String> = HashSet::new();
+        collect_cards(&value, &mut present);
+        let leaked: Vec<_> = present.difference(&allowed).collect();
+        assert!(
+            leaked.is_empty(),
+            "hidden cards leaked {leaked:?} in {frame}"
+        );
+    }
+}
+
+fn collect_cards(value: &Value, out: &mut HashSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let (Some(suit), Some(rank)) = (map.get("suit"), map.get("rank")) {
+                if suit.is_string() && rank.is_string() {
+                    out.insert(format!(
+                        "{}-{}",
+                        suit.as_str().unwrap(),
+                        rank.as_str().unwrap()
+                    ));
+                }
+            }
+            for v in map.values() {
+                collect_cards(v, out);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                collect_cards(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn create_and_join(
+    addr: &str,
+    game: &str,
+    rules: Value,
+    turn_timeout_ms: u64,
+) -> (Client, Client) {
+    let (_, token1) = guest_login(addr, "مهران").await;
+    let (_, token2) = guest_login(addr, "سارا").await;
+    let mut c1 = Client::connect(addr, &token1).await;
+    let mut c2 = Client::connect(addr, &token2).await;
+    c1.send(json!({
+        "v":1,"type":"create_room","game":game,"rules":rules,
+        "bot_fill":true,"turn_timeout_ms":turn_timeout_ms,
+    }))
+    .await;
+    let room = c1.recv_until(|m| m["type"] == "room_state").await;
+    let code = room["code"].as_str().unwrap().to_string();
+    c2.send(json!({"v":1,"type":"join_room","code":code})).await;
+    c2.recv_until(|m| m["type"] == "room_state").await;
+    (c1, c2)
+}
+
+#[tokio::test]
+async fn health_login_and_bad_token() {
+    let (addr, _) = spawn_server().await;
+    let (status, value) = http(
+        &addr,
+        &format!("GET /health HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(value["status"], "ok");
+
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let _client = Client::connect(&addr, &token).await;
+    assert!(
+        tokio_tungstenite::connect_async(format!("ws://{addr}/ws?token=garbage"))
+            .await
+            .is_err(),
+        "bad token must be rejected"
+    );
+}
+
+#[tokio::test]
+async fn full_hokm_match_two_humans_two_bots() {
+    let (addr, repo) = spawn_server().await;
+    let rules = serde_json::to_value(HokmRuleSet {
+        match_target_points: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut c1, c2) = create_and_join(&addr, "hokm", rules, 30_000).await;
+    c1.send(json!({"v":1,"type":"start_room"})).await;
+
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(auto_play(c1, "hokm")),
+        tokio::spawn(auto_play(c2, "hokm")),
+    );
+    let (view1, raw1) = r1.unwrap();
+    let (view2, raw2) = r2.unwrap();
+    assert!(view1["phase"].get("MatchEnd").is_some());
+    assert!(view2["phase"].get("MatchEnd").is_some());
+    assert_no_leakage(&raw1);
+    assert_no_leakage(&raw2);
+
+    // The hakem's preview must not appear in a non-hakem's first state.
+    let (state, _) = hokm_engine::hokm::new_match(
+        HokmRuleSet {
+            match_target_points: 1,
+            ..Default::default()
+        },
+        FIXED_SEED,
+    )
+    .unwrap();
+    let preview = match state.phase() {
+        HokmPhase::TrumpSelection { preview, .. } => preview.clone(),
+        _ => unreachable!(),
+    };
+    for raw in [&raw1, &raw2] {
+        let first_state = raw
+            .iter()
+            .find(|f| f.contains("\"type\":\"state\""))
+            .expect("a state frame");
+        let value: Value = serde_json::from_str(first_state).unwrap();
+        let seat = value["your_seat"].as_u64().unwrap() as u8;
+        if Seat(seat) != state.hakem() {
+            for card in &preview {
+                let fragment = serde_json::to_value(card).unwrap().to_string();
+                assert!(
+                    !first_state.contains(&fragment),
+                    "hakem preview card {fragment} leaked to seat {seat}"
+                );
+            }
+        }
+    }
+
+    // Match record persisted (seed + action log, server-side only).
+    for _ in 0..50 {
+        if repo.match_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(repo.match_count(), 1);
+}
+
+#[tokio::test]
+async fn full_shelem_match_two_humans_two_bots() {
+    let (addr, repo) = spawn_server().await;
+    let rules = serde_json::to_value(ShelemRuleSet {
+        match_target_points: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut c1, c2) = create_and_join(&addr, "shelem", rules, 30_000).await;
+    c1.send(json!({"v":1,"type":"start_room"})).await;
+
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(auto_play(c1, "shelem")),
+        tokio::spawn(auto_play(c2, "shelem")),
+    );
+    let (view1, raw1) = r1.unwrap();
+    let (view2, raw2) = r2.unwrap();
+    assert!(view1["phase"].get("MatchEnd").is_some());
+    assert!(view2["phase"].get("MatchEnd").is_some());
+    assert_no_leakage(&raw1);
+    assert_no_leakage(&raw2);
+
+    // زمین/طاق (widow) cards must not appear in anyone's first state.
+    let (state, _) = shelem_new_match();
+    let widow = match state.phase() {
+        ShelemPhase::Bidding(b) => b.widow.clone(),
+        _ => unreachable!(),
+    };
+    for raw in [&raw1, &raw2] {
+        let first_state = raw
+            .iter()
+            .find(|f| f.contains("\"type\":\"state\""))
+            .expect("a state frame");
+        for card in &widow {
+            let fragment = serde_json::to_value(card).unwrap().to_string();
+            assert!(
+                !first_state.contains(&fragment),
+                "widow card {fragment} leaked"
+            );
+        }
+    }
+    for _ in 0..50 {
+        if repo.match_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(repo.match_count(), 1);
+}
+
+#[tokio::test]
+async fn full_haft_match_two_humans_two_bots() {
+    let (addr, repo) = spawn_server().await;
+    let rules = serde_json::to_value(HaftVaChaharRuleSet {
+        match_target_points: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut c1, c2) = create_and_join(&addr, "haft", rules, 30_000).await;
+    c1.send(json!({"v":1,"type":"start_room"})).await;
+
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(auto_play(c1, "haft")),
+        tokio::spawn(auto_play(c2, "haft")),
+    );
+    let (view1, raw1) = r1.unwrap();
+    let (view2, raw2) = r2.unwrap();
+    assert!(
+        !view1["winner"].is_null(),
+        "haft match must finish: {view1}"
+    );
+    assert!(!view2["winner"].is_null());
+    assert_eq!(view1["winner"], view2["winner"]);
+    assert_no_leakage(&raw1);
+    assert_no_leakage(&raw2);
+
+    // Other hands + undealt deck must not appear in anyone's first state.
+    let (state, _) = hokm_engine::haft_va_chahar::new_match(
+        HaftVaChaharRuleSet {
+            match_target_points: 1,
+            ..Default::default()
+        },
+        FIXED_SEED,
+    )
+    .unwrap();
+    let playing = match state.phase() {
+        HaftPhase::Playing(p) => p,
+        _ => unreachable!(),
+    };
+    for raw in [&raw1, &raw2] {
+        let first_state = raw
+            .iter()
+            .find(|f| f.contains("\"type\":\"state\""))
+            .expect("a state frame");
+        let value: Value = serde_json::from_str(first_state).unwrap();
+        assert_eq!(value["game"], "haft");
+        let seat = value["your_seat"].as_u64().unwrap() as usize;
+        let hidden = playing
+            .hands
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != seat)
+            .flat_map(|(_, hand)| hand.iter())
+            .chain(playing.deck.iter());
+        for card in hidden {
+            let fragment = serde_json::to_value(card).unwrap().to_string();
+            assert!(
+                !first_state.contains(&fragment),
+                "hidden haft card {fragment} leaked to seat {seat}"
+            );
+        }
+    }
+
+    for _ in 0..50 {
+        if repo.match_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(repo.match_count(), 1);
+}
+
+#[tokio::test]
+async fn haft_two_player_quick_match_seats_two_and_completes() {
+    let (addr, repo) = spawn_server().await;
+    let mut rules = serde_json::to_value(HaftVaChaharRuleSet {
+        match_target_points: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    rules["player_count"] = json!(2);
+    let (_, token1) = guest_login(&addr, "مهران").await;
+    let (_, token2) = guest_login(&addr, "سارا").await;
+    let mut c1 = Client::connect(&addr, &token1).await;
+    let mut c2 = Client::connect(&addr, &token2).await;
+    for client in [&mut c1, &mut c2] {
+        client
+            .send(json!({
+                "v":1,"type":"quick_match","game":"haft","rules":rules,
+                // Long bot-fill timeout: the match must form from the
+                // two humans alone, proving the queue seats 2.
+                "bot_fill_timeout_ms":60000,"turn_timeout_ms":30000,
+            }))
+            .await;
+    }
+    // First state (kept in raw/last_state by recv) shows exactly 2 seats.
+    let state1 = c1.recv_until(|m| m["type"] == "state").await;
+    assert_eq!(state1["game"], "haft");
+    let seats = state1["seats"].as_array().unwrap();
+    assert_eq!(seats.len(), 2, "2-player room must seat 2: {state1}");
+    assert!(seats.iter().all(|s| s["kind"] == "human"));
+    // Re-queue the consumed state for auto_play via last_state replay:
+    // auto_play only reads fresh frames, and the turn may be c1's with
+    // no new frame coming, so nudge with resync for both clients.
+    c1.send(json!({"v":1,"type":"resync"})).await;
+    c2.send(json!({"v":1,"type":"resync"})).await;
+
+    let (r1, r2) = tokio::join!(
+        tokio::spawn(auto_play(c1, "haft")),
+        tokio::spawn(auto_play(c2, "haft")),
+    );
+    let (view1, raw1) = r1.unwrap();
+    let (view2, raw2) = r2.unwrap();
+    assert!(!view1["winner"].is_null());
+    assert!(!view2["winner"].is_null());
+    assert_no_leakage(&raw1);
+    assert_no_leakage(&raw2);
+    for _ in 0..50 {
+        if repo.match_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(repo.match_count(), 1);
+}
+
+fn shelem_new_match() -> (hokm_engine::shelem::State, Vec<hokm_engine::shelem::Event>) {
+    hokm_engine::shelem::new_match(
+        ShelemRuleSet {
+            match_target_points: 1,
+            ..Default::default()
+        },
+        FIXED_SEED,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn quick_match_fills_with_bots_after_timeout() {
+    let (addr, _) = spawn_server().await;
+    let (_, token1) = guest_login(&addr, "مهران").await;
+    let (_, token2) = guest_login(&addr, "رضا").await;
+    let mut c1 = Client::connect(&addr, &token1).await;
+    let mut c2 = Client::connect(&addr, &token2).await;
+    for client in [&mut c1, &mut c2] {
+        client
+            .send(json!({
+                "v":1,"type":"quick_match","game":"hokm",
+                "bot_fill_timeout_ms":300,"turn_timeout_ms":30000,
+            }))
+            .await;
+    }
+    let state1 = c1.recv_until(|m| m["type"] == "state").await;
+    let state2 = c2.recv_until(|m| m["type"] == "state").await;
+    assert_eq!(state1["game"], "hokm");
+    assert_eq!(state2["game"], "hokm");
+    let kinds: Vec<&str> = state1["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 2);
+    assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 2);
+}
+
+#[tokio::test]
+async fn room_errors_and_already_in_room() {
+    let (addr, _) = spawn_server().await;
+    let (_, token1) = guest_login(&addr, "مهران").await;
+    let mut c1 = Client::connect(&addr, &token1).await;
+    c1.send(json!({"v":1,"type":"join_room","code":"ZZZZZZ"}))
+        .await;
+    let err = c1.recv_until(|m| m["type"] == "error").await;
+    assert_eq!(err["code"], "room_not_found");
+
+    c1.send(json!({"v":1,"type":"create_room","game":"hokm"}))
+        .await;
+    c1.recv_until(|m| m["type"] == "room_state").await;
+    c1.send(json!({"v":1,"type":"create_room","game":"shelem"}))
+        .await;
+    let err = c1.recv_until(|m| m["type"] == "error").await;
+    assert_eq!(err["code"], "already_in_room");
+
+    // Invalid rules are rejected before a room exists.
+    let (_, token2) = guest_login(&addr, "سارا").await;
+    let mut c2 = Client::connect(&addr, &token2).await;
+    let bad_rules = serde_json::to_value(HokmRuleSet {
+        kot_points: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    c2.send(json!({"v":1,"type":"create_room","game":"hokm","rules":bad_rules}))
+        .await;
+    let err = c2.recv_until(|m| m["type"] == "error").await;
+    assert_eq!(err["code"], "invalid_rules");
+}
+
+#[tokio::test]
+async fn host_leaves_waiting_room_notifies_members() {
+    let (addr, _) = spawn_server().await;
+    let (_, token1) = guest_login(&addr, "مهران").await;
+    let (_, token2) = guest_login(&addr, "سارا").await;
+    let mut c1 = Client::connect(&addr, &token1).await;
+    let mut c2 = Client::connect(&addr, &token2).await;
+    c1.send(json!({"v":1,"type":"create_room","game":"hokm"}))
+        .await;
+    let room = c1.recv_until(|m| m["type"] == "room_state").await;
+    let code = room["code"].as_str().unwrap().to_string();
+    c2.send(json!({"v":1,"type":"join_room","code":code})).await;
+    c2.recv_until(|m| m["type"] == "room_state").await;
+    // Host disconnects from the waiting room: the remaining member
+    // must be told the room closed, not left waiting forever.
+    drop(c1);
+    let err = c2
+        .recv_until(|m| m["type"] == "error" && m["code"] == "host_left")
+        .await;
+    assert_eq!(err["code"], "host_left");
+}
+
+#[tokio::test]
+async fn join_room_accepts_persian_digit_code() {
+    let (addr, _) = spawn_server().await;
+    let (_, token1) = guest_login(&addr, "مهران").await;
+    let (_, token2) = guest_login(&addr, "سارا").await;
+    let mut c1 = Client::connect(&addr, &token1).await;
+    let mut c2 = Client::connect(&addr, &token2).await;
+    c1.send(json!({"v":1,"type":"create_room","game":"hokm"}))
+        .await;
+    let room = c1.recv_until(|m| m["type"] == "room_state").await;
+    let code = room["code"].as_str().unwrap().to_string();
+    // Same code with its digits typed in Persian (۳/۹ …).
+    let persian: String = code
+        .chars()
+        .map(|c| match c {
+            '0'..='9' => char::from_u32('۰' as u32 + (c as u32 - '0' as u32)).unwrap(),
+            c => c,
+        })
+        .collect();
+    assert_ne!(persian, code);
+    c2.send(json!({"v":1,"type":"join_room","code":persian})).await;
+    let joined = c2.recv_until(|m| m["type"] == "room_state").await;
+    assert_eq!(joined["code"], code);
+}
+
+#[tokio::test]
+async fn illegal_action_duplicate_seq_and_reconnect_resync() {
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut client = Client::connect(&addr, &token).await;
+    let rules = serde_json::to_value(HokmRuleSet {
+        match_target_points: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    client
+        .send(json!({
+            "v":1,"type":"create_room","game":"hokm","rules":rules,
+            "bot_fill":true,"turn_timeout_ms":30000,
+        }))
+        .await;
+    client.recv_until(|m| m["type"] == "room_state").await;
+    client.send(json!({"v":1,"type":"start_room"})).await;
+    let state = client.recv_until(|m| m["type"] == "state").await;
+    let my_seat = state["your_seat"].as_u64().unwrap() as u8;
+
+    // Illegal: play a card we do not hold (or any card in trump phase).
+    let own: HashSet<String> = {
+        let mut set = HashSet::new();
+        collect_cards(&state["view"]["own_hand"], &mut set);
+        set
+    };
+    let foreign = hokm_engine::card::full_deck()
+        .into_iter()
+        .find(|c| {
+            !own.contains(&format!(
+                "{}-{}",
+                serde_json::to_value(c.suit).unwrap().as_str().unwrap(),
+                serde_json::to_value(c.rank).unwrap().as_str().unwrap()
+            ))
+        })
+        .unwrap();
+    client
+        .act(json!({"kind":"play_card","card":serde_json::to_value(foreign).unwrap()}))
+        .await;
+    let err = client.recv_until(|m| m["type"] == "error").await;
+    assert_eq!(err["code"], "illegal_action");
+
+    // Wait for my turn, act legally, then resend the same seq: duplicate.
+    // (Check the already-received state first: if I am حاکم, no new
+    // state arrives until I choose حکم.)
+    let mut acted_seq = None;
+    let mut acted_intent = None;
+    let mut last_state = client.last_state.take();
+    while acted_seq.is_none() {
+        let msg = match last_state.take() {
+            Some(msg) => msg,
+            None => client.recv().await,
+        };
+        if msg["type"] != "state" {
+            continue;
+        }
+        let view: PlayerView = serde_json::from_value(msg["view"].clone()).unwrap();
+        let my_turn = match &view.phase {
+            ViewPhase::TrumpSelection => view.hakem == view.seat,
+            ViewPhase::Playing { turn, .. } => *turn == view.seat,
+            ViewPhase::MatchEnd { .. } => panic!("match ended before my turn"),
+        };
+        if my_turn {
+            let intent = hokm_intent(choose_action(&view).unwrap());
+            acted_intent = Some(intent.clone());
+            acted_seq = Some(client.act(intent).await);
+        }
+    }
+    let seq = acted_seq.unwrap();
+    let ack = client
+        .recv_until(|m| m["type"] == "ack" && m["seq"].as_u64() == Some(seq))
+        .await;
+    assert_eq!(ack["duplicate"], false);
+    client
+        .send(json!({"v":1,"type":"action","seq":seq,"action":acted_intent.unwrap()}))
+        .await;
+    let ack = client
+        .recv_until(|m| m["type"] == "ack" && m["seq"].as_u64() == Some(seq))
+        .await;
+    assert_eq!(
+        ack["duplicate"], true,
+        "duplicate seq must be a no-op re-ack"
+    );
+
+    // Disconnect + reconnect with the same token: full resync, same seat.
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut client = Client::connect(&addr, &token).await;
+    let state = client.recv_until(|m| m["type"] == "state").await;
+    assert_eq!(state["your_seat"].as_u64().unwrap() as u8, my_seat);
+    assert_no_leakage(&client.raw);
+}
+
+#[tokio::test]
+async fn turn_timeout_auto_plays() {
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut client = Client::connect(&addr, &token).await;
+    client
+        .send(json!({
+            "v":1,"type":"create_room","game":"hokm",
+            "bot_fill":true,"turn_timeout_ms":300,
+        }))
+        .await;
+    client.recv_until(|m| m["type"] == "room_state").await;
+    client.send(json!({"v":1,"type":"start_room"})).await;
+
+    // Never act: the server must auto-play my seat on timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no auto-play observed"
+        );
+        let msg = client.recv().await;
+        if msg["type"] != "state" {
+            continue;
+        }
+        let my_seat = msg["your_seat"].as_u64().unwrap();
+        let events = msg["events"].as_array().cloned().unwrap_or_default();
+        let auto_played = events.iter().any(|e| {
+            (e.get("CardPlayed").is_some() || e.get("TrumpChosen").is_some())
+                && (e["CardPlayed"]["seat"].as_u64() == Some(my_seat)
+                    || e["TrumpChosen"]["seat"].as_u64() == Some(my_seat))
+        });
+        if auto_played {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn chat_relay_filter_quick_phrase_mute_report_and_rate_limit() {
+    let (addr, repo) = spawn_server().await;
+    let rules = serde_json::to_value(HokmRuleSet {
+        match_target_points: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut c1, mut c2) = create_and_join(&addr, "hokm", rules, 30_000).await;
+
+    // Free text relayed with profanity filtered, sender seat/name attached.
+    c1.send(json!({"v":1,"type":"chat","text":"سلام fuck یار"}))
+        .await;
+    let chat = c2.recv_until(|m| m["type"] == "chat").await;
+    assert_eq!(chat["seat"], 0);
+    assert_eq!(chat["display_name"], "مهران");
+    assert_eq!(chat["kind"], "text");
+    assert_eq!(chat["text"], "سلام *** یار");
+    assert_no_leakage(&c2.raw);
+
+    // Preset quick phrase relayed with canonical text.
+    c2.send(json!({"v":1,"type":"quick_chat","phrase_id":"kot"}))
+        .await;
+    let chat = c1
+        .recv_until(|m| m["type"] == "chat" && m["kind"] == "quick")
+        .await;
+    assert_eq!(chat["phrase_id"], "kot");
+    assert!(chat["text"].as_str().unwrap().contains("کوت"));
+
+    // Report stored via repository + acked.
+    c2.send(json!({"v":1,"type":"report","seat":0,"reason":"بددهنی"}))
+        .await;
+    c2.recv_until(|m| m["type"] == "report_ack").await;
+    assert_eq!(repo.report_count(), 1);
+
+    // In-match chat via table actor; mute suppresses relay to the muter.
+    c1.send(json!({"v":1,"type":"start_room"})).await;
+    c1.recv_until(|m| m["type"] == "state").await;
+    c2.recv_until(|m| m["type"] == "state").await;
+    c2.send(json!({"v":1,"type":"mute","seat":0,"muted":true}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    c1.send(json!({"v":1,"type":"chat","text":"این پیام نباید برسد"}))
+        .await;
+    // Sender still gets their own relay.
+    c1.recv_until(|m| m["type"] == "chat" && m["text"] == "این پیام نباید برسد")
+        .await;
+    // Muter does not: ping/pong acts as a barrier.
+    c2.send(json!({"v":1,"type":"ping"})).await;
+    loop {
+        let msg = c2.recv().await;
+        assert!(
+            !(msg["type"] == "chat" && msg["text"] == "این پیام نباید برسد"),
+            "muted chat was relayed"
+        );
+        if msg["type"] == "pong" {
+            break;
+        }
+    }
+
+    // Chat rate limit: burst beyond the bucket is rejected.
+    for i in 0..12 {
+        c1.send(json!({"v":1,"type":"chat","text":format!("پیام {i}")}))
+            .await;
+    }
+    let err = c1
+        .recv_until(|m| m["type"] == "error" && m["code"] == "rate_limited")
+        .await;
+    assert_eq!(err["code"], "rate_limited");
+}
+
+#[tokio::test]
+async fn lobby_chat_friends_and_invite() {
+    let (addr, _repo) = spawn_server().await;
+    let (id1, tok1) = guest_login(&addr, "علی").await;
+    let (id2, tok2) = guest_login(&addr, "رضا").await;
+    let mut c1 = Client::connect(&addr, &tok1).await;
+    let mut c2 = Client::connect(&addr, &tok2).await;
+    c1.send(json!({"v":1,"type":"lobby_join"})).await;
+    c2.send(json!({"v":1,"type":"lobby_join"})).await;
+    let presence = c1
+        .recv_until(|m| {
+            m["type"] == "lobby_presence"
+                && m["users"].as_array().map(|u| u.len()).unwrap_or(0) == 2
+        })
+        .await;
+    assert_eq!(presence["users"].as_array().unwrap().len(), 2);
+    // Online count covers every connected user, not only lobby members.
+    assert_eq!(presence["online_count"], 2);
+    // Filtered lobby chat reaches the other member.
+    c1.send(json!({"v":1,"type":"lobby_chat","text":"سلام fuck"}))
+        .await;
+    let msg = c2.recv_until(|m| m["type"] == "lobby_chat").await;
+    assert_eq!(msg["display_name"], "علی");
+    assert!(msg["text"].as_str().unwrap().contains("***"));
+    // Friend request -> accept -> both lists show each other online.
+    c1.send(json!({"v":1,"type":"friend_request","user_id":id2}))
+        .await;
+    let req = c2
+        .recv_until(|m| m["type"] == "friend_request_received")
+        .await;
+    assert_eq!(req["from"]["user_id"], id1.as_str());
+    c2.send(json!({"v":1,"type":"friend_accept","user_id":id1}))
+        .await;
+    let list = c1
+        .recv_until(|m| {
+            m["type"] == "friend_list" && m["friends"].as_array().map(|f| f.len()).unwrap_or(0) == 1
+        })
+        .await;
+    assert_eq!(list["friends"][0]["online"], true);
+    // Invite needs a waiting room code.
+    c1.send(json!({"v":1,"type":"create_room","game":"hokm"}))
+        .await;
+    let room = c1.recv_until(|m| m["type"] == "room_state").await;
+    let code = room["code"].as_str().unwrap().to_string();
+    c1.send(json!({"v":1,"type":"game_invite","user_id":id2}))
+        .await;
+    let invite = c2.recv_until(|m| m["type"] == "game_invite").await;
+    assert_eq!(invite["code"], code.as_str());
+    // Mute stops lobby messages for the muter.
+    c2.send(json!({"v":1,"type":"lobby_mute","user_id":id1,"muted":true}))
+        .await;
+    c2.send(json!({"v":1,"type":"lobby_report","user_id":id1,"reason":"spam"}))
+        .await;
+    let ack = c2.recv_until(|m| m["type"] == "report_ack").await;
+    assert_eq!(ack["type"], "report_ack");
+}

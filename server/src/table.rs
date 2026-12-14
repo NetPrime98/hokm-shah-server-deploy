@@ -1,0 +1,736 @@
+//! Table actor: one task per table owning the authoritative engine state.
+//!
+//! Intents are processed serially from an mpsc channel and validated
+//! through the engine reducer. After every transition each human seat
+//! receives only its own projection (`project` / `project_shelem` /
+//! `project_haft_va_chahar`) plus public events. Hidden cards and the
+//! seed never leave this module except into the server-side match
+//! record at match end.
+
+use crate::config::ServerConfig;
+use crate::protocol::{
+    GameKind, Intent, ProtocolError, RoomRules, RoomRulesKind, RoomSettings, SeatInfo, ServerMsg,
+};
+use crate::repo::{now_unix, MatchRecord};
+use hokm_engine::bot::{choose_action, choose_haft_va_chahar_action, choose_shelem_action};
+use hokm_engine::haft_va_chahar::{self, Action as HaftAction, State as HaftState};
+use hokm_engine::hokm::{self, Action as HokmAction, State as HokmState};
+use hokm_engine::projection::{project, project_haft_va_chahar, project_shelem, ViewPhase};
+use hokm_engine::shelem::{self, Action as ShelemAction, State as ShelemState};
+use hokm_engine::Seat;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// Who sits in a seat when the match starts.
+#[derive(Debug, Clone)]
+pub enum SeatAssignment {
+    Human { user_id: Uuid, display_name: String },
+    Bot,
+}
+
+/// Commands sent to a table actor.
+#[derive(Debug)]
+pub enum TableCmd {
+    /// A client intent with its per-seat sequence number.
+    Intent { seat: u8, seq: u64, intent: Intent },
+    /// (Re)attach a socket to a seat; actor replies with full resync.
+    Connect { seat: u8, tx: mpsc::Sender<String> },
+    /// Socket dropped; bot plays the seat until reconnect.
+    Disconnect { seat: u8 },
+    /// Ask for a fresh full state for one seat.
+    Resync { seat: u8 },
+    /// Relay table chat from a seat (already sanitized/filtered).
+    Chat {
+        seat: u8,
+        kind: String,
+        text: String,
+        phrase_id: Option<String>,
+    },
+    /// Mute/unmute `muted_seat`'s chat for `seat`.
+    Mute {
+        seat: u8,
+        muted_seat: u8,
+        muted: bool,
+    },
+}
+
+/// Messages from table actors back to the supervisor (registry + repo).
+#[derive(Debug)]
+pub enum ActorEvent {
+    MatchFinished {
+        room_id: Uuid,
+        record: Box<MatchRecord>,
+    },
+}
+
+enum GameState {
+    Hokm(HokmState),
+    Shelem(ShelemState),
+    Haft(HaftState),
+}
+
+impl GameState {
+    fn turn_seat(&self) -> Option<Seat> {
+        match self {
+            GameState::Hokm(state) => {
+                let view = project(state, Seat(0));
+                match view.phase {
+                    ViewPhase::TrumpSelection => Some(view.hakem),
+                    ViewPhase::Playing { turn, .. } => Some(turn),
+                    ViewPhase::MatchEnd { .. } => None,
+                }
+            }
+            GameState::Shelem(state) => {
+                use hokm_engine::projection::ShelemViewPhase;
+                let view = project_shelem(state, Seat(0));
+                match view.phase {
+                    ShelemViewPhase::Bidding { turn, .. } => Some(turn),
+                    ShelemViewPhase::Discard { declarer, .. } => Some(declarer),
+                    ShelemViewPhase::Playing { turn, .. } => Some(turn),
+                    ShelemViewPhase::MatchEnd { .. } => None,
+                }
+            }
+            GameState::Haft(state) => project_haft_va_chahar(state, Seat(0)).turn,
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        match self {
+            GameState::Hokm(s) => s.is_match_over(),
+            GameState::Shelem(s) => s.is_match_over(),
+            GameState::Haft(s) => s.is_match_over(),
+        }
+    }
+
+    fn winner_team(&self) -> Option<i16> {
+        let winner = match self {
+            GameState::Hokm(s) => s.winner(),
+            GameState::Shelem(s) => s.winner(),
+            GameState::Haft(s) => s.winner(),
+        };
+        winner.map(|t| t.index() as i16)
+    }
+
+    fn scores_json(&self) -> serde_json::Value {
+        match self {
+            GameState::Hokm(s) => serde_json::json!(s.scores()),
+            GameState::Shelem(s) => serde_json::json!(s.scores()),
+            GameState::Haft(s) => serde_json::json!(s.scores()),
+        }
+    }
+
+    /// The ONLY client-bound representation of the game for `seat`.
+    fn view_json(&self, seat: Seat) -> serde_json::Value {
+        match self {
+            GameState::Hokm(s) => serde_json::to_value(project(s, seat)).unwrap_or_default(),
+            GameState::Shelem(s) => {
+                serde_json::to_value(project_shelem(s, seat)).unwrap_or_default()
+            }
+            GameState::Haft(s) => {
+                serde_json::to_value(project_haft_va_chahar(s, seat)).unwrap_or_default()
+            }
+        }
+    }
+
+    /// Applies a human intent. Returns public events as JSON and the
+    /// engine action as JSON (for the server-side action log).
+    fn apply_intent(
+        &mut self,
+        seat: Seat,
+        intent: &Intent,
+    ) -> Result<(serde_json::Value, serde_json::Value), ProtocolError> {
+        match (self, intent) {
+            (GameState::Hokm(state), Intent::ChooseTrump { suit }) => {
+                let action = HokmAction::ChooseTrump { seat, suit: *suit };
+                let (next, events) =
+                    hokm::apply_with_events(state, action).map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            (GameState::Hokm(state), Intent::PlayCard { card, capture }) if capture.is_empty() => {
+                let action = HokmAction::PlayCard { seat, card: *card };
+                let (next, events) =
+                    hokm::apply_with_events(state, action).map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            (GameState::Shelem(state), Intent::Bid { amount }) => {
+                let action = ShelemAction::Bid {
+                    seat,
+                    amount: *amount,
+                };
+                let (next, events) =
+                    shelem::apply_with_events(state, action.clone()).map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            (GameState::Shelem(state), Intent::Pass) => {
+                let action = ShelemAction::Pass { seat };
+                let (next, events) =
+                    shelem::apply_with_events(state, action.clone()).map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            (GameState::Shelem(state), Intent::Discard { cards }) => {
+                let action = ShelemAction::Discard {
+                    seat,
+                    cards: cards.clone(),
+                };
+                let (next, events) =
+                    shelem::apply_with_events(state, action.clone()).map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            (GameState::Shelem(state), Intent::PlayCard { card, capture })
+                if capture.is_empty() =>
+            {
+                let action = ShelemAction::PlayCard { seat, card: *card };
+                let (next, events) =
+                    shelem::apply_with_events(state, action.clone()).map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            (GameState::Haft(state), Intent::PlayCard { card, capture })
+            | (GameState::Haft(state), Intent::PlayCardCapture { card, capture }) => {
+                let action = HaftAction::PlayCard {
+                    seat,
+                    card: *card,
+                    capture: capture.clone(),
+                };
+                let (next, events) = haft_va_chahar::apply_with_events(state, action.clone())
+                    .map_err(|_| illegal())?;
+                *state = next;
+                Ok((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            _ => Err(ProtocolError::new(
+                "wrong_game_action",
+                "این حرکت برای این بازی نیست",
+            )),
+        }
+    }
+
+    /// Lets the engine bot move for `seat` (bot seat, AFK, disconnect,
+    /// or turn-timeout auto-play). The bot sees only that seat's view.
+    fn apply_bot(&mut self, seat: Seat) -> Option<(serde_json::Value, serde_json::Value)> {
+        match self {
+            GameState::Hokm(state) => {
+                let action = choose_action(&project(state, seat))?;
+                let (next, events) = hokm::apply_with_events(state, action).ok()?;
+                *state = next;
+                Some((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            GameState::Shelem(state) => {
+                let action = choose_shelem_action(&project_shelem(state, seat))?;
+                let (next, events) = shelem::apply_with_events(state, action.clone()).ok()?;
+                *state = next;
+                Some((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+            GameState::Haft(state) => {
+                let action = choose_haft_va_chahar_action(&project_haft_va_chahar(state, seat))?;
+                let (next, events) =
+                    haft_va_chahar::apply_with_events(state, action.clone()).ok()?;
+                *state = next;
+                Some((
+                    serde_json::to_value(events).unwrap_or_default(),
+                    serde_json::to_value(action).unwrap_or_default(),
+                ))
+            }
+        }
+    }
+}
+
+fn illegal() -> ProtocolError {
+    ProtocolError::new("illegal_action", "این حرکت مجاز نیست")
+}
+
+struct ActorSeat {
+    assignment: SeatAssignment,
+    tx: Option<mpsc::Sender<String>>,
+    connected: bool,
+    afk: bool,
+    consecutive_timeouts: u32,
+    disconnected_at: Option<Instant>,
+    last_seq: u64,
+    /// Seats whose chat this seat has muted.
+    muted: std::collections::HashSet<u8>,
+}
+
+impl ActorSeat {
+    fn is_bot(&self) -> bool {
+        matches!(self.assignment, SeatAssignment::Bot)
+    }
+    /// Bot plays this seat right now (bot, AFK, or disconnected).
+    fn bot_controlled(&self) -> bool {
+        self.is_bot() || self.afk || !self.connected
+    }
+    fn info(&self, seat: u8) -> SeatInfo {
+        match &self.assignment {
+            SeatAssignment::Bot => SeatInfo::bot(seat),
+            SeatAssignment::Human { display_name, .. } => {
+                SeatInfo::human(seat, display_name, self.connected, self.afk)
+            }
+        }
+    }
+}
+
+/// Everything needed to spawn a table actor.
+pub struct TableSpawn {
+    pub room_id: Uuid,
+    pub room_code: Option<String>,
+    pub rules: RoomRules,
+    pub settings: RoomSettings,
+    /// One entry per seat at the table (`rules.player_count()`, 2 or 4;
+    /// contiguous seats `0..n`).
+    pub seats: Vec<SeatAssignment>,
+    /// Initial sockets for human seats (may be reattached later).
+    pub initial_tx: Vec<Option<mpsc::Sender<String>>>,
+    pub config: ServerConfig,
+    pub supervisor_tx: mpsc::Sender<ActorEvent>,
+}
+
+/// Spawn metadata kept for the actor's lifetime (seats/sockets are
+/// consumed into actor state).
+struct SpawnMeta {
+    room_id: Uuid,
+    room_code: Option<String>,
+    rules: RoomRules,
+    settings: RoomSettings,
+    config: ServerConfig,
+    supervisor_tx: mpsc::Sender<ActorEvent>,
+}
+
+/// Spawns the actor task; returns its command channel.
+pub fn spawn_table(spawn: TableSpawn) -> mpsc::Sender<TableCmd> {
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        if let Err(err) = run_table(spawn, rx).await {
+            tracing::error!(%err, "table actor failed");
+        }
+    });
+    tx
+}
+
+async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Result<(), String> {
+    let seat_assignments = spawn.seats;
+    let initial_tx = spawn.initial_tx;
+    let spawn = SpawnMeta {
+        room_id: spawn.room_id,
+        room_code: spawn.room_code.clone(),
+        rules: spawn.rules.clone(),
+        settings: spawn.settings,
+        config: spawn.config.clone(),
+        supervisor_tx: spawn.supervisor_tx.clone(),
+    };
+    let seed = spawn.config.fixed_seed.unwrap_or_else(|| {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut seed);
+        seed
+    });
+    let (mut state, initial_events) = match spawn.rules.kind() {
+        RoomRulesKind::Hokm(rules) => {
+            let (state, events) = hokm::new_match(rules.clone(), seed)
+                .map_err(|e| format!("invalid hokm rules: {e}"))?;
+            (
+                GameState::Hokm(state),
+                serde_json::to_value(events).unwrap_or_default(),
+            )
+        }
+        RoomRulesKind::Shelem(rules) => {
+            let (state, events) = shelem::new_match(rules.clone(), seed)
+                .map_err(|e| format!("invalid shelem rules: {e}"))?;
+            (
+                GameState::Shelem(state),
+                serde_json::to_value(events).unwrap_or_default(),
+            )
+        }
+        RoomRulesKind::Haft(rules) => {
+            let (state, events) = haft_va_chahar::new_match(rules.clone(), seed)
+                .map_err(|e| format!("invalid haft rules: {e}"))?;
+            (
+                GameState::Haft(state),
+                serde_json::to_value(events).unwrap_or_default(),
+            )
+        }
+    };
+    let game = spawn.rules.game();
+    let started_at = now_unix();
+    let mut seats: Vec<ActorSeat> = seat_assignments
+        .into_iter()
+        .zip(initial_tx)
+        .map(|(assignment, tx)| {
+            let connected = matches!(assignment, SeatAssignment::Bot) || tx.is_some();
+            ActorSeat {
+                assignment,
+                tx,
+                connected,
+                afk: false,
+                consecutive_timeouts: 0,
+                disconnected_at: None,
+                last_seq: 0,
+                muted: std::collections::HashSet::new(),
+            }
+        })
+        .collect();
+    let mut action_log: Vec<serde_json::Value> = Vec::new();
+    let turn_timeout = Duration::from_millis(spawn.settings.turn_timeout_ms);
+    // When the current turn began (for the human clock / bot delay).
+    let mut turn_since = Instant::now();
+    let mut current_turn = state.turn_seat();
+
+    broadcast(&spawn, game, &state, &seats, initial_events, None);
+
+    loop {
+        if state.is_over() {
+            break;
+        }
+        let turn = state.turn_seat();
+        if turn != current_turn {
+            current_turn = turn;
+            turn_since = Instant::now();
+        }
+        // Wake-up time: bot delay for bot-controlled seats, turn clock
+        // for connected humans.
+        let wake = turn.map(|seat| {
+            if seats.get(seat.index()).map_or(true, |s| s.bot_controlled()) {
+                turn_since + spawn.config.bot_delay
+            } else {
+                turn_since + turn_timeout
+            }
+        });
+        let cmd = match wake {
+            Some(deadline) => {
+                tokio::select! {
+                    cmd = rx.recv() => cmd,
+                    _ = tokio::time::sleep_until(deadline.into()) => None,
+                }
+            }
+            None => rx.recv().await,
+        };
+        match cmd {
+            Some(TableCmd::Intent { seat, seq, intent }) => {
+                handle_intent(
+                    &spawn,
+                    game,
+                    &mut state,
+                    &mut seats,
+                    &mut action_log,
+                    seat,
+                    seq,
+                    intent,
+                );
+            }
+            Some(TableCmd::Connect { seat, tx }) => {
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    let was_disconnected_for = s.disconnected_at.map(|t| t.elapsed());
+                    s.tx = Some(tx);
+                    s.connected = true;
+                    s.disconnected_at = None;
+                    if let Some(elapsed) = was_disconnected_for {
+                        if elapsed > spawn.config.reconnect_window {
+                            s.afk = true;
+                        }
+                    }
+                }
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+            }
+            Some(TableCmd::Disconnect { seat }) => {
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    s.tx = None;
+                    s.connected = false;
+                    s.disconnected_at = Some(Instant::now());
+                }
+                // Their turn (if current) now runs on the bot delay.
+                turn_since = Instant::now();
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+            }
+            Some(TableCmd::Resync { seat }) => {
+                send_state(
+                    &spawn,
+                    game,
+                    &state,
+                    &seats,
+                    seat,
+                    serde_json::json!([]),
+                    None,
+                );
+            }
+            Some(TableCmd::Chat {
+                seat,
+                kind,
+                text,
+                phrase_id,
+            }) => {
+                relay_chat(&seats, seat, &kind, &text, phrase_id);
+            }
+            Some(TableCmd::Mute {
+                seat,
+                muted_seat,
+                muted,
+            }) => {
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    if muted {
+                        s.muted.insert(muted_seat);
+                    } else {
+                        s.muted.remove(&muted_seat);
+                    }
+                }
+            }
+            None => {
+                // Timer fired.
+                let Some(seat) = state.turn_seat() else {
+                    continue;
+                };
+                let bot_controlled = seats.get(seat.index()).map_or(true, |s| s.bot_controlled());
+                if !bot_controlled {
+                    // Human turn clock expired: auto-play + timeout count.
+                    let s = &mut seats[seat.index()];
+                    s.consecutive_timeouts += 1;
+                    if s.consecutive_timeouts >= spawn.config.max_consecutive_timeouts {
+                        s.afk = true;
+                    }
+                }
+                let source = if bot_controlled { "bot" } else { "timeout" };
+                if let Some((events, action_json)) = state.apply_bot(seat) {
+                    action_log.push(serde_json::json!({
+                        "seat": seat.0, "source": source, "action": action_json,
+                    }));
+                    broadcast(&spawn, game, &state, &seats, events, None);
+                } else {
+                    // Bot could not move (should not happen); avoid a
+                    // busy loop by nudging the turn clock.
+                    turn_since = Instant::now();
+                }
+            }
+        }
+        // Channel closed (server shutting down / room abandoned).
+        if rx.is_closed() && rx.is_empty() && !state.is_over() {
+            // Keep playing bot-vs-bot to completion is wasteful; stop.
+            // Only reachable if every command sender was dropped.
+            break;
+        }
+    }
+
+    if state.is_over() {
+        let players: Vec<serde_json::Value> = seats
+            .iter()
+            .map(|s| match &s.assignment {
+                SeatAssignment::Bot => serde_json::json!("bot"),
+                SeatAssignment::Human { user_id, .. } => serde_json::json!(user_id),
+            })
+            .collect();
+        let record = MatchRecord {
+            id: Uuid::new_v4(),
+            game: game.as_str().to_string(),
+            room_code: spawn.room_code.clone(),
+            rules: spawn.rules.to_json(),
+            seed_hex: seed.iter().map(|b| format!("{b:02x}")).collect(),
+            action_log: serde_json::json!(action_log),
+            winner_team: state.winner_team(),
+            scores: state.scores_json(),
+            players: serde_json::json!(players),
+            started_at,
+            finished_at: now_unix(),
+        };
+        let _ = spawn
+            .supervisor_tx
+            .send(ActorEvent::MatchFinished {
+                room_id: spawn.room_id,
+                record: Box::new(record),
+            })
+            .await;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_intent(
+    spawn: &SpawnMeta,
+    game: GameKind,
+    state: &mut GameState,
+    seats: &mut [ActorSeat],
+    action_log: &mut Vec<serde_json::Value>,
+    seat: u8,
+    seq: u64,
+    intent: Intent,
+) {
+    let Some(actor_seat) = seats.get_mut(seat as usize) else {
+        return;
+    };
+    if actor_seat.is_bot() {
+        return;
+    }
+    if seq <= actor_seat.last_seq {
+        // Idempotent retry: re-ack, do not re-apply.
+        send_to(
+            seats,
+            seat,
+            &ServerMsg::Ack {
+                seq,
+                duplicate: true,
+            },
+        );
+        return;
+    }
+    if let Some(intent_game) = intent.game() {
+        if intent_game != game {
+            send_to(
+                seats,
+                seat,
+                &ProtocolError::new("wrong_game_action", "این حرکت برای این بازی نیست")
+                    .to_server_msg(),
+            );
+            return;
+        }
+    }
+    match state.apply_intent(Seat(seat), &intent) {
+        Ok((events, action_json)) => {
+            let s = &mut seats[seat as usize];
+            s.last_seq = seq;
+            s.consecutive_timeouts = 0;
+            s.afk = false;
+            action_log.push(serde_json::json!({
+                "seat": seat, "source": "human", "action": action_json,
+            }));
+            send_to(
+                seats,
+                seat,
+                &ServerMsg::Ack {
+                    seq,
+                    duplicate: false,
+                },
+            );
+            broadcast(spawn, game, state, seats, events, Some((seat, seq)));
+        }
+        Err(err) => {
+            // seq is not consumed: the client may retry with a legal move.
+            send_to(seats, seat, &err.to_server_msg());
+        }
+    }
+}
+
+/// Relays chat to every human seat that has not muted the sender.
+/// Chat carries no game state.
+fn relay_chat(
+    seats: &[ActorSeat],
+    from_seat: u8,
+    kind: &str,
+    text: &str,
+    phrase_id: Option<String>,
+) {
+    let display_name = match seats.get(from_seat as usize).map(|s| &s.assignment) {
+        Some(SeatAssignment::Human { display_name, .. }) => display_name.clone(),
+        _ => return,
+    };
+    let msg = ServerMsg::Chat {
+        seat: from_seat,
+        display_name,
+        kind: kind.to_string(),
+        text: text.to_string(),
+        phrase_id,
+    };
+    for (i, s) in seats.iter().enumerate() {
+        if s.is_bot() || s.muted.contains(&from_seat) {
+            continue;
+        }
+        send_to(seats, i as u8, &msg);
+    }
+}
+
+fn seat_infos(seats: &[ActorSeat]) -> Vec<SeatInfo> {
+    seats
+        .iter()
+        .enumerate()
+        .map(|(i, s)| s.info(i as u8))
+        .collect()
+}
+
+fn send_to(seats: &[ActorSeat], seat: u8, msg: &ServerMsg) {
+    if let Some(s) = seats.get(seat as usize) {
+        if let Some(tx) = &s.tx {
+            let _ = tx.try_send(msg.to_wire());
+        }
+    }
+}
+
+fn send_state(
+    spawn: &SpawnMeta,
+    game: GameKind,
+    state: &GameState,
+    seats: &[ActorSeat],
+    seat: u8,
+    events: serde_json::Value,
+    ack_seq: Option<u64>,
+) {
+    let Some(s) = seats.get(seat as usize) else {
+        return;
+    };
+    let Some(tx) = &s.tx else { return };
+    let turn_deadline_ms = state.turn_seat().and_then(|turn| {
+        if seats.get(turn.index()).map_or(true, |s| s.bot_controlled()) {
+            None
+        } else {
+            Some(now_unix() * 1000 + spawn.settings.turn_timeout_ms as i64)
+        }
+    });
+    let msg = ServerMsg::State {
+        room_id: spawn.room_id,
+        game,
+        your_seat: seat,
+        ack_seq,
+        view: state.view_json(Seat(seat)),
+        events,
+        seats: seat_infos(seats),
+        turn_deadline_ms,
+    };
+    let _ = tx.try_send(msg.to_wire());
+}
+
+/// Sends every human seat its own projection. `ack` marks whose action
+/// this transition acknowledges.
+fn broadcast(
+    spawn: &SpawnMeta,
+    game: GameKind,
+    state: &GameState,
+    seats: &[ActorSeat],
+    events: serde_json::Value,
+    ack: Option<(u8, u64)>,
+) {
+    for seat in 0..seats.len() as u8 {
+        if seats[seat as usize].is_bot() {
+            continue;
+        }
+        let ack_seq = match ack {
+            Some((s, seq)) if s == seat => Some(seq),
+            _ => None,
+        };
+        send_state(spawn, game, state, seats, seat, events.clone(), ack_seq);
+    }
+}

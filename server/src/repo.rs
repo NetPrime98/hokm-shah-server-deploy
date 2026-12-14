@@ -1,0 +1,740 @@
+//! Persistence: repository traits with in-memory implementations.
+//!
+//! Postgres (sqlx) and Redis implementations live in `postgres.rs` /
+//! `redis_store.rs` behind cargo features and are selected by env vars in
+//! `main`. Tests and local dev use the in-memory versions, so the whole
+//! suite runs with no external services.
+//!
+//! The match seed and action log are stored server-side only, for audit
+//! and replay. They must never be sent to a client.
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use uuid::Uuid;
+
+/// A registered (or guest) user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserRecord {
+    pub id: Uuid,
+    pub display_name: String,
+    /// Unique chosen username (after Google sign-in); None until set.
+    pub username: Option<String>,
+    /// Google `sub` claim for Google-registered users.
+    pub google_sub: Option<String>,
+    /// Verified email for email-code sign-in.
+    pub email: Option<String>,
+    /// Persistent device identity for guest sign-in (same phone =
+    /// same account/wallet across restarts).
+    pub device_id: Option<String>,
+    /// Avatar id chosen at registration.
+    pub avatar_id: i64,
+    /// Unix seconds.
+    pub created_at: i64,
+    /// Last username change (unix seconds); 30-day change limit.
+    pub username_changed_at: Option<i64>,
+}
+
+/// A finished match: result plus the seed + action log for replay/audit.
+/// Server-side only — contains hidden information by design.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchRecord {
+    pub id: Uuid,
+    /// "hokm", "shelem" or "haft" (هفت و چهار).
+    pub game: String,
+    pub room_code: Option<String>,
+    /// The room's RuleSet as JSON.
+    pub rules: serde_json::Value,
+    /// Match seed, hex. NEVER send to clients.
+    pub seed_hex: String,
+    /// Full action log (engine actions with seat + source).
+    pub action_log: serde_json::Value,
+    /// Winning team index (0 = seats 0&2, 1 = seats 1&3), if finished.
+    pub winner_team: Option<i16>,
+    /// Final scores by team index, as JSON.
+    pub scores: serde_json::Value,
+    /// Seat occupants as JSON (user ids / "bot").
+    pub players: serde_json::Value,
+    /// Unix seconds.
+    pub started_at: i64,
+    /// Unix seconds.
+    pub finished_at: i64,
+}
+
+/// Repository errors are deliberately coarse; details go to server logs.
+#[derive(Debug)]
+pub struct RepoError(pub String);
+
+impl std::fmt::Display for RepoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "repository error: {}", self.0)
+    }
+}
+
+impl std::error::Error for RepoError {}
+
+pub type RepoResult<T> = Result<T, RepoError>;
+
+#[async_trait]
+pub trait UserRepository: Send + Sync {
+    async fn create_user(&self, display_name: &str) -> RepoResult<UserRecord>;
+    async fn get_user(&self, id: Uuid) -> RepoResult<Option<UserRecord>>;
+    /// Google sign-in: existing user by `sub`, else register.
+    async fn get_or_create_google_user(
+        &self,
+        google_sub: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord>;
+    /// Email-code sign-in: existing user by email, else register.
+    async fn get_or_create_device_user(
+        &self,
+        device_id: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord>;
+    async fn get_or_create_email_user(
+        &self,
+        email: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord>;
+    /// True if `username` (case-insensitive) is taken by someone else.
+    async fn username_taken(&self, username: &str, except: Option<Uuid>) -> RepoResult<bool>;
+    /// Sets username+avatar; Err("username_taken") on conflict,
+    /// Err("username_change_too_soon") inside the 30-day window.
+    async fn set_username(
+        &self,
+        id: Uuid,
+        username: &str,
+        avatar_id: i64,
+    ) -> RepoResult<UserRecord>;
+}
+
+/// شمار بازیکن (online rating). Server-authoritative; applied once
+/// per finished match (idempotent on match id). See rating.rs.
+#[async_trait]
+pub trait RatingRepository: Send + Sync {
+    async fn rating(&self, user_id: Uuid) -> RepoResult<crate::rating::RatingRecord>;
+    /// Applies a finished match: `players` is seat occupants as in
+    /// MatchRecord (user id strings or "bot"), winner_team 0/1.
+    /// Returns per-user signed changes. Re-applying the same match
+    /// is a no-op returning an empty vec.
+    async fn apply_match_rating(
+        &self,
+        match_id: Uuid,
+        players: &serde_json::Value,
+        winner_team: i16,
+    ) -> RepoResult<Vec<(Uuid, i64)>>;
+    /// Top players by points (جدول جایگاه), highest first.
+    async fn leaderboard(&self, limit: usize)
+        -> RepoResult<Vec<crate::rating::RatingRecord>>;
+}
+
+#[async_trait]
+pub trait MatchRepository: Send + Sync {
+    async fn save_match(&self, record: &MatchRecord) -> RepoResult<()>;
+    async fn get_match(&self, id: Uuid) -> RepoResult<Option<MatchRecord>>;
+}
+
+/// Presence / room registry: which room a user currently sits in.
+/// Backed by Redis in production so rooms can spread across instances.
+#[async_trait]
+pub trait PresenceStore: Send + Sync {
+    async fn set_presence(&self, user_id: Uuid, room_id: Uuid) -> RepoResult<()>;
+    async fn clear_presence(&self, user_id: Uuid) -> RepoResult<()>;
+    async fn get_presence(&self, user_id: Uuid) -> RepoResult<Option<Uuid>>;
+}
+
+/// One شاهی (Shahi) ledger entry. Append-only; see docs/shop-design.md.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LedgerEntry {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    /// Signed amount in شاهی (credit positive, debit negative).
+    pub delta_shahi: i64,
+    pub balance_after: i64,
+    /// e.g. "match_win", "daily_mission", "purchase", "admin_grant".
+    pub reason: String,
+    /// Idempotency reference (match id, item id + request key, ...).
+    pub reference: Option<String>,
+    pub created_at: i64,
+}
+
+/// شاهی wallet. Server-authoritative: every change writes a ledger
+/// entry; debit never makes a balance negative. Shop UI/catalog API
+/// are later milestones (docs/shop-design.md).
+#[async_trait]
+pub trait WalletRepository: Send + Sync {
+    async fn balance(&self, user_id: Uuid) -> RepoResult<i64>;
+    /// Credits شاهی; returns the new balance. Replaying the same
+    /// (reason, reference) for a user is a no-op returning the balance.
+    async fn credit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64>;
+    /// Debits شاهی; errors on insufficient funds. Same idempotency rule.
+    async fn debit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64>;
+    async fn ledger(&self, user_id: Uuid) -> RepoResult<Vec<LedgerEntry>>;
+    /// Grants a catalog item (inventory). Idempotent.
+    async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()>;
+    async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>>;
+}
+
+/// A player report (chat/moderation hook).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportRecord {
+    pub id: Uuid,
+    pub reporter_user_id: Uuid,
+    pub reported_user_id: Option<Uuid>,
+    pub room_id: Option<Uuid>,
+    pub reason: Option<String>,
+    pub created_at: i64,
+}
+
+#[async_trait]
+pub trait ModerationRepository: Send + Sync {
+    async fn save_report(&self, record: &ReportRecord) -> RepoResult<()>;
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// In-memory user + match store (tests / local dev).
+#[derive(Debug, Default)]
+pub struct InMemoryRepo {
+    users: Mutex<HashMap<Uuid, UserRecord>>,
+    matches: Mutex<HashMap<Uuid, MatchRecord>>,
+    wallets: Mutex<HashMap<Uuid, i64>>,
+    ledger: Mutex<Vec<LedgerEntry>>,
+    inventory: Mutex<HashMap<Uuid, Vec<String>>>,
+    reports: Mutex<Vec<ReportRecord>>,
+    ratings: Mutex<HashMap<Uuid, crate::rating::RatingRecord>>,
+    rating_applied: Mutex<std::collections::HashSet<Uuid>>,
+}
+
+impl InMemoryRepo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of stored matches (test/diagnostic helper).
+    pub fn match_count(&self) -> usize {
+        self.matches.lock().expect("repo lock").len()
+    }
+
+    /// Number of stored reports (test/diagnostic helper).
+    pub fn report_count(&self) -> usize {
+        self.reports.lock().expect("repo lock").len()
+    }
+}
+
+#[async_trait]
+impl UserRepository for InMemoryRepo {
+    async fn create_user(&self, display_name: &str) -> RepoResult<UserRecord> {
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: None,
+            email: None,
+            device_id: None,
+            avatar_id: 1,
+            created_at: now_unix(),
+            username_changed_at: None,
+        };
+        self.users
+            .lock()
+            .expect("repo lock")
+            .insert(user.id, user.clone());
+        Ok(user)
+    }
+
+    async fn get_user(&self, id: Uuid) -> RepoResult<Option<UserRecord>> {
+        Ok(self.users.lock().expect("repo lock").get(&id).cloned())
+    }
+
+    async fn get_or_create_google_user(
+        &self,
+        google_sub: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        let mut users = self.users.lock().expect("repo lock");
+        if let Some(user) = users
+            .values()
+            .find(|u| u.google_sub.as_deref() == Some(google_sub))
+        {
+            return Ok(user.clone());
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: Some(google_sub.to_string()),
+            email: None,
+            device_id: None,
+            avatar_id: 1,
+            created_at: now_unix(),
+            username_changed_at: None,
+        };
+        users.insert(user.id, user.clone());
+        Ok(user)
+    }
+
+    async fn get_or_create_email_user(
+        &self,
+        email: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        let mut users = self.users.lock().expect("repo lock");
+        if let Some(user) = users.values().find(|u| u.email.as_deref() == Some(email)) {
+            return Ok(user.clone());
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: None,
+            email: Some(email.to_string()),
+            device_id: None,
+            avatar_id: 1,
+            created_at: now_unix(),
+            username_changed_at: None,
+        };
+        users.insert(user.id, user.clone());
+        Ok(user)
+    }
+
+    async fn get_or_create_device_user(
+        &self,
+        device_id: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        let mut users = self.users.lock().expect("repo lock");
+        if let Some(user) = users.values().find(|u| u.device_id.as_deref() == Some(device_id)) {
+            return Ok(user.clone());
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: None,
+            email: None,
+            device_id: Some(device_id.to_string()),
+            avatar_id: 1,
+            created_at: now_unix(),
+            username_changed_at: None,
+        };
+        users.insert(user.id, user.clone());
+        Ok(user)
+    }
+
+    async fn username_taken(&self, username: &str, except: Option<Uuid>) -> RepoResult<bool> {
+        let lower = username.to_lowercase();
+        Ok(self.users.lock().expect("repo lock").values().any(|u| {
+            Some(u.id) != except
+                && u.username.as_deref().map(str::to_lowercase).as_deref() == Some(lower.as_str())
+        }))
+    }
+
+    async fn set_username(
+        &self,
+        id: Uuid,
+        username: &str,
+        avatar_id: i64,
+    ) -> RepoResult<UserRecord> {
+        let mut users = self.users.lock().expect("repo lock");
+        let lower = username.to_lowercase();
+        if users.values().any(|u| {
+            u.id != id
+                && u.username.as_deref().map(str::to_lowercase).as_deref() == Some(lower.as_str())
+        }) {
+            return Err(RepoError("username_taken".into()));
+        }
+        let user = users
+            .get_mut(&id)
+            .ok_or_else(|| RepoError("user_not_found".into()))?;
+        // Changing an existing username: once per 30 days.
+        if user.username.is_some() {
+            if let Some(changed) = user.username_changed_at {
+                if now_unix() - changed < 30 * 24 * 3600 {
+                    return Err(RepoError("username_change_too_soon".into()));
+                }
+            }
+        }
+        user.username = Some(username.to_string());
+        user.display_name = username.to_string();
+        user.avatar_id = avatar_id;
+        user.username_changed_at = Some(now_unix());
+        Ok(user.clone())
+    }
+}
+
+#[async_trait]
+impl MatchRepository for InMemoryRepo {
+    async fn save_match(&self, record: &MatchRecord) -> RepoResult<()> {
+        self.matches
+            .lock()
+            .expect("repo lock")
+            .insert(record.id, record.clone());
+        Ok(())
+    }
+
+    async fn get_match(&self, id: Uuid) -> RepoResult<Option<MatchRecord>> {
+        Ok(self.matches.lock().expect("repo lock").get(&id).cloned())
+    }
+}
+
+#[async_trait]
+impl RatingRepository for InMemoryRepo {
+    async fn rating(&self, user_id: Uuid) -> RepoResult<crate::rating::RatingRecord> {
+        Ok(self
+            .ratings
+            .lock()
+            .expect("repo lock")
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_else(|| crate::rating::RatingRecord::new(user_id)))
+    }
+
+    async fn apply_match_rating(
+        &self,
+        match_id: Uuid,
+        players: &serde_json::Value,
+        winner_team: i16,
+    ) -> RepoResult<Vec<(Uuid, i64)>> {
+        let mut applied = self.rating_applied.lock().expect("repo lock");
+        if !applied.insert(match_id) {
+            return Ok(Vec::new());
+        }
+        drop(applied);
+        // Seats 0&2 = team 0, seats 1&3 = team 1 (2-player: 0 vs 1).
+        let seats: Vec<Option<Uuid>> = players
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().and_then(|t| Uuid::parse_str(t).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut ratings = self.ratings.lock().expect("repo lock");
+        let points_of = |ratings: &HashMap<Uuid, crate::rating::RatingRecord>,
+                         seat: usize|
+         -> i64 {
+            seats
+                .get(seat)
+                .copied()
+                .flatten()
+                .and_then(|id| ratings.get(&id))
+                .map(|r| r.points)
+                .unwrap_or(crate::rating::START)
+        };
+        let team_avg = |ratings: &HashMap<Uuid, crate::rating::RatingRecord>,
+                        team: i16|
+         -> i64 {
+            let members: Vec<i64> = (0..seats.len())
+                .filter(|seat| (*seat as i16) % 2 == team)
+                .map(|seat| points_of(ratings, seat))
+                .collect();
+            if members.is_empty() {
+                crate::rating::START
+            } else {
+                members.iter().sum::<i64>() / members.len() as i64
+            }
+        };
+        let avg = [team_avg(&ratings, 0), team_avg(&ratings, 1)];
+        let now = now_unix();
+        let mut changes = Vec::new();
+        for (seat, occupant) in seats.iter().enumerate() {
+            let Some(user_id) = occupant else { continue };
+            let team = (seat as i16) % 2;
+            let record = ratings
+                .entry(*user_id)
+                .or_insert_with(|| crate::rating::RatingRecord::new(*user_id));
+            let change = crate::rating::apply(
+                record,
+                avg[(1 - team) as usize],
+                team == winner_team,
+                now,
+            );
+            changes.push((*user_id, change));
+        }
+        Ok(changes)
+    }
+
+    async fn leaderboard(
+        &self,
+        limit: usize,
+    ) -> RepoResult<Vec<crate::rating::RatingRecord>> {
+        let mut rows: Vec<_> = self
+            .ratings
+            .lock()
+            .expect("repo lock")
+            .values()
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| b.points.cmp(&a.points).then(b.wins.cmp(&a.wins)));
+        rows.truncate(limit);
+        Ok(rows)
+    }
+}
+
+#[async_trait]
+impl WalletRepository for InMemoryRepo {
+    async fn balance(&self, user_id: Uuid) -> RepoResult<i64> {
+        Ok(self
+            .wallets
+            .lock()
+            .expect("repo lock")
+            .get(&user_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    async fn credit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        self.apply_delta(user_id, amount_shahi, reason, reference)
+    }
+
+    async fn debit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        self.apply_delta(user_id, -amount_shahi, reason, reference)
+    }
+
+    async fn ledger(&self, user_id: Uuid) -> RepoResult<Vec<LedgerEntry>> {
+        Ok(self
+            .ledger
+            .lock()
+            .expect("repo lock")
+            .iter()
+            .filter(|e| e.user_id == user_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()> {
+        let mut inventory = self.inventory.lock().expect("repo lock");
+        let items = inventory.entry(user_id).or_default();
+        if !items.iter().any(|i| i == item_id) {
+            items.push(item_id.to_string());
+        }
+        Ok(())
+    }
+
+    async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
+        Ok(self
+            .inventory
+            .lock()
+            .expect("repo lock")
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+impl InMemoryRepo {
+    fn apply_delta(
+        &self,
+        user_id: Uuid,
+        delta: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        if delta == 0 {
+            return Err(RepoError("zero شاهی delta".into()));
+        }
+        let mut wallets = self.wallets.lock().expect("repo lock");
+        let mut ledger = self.ledger.lock().expect("repo lock");
+        if let Some(reference) = reference {
+            if ledger.iter().any(|e| {
+                e.user_id == user_id
+                    && e.reason == reason
+                    && e.reference.as_deref() == Some(reference)
+            }) {
+                return Ok(wallets.get(&user_id).copied().unwrap_or(0));
+            }
+        }
+        let balance = wallets.get(&user_id).copied().unwrap_or(0) + delta;
+        if balance < 0 {
+            return Err(RepoError("insufficient شاهی balance".into()));
+        }
+        wallets.insert(user_id, balance);
+        ledger.push(LedgerEntry {
+            id: Uuid::new_v4(),
+            user_id,
+            delta_shahi: delta,
+            balance_after: balance,
+            reason: reason.to_string(),
+            reference: reference.map(|r| r.to_string()),
+            created_at: now_unix(),
+        });
+        Ok(balance)
+    }
+}
+
+#[async_trait]
+impl ModerationRepository for InMemoryRepo {
+    async fn save_report(&self, record: &ReportRecord) -> RepoResult<()> {
+        self.reports.lock().expect("repo lock").push(record.clone());
+        Ok(())
+    }
+}
+
+/// In-memory presence store (tests / local dev).
+#[derive(Debug, Default)]
+pub struct InMemoryPresence {
+    map: Mutex<HashMap<Uuid, Uuid>>,
+}
+
+impl InMemoryPresence {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl PresenceStore for InMemoryPresence {
+    async fn set_presence(&self, user_id: Uuid, room_id: Uuid) -> RepoResult<()> {
+        self.map
+            .lock()
+            .expect("presence lock")
+            .insert(user_id, room_id);
+        Ok(())
+    }
+
+    async fn clear_presence(&self, user_id: Uuid) -> RepoResult<()> {
+        self.map.lock().expect("presence lock").remove(&user_id);
+        Ok(())
+    }
+
+    async fn get_presence(&self, user_id: Uuid) -> RepoResult<Option<Uuid>> {
+        Ok(self
+            .map
+            .lock()
+            .expect("presence lock")
+            .get(&user_id)
+            .copied())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn device_identity_is_persistent() {
+        let repo = InMemoryRepo::new();
+        let first = repo.get_or_create_device_user("device-abc", "مهران").await.unwrap();
+        let again = repo.get_or_create_device_user("device-abc", "مهران").await.unwrap();
+        assert_eq!(first.id, again.id);
+        let other = repo.get_or_create_device_user("device-xyz", "مهران").await.unwrap();
+        assert_ne!(first.id, other.id);
+        // Rewarded-ad credit idempotent per key.
+        assert_eq!(repo.credit(first.id, 100, "rewarded_ad", Some("rewarded_ad:k1")).await.unwrap(), 100);
+        assert_eq!(repo.credit(first.id, 100, "rewarded_ad", Some("rewarded_ad:k1")).await.unwrap(), 100);
+    }
+
+    #[tokio::test]
+    async fn in_memory_round_trip() {
+        let repo = InMemoryRepo::new();
+        let user = repo.create_user("مهران").await.unwrap();
+        assert_eq!(
+            repo.get_user(user.id).await.unwrap().unwrap().display_name,
+            "مهران"
+        );
+        assert!(repo.get_user(Uuid::new_v4()).await.unwrap().is_none());
+
+        let record = MatchRecord {
+            id: Uuid::new_v4(),
+            game: "hokm".into(),
+            room_code: Some("AB3K9Q".into()),
+            rules: serde_json::json!({}),
+            seed_hex: "00".repeat(32),
+            action_log: serde_json::json!([]),
+            winner_team: Some(0),
+            scores: serde_json::json!([7, 3]),
+            players: serde_json::json!([]),
+            started_at: 1,
+            finished_at: 2,
+        };
+        repo.save_match(&record).await.unwrap();
+        assert_eq!(repo.match_count(), 1);
+        assert_eq!(
+            repo.get_match(record.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .winner_team,
+            Some(0)
+        );
+
+        // شاهی wallet: credit/debit/ledger/idempotency/insufficient funds.
+        let wallet_user = repo.create_user("خریدار").await.unwrap();
+        assert_eq!(repo.balance(wallet_user.id).await.unwrap(), 0);
+        assert_eq!(
+            repo.credit(wallet_user.id, 500, "match_win", Some("match-1"))
+                .await
+                .unwrap(),
+            500
+        );
+        // Replay of the same grant is a no-op.
+        assert_eq!(
+            repo.credit(wallet_user.id, 500, "match_win", Some("match-1"))
+                .await
+                .unwrap(),
+            500
+        );
+        assert_eq!(
+            repo.debit(wallet_user.id, 200, "purchase", Some("deck-nader-shah"))
+                .await
+                .unwrap(),
+            300
+        );
+        assert!(repo
+            .debit(wallet_user.id, 301, "purchase", Some("deck-qajar"))
+            .await
+            .is_err());
+        assert_eq!(repo.balance(wallet_user.id).await.unwrap(), 300);
+        assert_eq!(repo.ledger(wallet_user.id).await.unwrap().len(), 2);
+        repo.grant_item(wallet_user.id, "deck-nader-shah")
+            .await
+            .unwrap();
+        repo.grant_item(wallet_user.id, "deck-nader-shah")
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.inventory(wallet_user.id).await.unwrap(),
+            vec!["deck-nader-shah"]
+        );
+
+        let presence = InMemoryPresence::new();
+        presence.set_presence(user.id, record.id).await.unwrap();
+        assert_eq!(
+            presence.get_presence(user.id).await.unwrap(),
+            Some(record.id)
+        );
+        presence.clear_presence(user.id).await.unwrap();
+        assert_eq!(presence.get_presence(user.id).await.unwrap(), None);
+    }
+}

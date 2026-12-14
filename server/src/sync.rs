@@ -1,0 +1,356 @@
+//! Two-server account sync (docs/two-server-sync.md).
+//!
+//! One server is PRIMARY for account data (users, شاهی wallet,
+//! شمار بازیکن rating, inventory). The other server is SECONDARY:
+//! it runs gameplay locally (rooms/queues/chat) but forwards every
+//! account read/write to the primary's `/internal/*` API, guarded
+//! by a shared `SYNC_SECRET`. Both servers share the same
+//! `JWT_SECRET`, so a token issued by either is valid on both and
+//! the app can switch servers without re-login.
+//!
+//! Why primary = the foreign (Altare) server: the Iran VPS cannot
+//! be reached from outside (inbound blocked/filtered), but it can
+//! call out over HTTPS. So Iran -> Altare sync works, Altare ->
+//! Iran would not. Account data must live where both can reach it.
+//!
+//! Money safety: wallet credit/debit and rating apply are
+//! idempotent on the primary (ledger unique index /
+//! rating_applied_matches), so the client retries them safely.
+//! Non-idempotent calls (create_user, set_username) are not retried.
+
+use crate::rating::RatingRecord;
+use crate::repo::{
+    LedgerEntry, RatingRepository, RepoError, RepoResult, UserRecord, UserRepository,
+    WalletRepository,
+};
+use async_trait::async_trait;
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Header carrying the shared sync secret on `/internal/*` calls.
+pub const SYNC_HEADER: &str = "x-sync-secret";
+
+/// Remote account repositories: implements the user/wallet/rating
+/// traits by calling the primary server. One instance serves all
+/// three traits (clone the Arc).
+pub struct RemoteAccountRepo {
+    base_url: String,
+    secret: String,
+    client: reqwest::Client,
+}
+
+impl RemoteAccountRepo {
+    pub fn new(base_url: &str, secret: &str) -> Self {
+        Self {
+            base_url: base_url.trim_end_matches('/').to_string(),
+            secret: secret.to_string(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+                .expect("reqwest client"),
+        }
+    }
+
+    /// POST JSON, parse JSON response. `retries` extra attempts on
+    /// network errors / 5xx — only for idempotent operations.
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+        retries: u32,
+    ) -> RepoResult<T> {
+        let mut attempt = 0;
+        loop {
+            let result = self
+                .client
+                .post(format!("{}{path}", self.base_url))
+                .header(SYNC_HEADER, &self.secret)
+                .json(&body)
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => {
+                    return resp
+                        .json::<T>()
+                        .await
+                        .map_err(|e| RepoError(format!("primary bad response: {e}")));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    // Preserve the primary's coarse error string
+                    // (username_taken, insufficient شاهی balance…)
+                    // so callers keep their existing handling.
+                    let msg = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("error").and_then(|e| e.as_str()).map(str::to_string)
+                        })
+                        .unwrap_or_else(|| format!("primary {status}: {text}"));
+                    if status.is_server_error() && attempt < retries {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(RepoError(msg));
+                }
+                Err(err) => {
+                    if attempt < retries {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(RepoError(format!("primary unreachable: {err}")));
+                }
+            }
+        }
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> RepoResult<T> {
+        // Reads are always safe to retry.
+        let mut attempt = 0;
+        loop {
+            let result = self
+                .client
+                .get(format!("{}{path}", self.base_url))
+                .header(SYNC_HEADER, &self.secret)
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => {
+                    return resp
+                        .json::<T>()
+                        .await
+                        .map_err(|e| RepoError(format!("primary bad response: {e}")));
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    if status.is_server_error() && attempt < 2 {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(RepoError(format!("primary {status}: {text}")));
+                }
+                Err(err) => {
+                    if attempt < 2 {
+                        attempt += 1;
+                        tokio::time::sleep(Duration::from_millis(300 * attempt as u64)).await;
+                        continue;
+                    }
+                    return Err(RepoError(format!("primary unreachable: {err}")));
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl UserRepository for RemoteAccountRepo {
+    async fn create_user(&self, display_name: &str) -> RepoResult<UserRecord> {
+        self.post(
+            "/internal/users/create",
+            serde_json::json!({ "display_name": display_name }),
+            0,
+        )
+        .await
+    }
+
+    async fn get_user(&self, id: Uuid) -> RepoResult<Option<UserRecord>> {
+        self.get(&format!("/internal/users/{id}")).await
+    }
+
+    async fn get_or_create_google_user(
+        &self,
+        google_sub: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        self.post(
+            "/internal/users/google",
+            serde_json::json!({ "google_sub": google_sub, "display_name": display_name }),
+            2,
+        )
+        .await
+    }
+
+    async fn get_or_create_device_user(
+        &self,
+        device_id: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        self.post(
+            "/internal/users/device",
+            serde_json::json!({ "device_id": device_id, "display_name": display_name }),
+            2,
+        )
+        .await
+    }
+
+    async fn get_or_create_email_user(
+        &self,
+        email: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        self.post(
+            "/internal/users/email",
+            serde_json::json!({ "email": email, "display_name": display_name }),
+            2,
+        )
+        .await
+    }
+
+    async fn username_taken(&self, username: &str, except: Option<Uuid>) -> RepoResult<bool> {
+        let except = except.map(|id| id.to_string()).unwrap_or_default();
+        let resp: serde_json::Value = self
+            .get(&format!(
+                "/internal/users/username-taken?username={}&except={except}",
+                urlencoding(username)
+            ))
+            .await?;
+        Ok(resp.get("taken").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    async fn set_username(
+        &self,
+        id: Uuid,
+        username: &str,
+        avatar_id: i64,
+    ) -> RepoResult<UserRecord> {
+        self.post(
+            "/internal/users/username",
+            serde_json::json!({ "id": id, "username": username, "avatar_id": avatar_id }),
+            0,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl WalletRepository for RemoteAccountRepo {
+    async fn balance(&self, user_id: Uuid) -> RepoResult<i64> {
+        let resp: serde_json::Value = self.get(&format!("/internal/wallet/{user_id}/balance")).await?;
+        Ok(resp.get("balance_shahi").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn credit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/wallet/credit",
+                serde_json::json!({
+                    "user_id": user_id, "amount_shahi": amount_shahi,
+                    "reason": reason, "reference": reference,
+                }),
+                // Idempotent when a reference is present (all
+                // production call sites pass one).
+                if reference.is_some() { 3 } else { 0 },
+            )
+            .await?;
+        Ok(resp.get("balance_shahi").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn debit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/wallet/debit",
+                serde_json::json!({
+                    "user_id": user_id, "amount_shahi": amount_shahi,
+                    "reason": reason, "reference": reference,
+                }),
+                if reference.is_some() { 3 } else { 0 },
+            )
+            .await?;
+        Ok(resp.get("balance_shahi").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn ledger(&self, user_id: Uuid) -> RepoResult<Vec<LedgerEntry>> {
+        self.get(&format!("/internal/wallet/{user_id}/ledger")).await
+    }
+
+    async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .post(
+                "/internal/wallet/grant-item",
+                serde_json::json!({ "user_id": user_id, "item_id": item_id }),
+                2,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
+        self.get(&format!("/internal/wallet/{user_id}/inventory")).await
+    }
+}
+
+#[async_trait]
+impl RatingRepository for RemoteAccountRepo {
+    async fn rating(&self, user_id: Uuid) -> RepoResult<RatingRecord> {
+        self.get(&format!("/internal/rating/{user_id}")).await
+    }
+
+    async fn apply_match_rating(
+        &self,
+        match_id: Uuid,
+        players: &serde_json::Value,
+        winner_team: i16,
+    ) -> RepoResult<Vec<(Uuid, i64)>> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/rating/apply",
+                serde_json::json!({
+                    "match_id": match_id, "players": players,
+                    "winner_team": winner_team,
+                }),
+                3, // idempotent on match_id
+            )
+            .await?;
+        let changes = resp
+            .get("changes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|c| {
+                        let id = c.get(0)?.as_str()?.parse::<Uuid>().ok()?;
+                        let delta = c.get(1)?.as_i64()?;
+                        Some((id, delta))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(changes)
+    }
+
+    async fn leaderboard(&self, limit: usize) -> RepoResult<Vec<RatingRecord>> {
+        self.get(&format!("/internal/rating/leaderboard?limit={limit}"))
+            .await
+    }
+}
+
+/// Minimal percent-encoding for a query value (usernames may be
+/// Persian). Avoids pulling a new dependency for one call site.
+fn urlencoding(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}

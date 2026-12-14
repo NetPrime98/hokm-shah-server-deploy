@@ -1,0 +1,691 @@
+//! Postgres (sqlx) implementation of the user/match repositories.
+//! Feature-gated (`postgres`); selected by `DATABASE_URL` in `main`.
+//! Runtime queries only — no compile-time database needed to build.
+
+use crate::repo::{
+    MatchRecord, MatchRepository, RepoError, RepoResult, UserRecord, UserRepository,
+};
+use async_trait::async_trait;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::Row;
+use uuid::Uuid;
+
+pub struct PostgresRepo {
+    pool: sqlx::PgPool,
+}
+
+impl PostgresRepo {
+    pub async fn connect(url: &str) -> RepoResult<Self> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(url)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(Self { pool })
+    }
+
+    /// Applies `server/migrations/*.sql` in order (idempotent).
+    pub async fn run_migrations(&self) -> RepoResult<()> {
+        for sql in [
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_shop.sql"),
+            include_str!("../migrations/0003_reports.sql"),
+            include_str!("../migrations/0004_social.sql"),
+            include_str!("../migrations/0005_haft.sql"),
+            include_str!("../migrations/0006_rating.sql"),
+            include_str!("../migrations/0007_email.sql"),
+            include_str!("../migrations/0008_device.sql"),
+        ] {
+            sqlx::raw_sql(sql)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| RepoError(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UserRepository for PostgresRepo {
+    async fn create_user(&self, display_name: &str) -> RepoResult<UserRecord> {
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: None,
+            email: None,
+            device_id: None,
+            avatar_id: 1,
+            created_at: crate::repo::now_unix(),
+            username_changed_at: None,
+        };
+        sqlx::query("INSERT INTO users (id, display_name, created_at) VALUES ($1, $2, $3)")
+            .bind(user.id)
+            .bind(&user.display_name)
+            .bind(user.created_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(user)
+    }
+
+    async fn get_user(&self, id: Uuid) -> RepoResult<Option<UserRecord>> {
+        let row = sqlx::query("SELECT id, display_name, username, google_sub, avatar_id, created_at, username_changed_at, email, device_id FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|row| UserRecord {
+            id: row.get("id"),
+            display_name: row.get("display_name"),
+            username: row.try_get("username").ok().flatten(),
+            google_sub: row.try_get("google_sub").ok().flatten(),
+            avatar_id: row.try_get("avatar_id").unwrap_or(1),
+            created_at: row.get("created_at"),
+            username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+        }))
+    }
+
+    async fn get_or_create_google_user(
+        &self,
+        google_sub: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users WHERE google_sub = $1",
+        )
+        .bind(google_sub)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if let Some(row) = row {
+            return Ok(UserRecord {
+                id: row.get("id"),
+                display_name: row.get("display_name"),
+                username: row.try_get("username").ok().flatten(),
+                google_sub: row.try_get("google_sub").ok().flatten(),
+                avatar_id: row.try_get("avatar_id").unwrap_or(1),
+                created_at: row.get("created_at"),
+                username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+                email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+            });
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: Some(google_sub.to_string()),
+            email: None,
+            device_id: None,
+            avatar_id: 1,
+            created_at: crate::repo::now_unix(),
+            username_changed_at: None,
+        };
+        sqlx::query(
+            "INSERT INTO users (id, display_name, google_sub, avatar_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user.id)
+        .bind(&user.display_name)
+        .bind(&user.google_sub)
+        .bind(user.avatar_id)
+        .bind(user.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(user)
+    }
+
+    async fn get_or_create_email_user(
+        &self,
+        email: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users WHERE lower(email) = lower($1)",
+        )
+        .bind(email)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if let Some(row) = row {
+            return Ok(UserRecord {
+                id: row.get("id"),
+                display_name: row.get("display_name"),
+                username: row.try_get("username").ok().flatten(),
+                google_sub: row.try_get("google_sub").ok().flatten(),
+                email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+                avatar_id: row.try_get("avatar_id").unwrap_or(1),
+                created_at: row.get("created_at"),
+                username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            });
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: None,
+            email: Some(email.to_string()),
+            device_id: None,
+            avatar_id: 1,
+            created_at: crate::repo::now_unix(),
+            username_changed_at: None,
+        };
+        sqlx::query(
+            "INSERT INTO users (id, display_name, email, avatar_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user.id)
+        .bind(&user.display_name)
+        .bind(&user.email)
+        .bind(user.avatar_id)
+        .bind(user.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(user)
+    }
+
+    async fn get_or_create_device_user(
+        &self,
+        device_id: &str,
+        display_name: &str,
+    ) -> RepoResult<UserRecord> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users WHERE device_id = $1",
+        )
+        .bind(device_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if let Some(row) = row {
+            return Ok(UserRecord {
+                id: row.get("id"),
+                display_name: row.get("display_name"),
+                username: row.try_get("username").ok().flatten(),
+                google_sub: row.try_get("google_sub").ok().flatten(),
+                email: row.try_get("email").ok().flatten(),
+                device_id: row.try_get("device_id").ok().flatten(),
+                avatar_id: row.try_get("avatar_id").unwrap_or(1),
+                created_at: row.get("created_at"),
+                username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            });
+        }
+        let user = UserRecord {
+            id: Uuid::new_v4(),
+            display_name: display_name.to_string(),
+            username: None,
+            google_sub: None,
+            email: None,
+            device_id: Some(device_id.to_string()),
+            avatar_id: 1,
+            created_at: crate::repo::now_unix(),
+            username_changed_at: None,
+        };
+        sqlx::query(
+            "INSERT INTO users (id, display_name, device_id, avatar_id, created_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(user.id)
+        .bind(&user.display_name)
+        .bind(&user.device_id)
+        .bind(user.avatar_id)
+        .bind(user.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(user)
+    }
+
+    async fn username_taken(&self, username: &str, except: Option<Uuid>) -> RepoResult<bool> {
+        let row = sqlx::query(
+            "SELECT id FROM users WHERE lower(username) = lower($1) \
+             AND ($2::uuid IS NULL OR id <> $2)",
+        )
+        .bind(username)
+        .bind(except)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.is_some())
+    }
+
+    async fn set_username(
+        &self,
+        id: Uuid,
+        username: &str,
+        avatar_id: i64,
+    ) -> RepoResult<UserRecord> {
+        if self.username_taken(username, Some(id)).await? {
+            return Err(RepoError("username_taken".into()));
+        }
+        let current = self
+            .get_user(id)
+            .await?
+            .ok_or_else(|| RepoError("user_not_found".into()))?;
+        if current.username.is_some() {
+            if let Some(changed) = current.username_changed_at {
+                if crate::repo::now_unix() - changed < 30 * 24 * 3600 {
+                    return Err(RepoError("username_change_too_soon".into()));
+                }
+            }
+        }
+        sqlx::query(
+            "UPDATE users SET username = $1, display_name = $1, avatar_id = $2, \
+             username_changed_at = $3 WHERE id = $4",
+        )
+        .bind(username)
+        .bind(avatar_id)
+        .bind(crate::repo::now_unix())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        self.get_user(id)
+            .await?
+            .ok_or_else(|| RepoError("user_not_found".into()))
+    }
+}
+
+#[async_trait]
+impl MatchRepository for PostgresRepo {
+    async fn save_match(&self, record: &MatchRecord) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO matches (id, game, room_code, rules, seed_hex, action_log, \
+             winner_team, scores, players, started_at, finished_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(record.id)
+        .bind(&record.game)
+        .bind(&record.room_code)
+        .bind(&record.rules)
+        .bind(&record.seed_hex)
+        .bind(&record.action_log)
+        .bind(record.winner_team)
+        .bind(&record.scores)
+        .bind(&record.players)
+        .bind(record.started_at)
+        .bind(record.finished_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn get_match(&self, id: Uuid) -> RepoResult<Option<MatchRecord>> {
+        let row = sqlx::query(
+            "SELECT id, game, room_code, rules, seed_hex, action_log, winner_team, \
+             scores, players, started_at, finished_at FROM matches WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|row| MatchRecord {
+            id: row.get("id"),
+            game: row.get("game"),
+            room_code: row.get("room_code"),
+            rules: row.get("rules"),
+            seed_hex: row.get("seed_hex"),
+            action_log: row.get("action_log"),
+            winner_team: row.get("winner_team"),
+            scores: row.get("scores"),
+            players: row.get("players"),
+            started_at: row.get("started_at"),
+            finished_at: row.get("finished_at"),
+        }))
+    }
+}
+
+use crate::repo::{LedgerEntry, WalletRepository};
+
+#[async_trait]
+impl WalletRepository for PostgresRepo {
+    async fn balance(&self, user_id: Uuid) -> RepoResult<i64> {
+        let row = sqlx::query("SELECT balance_shahi FROM wallets WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|r| r.get("balance_shahi")).unwrap_or(0))
+    }
+
+    async fn credit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        self.apply_delta(user_id, amount_shahi, reason, reference)
+            .await
+    }
+
+    async fn debit(
+        &self,
+        user_id: Uuid,
+        amount_shahi: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        self.apply_delta(user_id, -amount_shahi, reason, reference)
+            .await
+    }
+
+    async fn ledger(&self, user_id: Uuid) -> RepoResult<Vec<LedgerEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, user_id, delta_shahi, balance_after, reason, reference, created_at \
+             FROM wallet_ledger WHERE user_id = $1 ORDER BY created_at, id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| LedgerEntry {
+                id: row.get("id"),
+                user_id: row.get("user_id"),
+                delta_shahi: row.get("delta_shahi"),
+                balance_after: row.get("balance_after"),
+                reason: row.get("reason"),
+                reference: row.get("reference"),
+                created_at: row.get("created_at"),
+            })
+            .collect())
+    }
+
+    async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO inventory (user_id, item_id, acquired_at) VALUES ($1,$2,$3) \
+             ON CONFLICT (user_id, item_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(item_id)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT item_id FROM inventory WHERE user_id = $1 ORDER BY acquired_at, item_id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.into_iter().map(|row| row.get("item_id")).collect())
+    }
+}
+
+impl PostgresRepo {
+    /// Transactional شاهی delta: lock wallet row, idempotency check via
+    /// the ledger unique index, balance update + ledger insert atomically.
+    async fn apply_delta(
+        &self,
+        user_id: Uuid,
+        delta: i64,
+        reason: &str,
+        reference: Option<&str>,
+    ) -> RepoResult<i64> {
+        if delta == 0 {
+            return Err(RepoError("zero شاهی delta".into()));
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO wallets (user_id, balance_shahi, updated_at) VALUES ($1, 0, $2) \
+             ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(crate::repo::now_unix())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        let row = sqlx::query("SELECT balance_shahi FROM wallets WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        let current: i64 = row.get("balance_shahi");
+        if let Some(reference) = reference {
+            let existing = sqlx::query(
+                "SELECT id FROM wallet_ledger \
+                 WHERE user_id = $1 AND reason = $2 AND reference = $3",
+            )
+            .bind(user_id)
+            .bind(reason)
+            .bind(reference)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+            if existing.is_some() {
+                return Ok(current);
+            }
+        }
+        let balance = current + delta;
+        if balance < 0 {
+            return Err(RepoError("insufficient شاهی balance".into()));
+        }
+        sqlx::query("UPDATE wallets SET balance_shahi = $2, updated_at = $3 WHERE user_id = $1")
+            .bind(user_id)
+            .bind(balance)
+            .bind(crate::repo::now_unix())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO wallet_ledger \
+             (id, user_id, delta_shahi, balance_after, reason, reference, created_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(user_id)
+        .bind(delta)
+        .bind(balance)
+        .bind(reason)
+        .bind(reference)
+        .bind(crate::repo::now_unix())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        tx.commit().await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(balance)
+    }
+}
+
+use crate::repo::{ModerationRepository, ReportRecord};
+
+#[async_trait]
+impl ModerationRepository for PostgresRepo {
+    async fn save_report(&self, record: &ReportRecord) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO reports (id, reporter_user_id, reported_user_id, room_id, reason, created_at) \
+             VALUES ($1,$2,$3,$4,$5,$6)",
+        )
+        .bind(record.id)
+        .bind(record.reporter_user_id)
+        .bind(record.reported_user_id)
+        .bind(record.room_id)
+        .bind(&record.reason)
+        .bind(record.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+}
+
+use crate::rating::RatingRecord;
+use crate::repo::RatingRepository;
+
+fn rating_from_row(row: &sqlx::postgres::PgRow) -> RatingRecord {
+    RatingRecord {
+        user_id: row.get("user_id"),
+        points: row.get("points"),
+        wins: row.get("wins"),
+        losses: row.get("losses"),
+        streak: row.get("streak"),
+        best_streak: row.get("best_streak"),
+        last_delta: row.get("last_delta"),
+        updated_at: row.get("updated_at"),
+    }
+}
+
+/// شمار بازیکن in Postgres (migration 0006). Until now rating lived
+/// only in memory and reset on every restart; wiring it here makes
+/// the primary server's rating durable and shared with the
+/// secondary through the sync API.
+#[async_trait]
+impl RatingRepository for PostgresRepo {
+    async fn rating(&self, user_id: Uuid) -> RepoResult<RatingRecord> {
+        let row = sqlx::query(
+            "SELECT user_id, points, wins, losses, streak, best_streak, \
+             last_delta, updated_at FROM player_ratings WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row
+            .map(|r| rating_from_row(&r))
+            .unwrap_or_else(|| RatingRecord::new(user_id)))
+    }
+
+    async fn apply_match_rating(
+        &self,
+        match_id: Uuid,
+        players: &serde_json::Value,
+        winner_team: i16,
+    ) -> RepoResult<Vec<(Uuid, i64)>> {
+        let seats: Vec<Option<Uuid>> = players
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().and_then(|t| Uuid::parse_str(t).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        // Idempotency: first writer wins, replays are no-ops.
+        let inserted = sqlx::query(
+            "INSERT INTO rating_applied_matches (match_id, applied_at) VALUES ($1, $2) \
+             ON CONFLICT (match_id) DO NOTHING",
+        )
+        .bind(match_id)
+        .bind(crate::repo::now_unix())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if inserted.rows_affected() == 0 {
+            return Ok(Vec::new());
+        }
+        // Load (or seed) every human seat's row, locked for update.
+        let mut records: std::collections::HashMap<Uuid, RatingRecord> =
+            std::collections::HashMap::new();
+        for user_id in seats.iter().flatten() {
+            sqlx::query(
+                "INSERT INTO player_ratings (user_id) VALUES ($1) \
+                 ON CONFLICT (user_id) DO NOTHING",
+            )
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+            let row = sqlx::query(
+                "SELECT user_id, points, wins, losses, streak, best_streak, \
+                 last_delta, updated_at FROM player_ratings \
+                 WHERE user_id = $1 FOR UPDATE",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+            records.insert(*user_id, rating_from_row(&row));
+        }
+        let points_of = |seat: usize| -> i64 {
+            seats
+                .get(seat)
+                .copied()
+                .flatten()
+                .and_then(|id| records.get(&id))
+                .map(|r| r.points)
+                .unwrap_or(crate::rating::START)
+        };
+        let team_avg = |team: i16| -> i64 {
+            let members: Vec<i64> = (0..seats.len())
+                .filter(|seat| (*seat as i16) % 2 == team)
+                .map(points_of)
+                .collect();
+            if members.is_empty() {
+                crate::rating::START
+            } else {
+                members.iter().sum::<i64>() / members.len() as i64
+            }
+        };
+        let avg = [team_avg(0), team_avg(1)];
+        let now = crate::repo::now_unix();
+        let mut changes = Vec::new();
+        for (seat, occupant) in seats.iter().enumerate() {
+            let Some(user_id) = occupant else { continue };
+            let team = (seat as i16) % 2;
+            let Some(record) = records.get_mut(user_id) else { continue };
+            let change = crate::rating::apply(
+                record,
+                avg[(1 - team) as usize],
+                team == winner_team,
+                now,
+            );
+            sqlx::query(
+                "UPDATE player_ratings SET points = $2, wins = $3, losses = $4, \
+                 streak = $5, best_streak = $6, last_delta = $7, updated_at = $8 \
+                 WHERE user_id = $1",
+            )
+            .bind(user_id)
+            .bind(record.points)
+            .bind(record.wins)
+            .bind(record.losses)
+            .bind(record.streak)
+            .bind(record.best_streak)
+            .bind(record.last_delta)
+            .bind(record.updated_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+            changes.push((*user_id, change));
+        }
+        tx.commit().await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(changes)
+    }
+
+    async fn leaderboard(&self, limit: usize) -> RepoResult<Vec<RatingRecord>> {
+        let rows = sqlx::query(
+            "SELECT user_id, points, wins, losses, streak, best_streak, \
+             last_delta, updated_at FROM player_ratings \
+             ORDER BY points DESC, wins DESC LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(rating_from_row).collect())
+    }
+}

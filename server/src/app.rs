@@ -1,0 +1,2443 @@
+//! HTTP + WebSocket application: auth endpoint, room registry,
+//! quick-match queues, and per-connection message dispatch.
+//!
+//! Game state itself lives in table actors (`table.rs`); this module
+//! only routes users into rooms and forwards intents to the actor that
+//! owns their seat.
+
+use crate::auth::{issue_token, validate_display_name, verify_token, AuthProvider, GuestProvider};
+use crate::config::ServerConfig;
+use crate::protocol::{
+    parse_client_msg, ClientMsg, GameKind, ProtocolError, PublicUser, RoomRules, RoomSettings,
+    SeatInfo, ServerMsg,
+};
+use crate::ratelimit::RateLimiter;
+use crate::repo::{
+    InMemoryRepo, MatchRepository, ModerationRepository, PresenceStore, RatingRepository,
+    ReportRecord, UserRepository, WalletRepository,
+};
+use crate::table::{spawn_table, ActorEvent, SeatAssignment, TableCmd, TableSpawn};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+/// Shared application state.
+pub struct AppState {
+    pub config: ServerConfig,
+    users: Arc<dyn UserRepository>,
+    matches: Arc<dyn MatchRepository>,
+    ratings: Arc<dyn RatingRepository>,
+    wallets: Arc<dyn WalletRepository>,
+    moderation: Arc<dyn ModerationRepository>,
+    presence: Arc<dyn PresenceStore>,
+    guest_auth: GuestProvider,
+    /// Email verification codes: email -> (code hash, expiry unix,
+    /// attempts, last sent unix). Codes expire in 10 min, max 5 tries,
+    /// resend at most once a minute.
+    email_codes: Mutex<HashMap<String, (u64, i64, u32, i64)>>,
+    registry: Mutex<Registry>,
+    user_limiter: RateLimiter,
+    ip_limiter: RateLimiter,
+    chat_limiter: RateLimiter,
+    supervisor_tx: mpsc::Sender<ActorEvent>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomStatus {
+    Waiting,
+    Playing,
+    Finished,
+}
+
+enum Occupant {
+    Empty,
+    Bot,
+    Human {
+        user_id: Uuid,
+        display_name: String,
+        tx: Option<mpsc::Sender<String>>,
+    },
+}
+
+struct Room {
+    code: Option<String>,
+    rules: RoomRules,
+    settings: RoomSettings,
+    host: Uuid,
+    status: RoomStatus,
+    seats: [Occupant; 4],
+    table_tx: Option<mpsc::Sender<TableCmd>>,
+}
+
+struct QueueEntry {
+    user_id: Uuid,
+    display_name: String,
+    tx: mpsc::Sender<String>,
+    rules: RoomRules,
+    settings: RoomSettings,
+}
+
+#[derive(Default)]
+struct Registry {
+    rooms: HashMap<Uuid, Room>,
+    code_to_room: HashMap<String, Uuid>,
+    /// user -> (room, seat) for seated users (waiting or playing).
+    user_seat: HashMap<Uuid, (Uuid, u8)>,
+    /// Quick-match queues keyed by (game, player_count).
+    queues: HashMap<(GameKind, u8), Vec<QueueEntry>>,
+    queued_users: HashMap<Uuid, (GameKind, u8)>,
+    /// Online users: id -> (display name, socket).
+    online: HashMap<Uuid, (String, mpsc::Sender<String>)>,
+    /// Public lobby chat members + per-user mutes.
+    lobby_members: HashSet<Uuid>,
+    lobby_muted: HashMap<Uuid, HashSet<Uuid>>,
+    /// Pending friend requests (from, to) + accepted friendships
+    /// (normalized pairs). Persisted in Postgres schema 0004; the
+    /// in-memory registry is authoritative for this milestone.
+    friend_requests: HashSet<(Uuid, Uuid)>,
+    friendships: HashSet<(Uuid, Uuid)>,
+    /// Last known display names (for offline friends list).
+    names: HashMap<Uuid, String>,
+    /// Bumped whenever a queue changes; stale bot-fill timers check it.
+    queue_generation: HashMap<(GameKind, u8), u64>,
+    /// Collected entry pot per room (human entries only; bots
+    /// neither pay nor receive). Paid out = exactly this amount.
+    pots: HashMap<Uuid, i64>,
+}
+
+impl AppState {
+    pub fn new(
+        config: ServerConfig,
+        users: Arc<dyn UserRepository>,
+        matches: Arc<dyn MatchRepository>,
+        moderation: Arc<dyn ModerationRepository>,
+        presence: Arc<dyn PresenceStore>,
+    ) -> Arc<Self> {
+        // Dev/test default: in-memory wallet + rating. Production
+        // wiring (main) passes Postgres or remote-primary repos via
+        // `with_account_repos` so شاهی/رتبه survive restarts and are
+        // shared between the two servers.
+        let account = Arc::new(InMemoryRepo::new());
+        Self::with_account_repos(
+            config, users, matches, moderation, presence, account.clone(), account,
+        )
+    }
+
+    /// Full constructor: `wallets`/`ratings` are the account-data
+    /// stores — local Postgres on the primary server, or
+    /// `sync::RemoteAccountRepo` forwarding to the primary on the
+    /// secondary (docs/two-server-sync.md).
+    pub fn with_account_repos(
+        config: ServerConfig,
+        users: Arc<dyn UserRepository>,
+        matches: Arc<dyn MatchRepository>,
+        moderation: Arc<dyn ModerationRepository>,
+        presence: Arc<dyn PresenceStore>,
+        wallets: Arc<dyn WalletRepository>,
+        ratings: Arc<dyn RatingRepository>,
+    ) -> Arc<Self> {
+        let (supervisor_tx, supervisor_rx) = mpsc::channel(64);
+        let state = Arc::new(Self {
+            user_limiter: RateLimiter::new(config.user_rate.0, config.user_rate.1),
+            ip_limiter: RateLimiter::new(config.ip_rate.0, config.ip_rate.1),
+            chat_limiter: RateLimiter::new(config.chat_rate.0, config.chat_rate.1),
+            guest_auth: GuestProvider::new(users.clone()),
+            email_codes: Mutex::new(HashMap::new()),
+            config,
+            users,
+            matches,
+            ratings,
+            wallets,
+            moderation,
+            presence,
+            registry: Mutex::new(Registry::default()),
+            supervisor_tx,
+        });
+        // Supervisor: persist finished matches, free their seats.
+        let weak = Arc::downgrade(&state);
+        tokio::spawn(async move {
+            let mut rx = supervisor_rx;
+            while let Some(event) = rx.recv().await {
+                let Some(state) = weak.upgrade() else { break };
+                match event {
+                    ActorEvent::MatchFinished { room_id, record } => {
+                        if let Err(err) = state.matches.save_match(&record).await {
+                            tracing::error!(%err, "failed to persist match record");
+                        }
+                        // شمار بازیکن (online rating): server-side,
+                        // once per finished match.
+                        if let Some(winner_team) = record.winner_team {
+                            // Idempotent on match id; retry in the
+                            // background so a primary-server hiccup
+                            // (secondary forwarding) does not lose
+                            // the rating or block the supervisor.
+                            let ratings = state.ratings.clone();
+                            let (match_id, players) = (record.id, record.players.clone());
+                            tokio::spawn(async move {
+                                for attempt in 0..5 {
+                                    match ratings
+                                        .apply_match_rating(match_id, &players, winner_team)
+                                        .await
+                                    {
+                                        Ok(changes) => {
+                                            tracing::info!(%match_id, ?changes, "rating applied");
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            tracing::error!(%err, attempt, "rating apply failed");
+                                            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        // Online pot: exactly what human entries
+                        // collected (bots pay/receive nothing),
+                        // split among human winners only.
+                        if let Some(winner_team) = record.winner_team {
+                            let pot = {
+                                let mut reg = state.registry.lock().expect("registry lock");
+                                reg.pots.remove(&room_id).unwrap_or(0)
+                            };
+                            if pot > 0 {
+                                if let Some(players) = record.players.as_array() {
+                                    let winners: Vec<Uuid> = players.iter().enumerate()
+                                        .filter(|(seat, _)| (*seat as i16) % 2 == winner_team)
+                                        .filter_map(|(_, o)| o.as_str().and_then(|t| Uuid::parse_str(t).ok()))
+                                        .collect();
+                                    if !winners.is_empty() {
+                                        let share = pot / winners.len() as i64;
+                                        let mut remainder = pot - share * winners.len() as i64;
+                                        for user_id in winners {
+                                            let amount = share + if remainder > 0 { remainder -= 1; 1 } else { 0 };
+                                            let reference = format!("match_win:{}", record.id);
+                                            // Idempotent reference: safe to
+                                            // retry until the primary
+                                            // accepts the payout.
+                                            let wallets = state.wallets.clone();
+                                            tokio::spawn(async move {
+                                                for attempt in 0..5 {
+                                                    match wallets.credit(user_id, amount, "match_win", Some(&reference)).await {
+                                                        Ok(_) => return,
+                                                        Err(err) => {
+                                                            tracing::error!(%err, attempt, "pot payout failed");
+                                                            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let freed = {
+                            let mut reg = state.registry.lock().expect("registry lock");
+                            let mut freed = Vec::new();
+                            if let Some(room) = reg.rooms.get_mut(&room_id) {
+                                room.status = RoomStatus::Finished;
+                                room.table_tx = None;
+                                for occupant in room.seats.iter() {
+                                    if let Occupant::Human { user_id, .. } = occupant {
+                                        freed.push(*user_id);
+                                    }
+                                }
+                            }
+                            for user_id in &freed {
+                                reg.user_seat.remove(user_id);
+                            }
+                            freed
+                        };
+                        for user_id in freed {
+                            let _ = state.presence.clear_presence(user_id).await;
+                        }
+                        tracing::info!(%room_id, game = %record.game, "match finished");
+                    }
+                }
+            }
+        });
+        state
+    }
+
+    fn settings_from(
+        &self,
+        bot_fill: Option<bool>,
+        bot_fill_timeout_ms: Option<u64>,
+        turn_timeout_ms: Option<u64>,
+    ) -> Result<RoomSettings, ProtocolError> {
+        let settings = RoomSettings {
+            bot_fill: bot_fill.unwrap_or(true),
+            bot_fill_timeout_ms: bot_fill_timeout_ms.unwrap_or(15_000),
+            turn_timeout_ms: turn_timeout_ms
+                .unwrap_or(self.config.default_turn_timeout.as_millis() as u64),
+        };
+        settings.validate()?;
+        Ok(settings)
+    }
+}
+
+/// Builds the Axum router.
+pub fn build_app(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/leaderboard", get(leaderboard))
+        .route("/auth/guest", post(guest_login))
+        .route("/auth/google", post(google_login))
+        .route("/auth/email/request", post(email_request))
+        .route("/auth/email/verify", post(email_verify))
+        .route("/auth/username", post(set_username))
+        .route("/auth/username/check", get(check_username))
+        .route("/wallet", get(wallet_balance))
+        .route("/wallet/rewarded-ad", post(rewarded_ad))
+        .route("/ws", get(ws_upgrade))
+        // Two-server account sync (docs/two-server-sync.md): the
+        // secondary server forwards account data here. Every
+        // handler requires the shared SYNC_SECRET; when it is not
+        // configured the whole surface answers 404.
+        .route("/internal/users/create", post(internal_create_user))
+        .route("/internal/users/google", post(internal_google_user))
+        .route("/internal/users/device", post(internal_device_user))
+        .route("/internal/users/email", post(internal_email_user))
+        .route("/internal/users/username", post(internal_set_username))
+        .route("/internal/users/username-taken", get(internal_username_taken))
+        .route("/internal/users/{id}", get(internal_get_user))
+        .route("/internal/wallet/credit", post(internal_wallet_credit))
+        .route("/internal/wallet/debit", post(internal_wallet_debit))
+        .route("/internal/wallet/grant-item", post(internal_grant_item))
+        .route("/internal/wallet/{id}/balance", get(internal_wallet_balance))
+        .route("/internal/wallet/{id}/ledger", get(internal_wallet_ledger))
+        .route("/internal/wallet/{id}/inventory", get(internal_wallet_inventory))
+        .route("/internal/rating/apply", post(internal_rating_apply))
+        .route("/internal/rating/leaderboard", get(internal_rating_leaderboard))
+        .route("/internal/rating/{id}", get(internal_rating))
+        .with_state(state)
+}
+
+/// جدول جایگاه: top online players by شمار بازیکن.
+async fn leaderboard(
+    State(state): State<Arc<AppState>>,
+) -> Json<serde_json::Value> {
+    let rows = state.ratings.leaderboard(50).await.unwrap_or_default();
+    let mut out = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let name = state
+            .users
+            .get_user(row.user_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|u| u.display_name)
+            .unwrap_or_else(|| "بازیکن".to_string());
+        out.push(serde_json::json!({
+            "rank": index + 1,
+            "display_name": name,
+            "points": row.points,
+            "tier": row.tier_name(),
+            "wins": row.wins,
+            "losses": row.losses,
+            "streak": row.streak,
+        }));
+    }
+    Json(serde_json::json!({ "leaderboard": out }))
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"status": "ok", "version": crate::protocol::PROTOCOL_VERSION}))
+}
+
+// ---- Internal two-server sync API (primary side) ----
+// Guarded by SYNC_SECRET; 404 when not configured so a standalone
+// server exposes nothing. Errors keep the repo's coarse string in
+// {"error": ...} for the secondary's existing handling.
+
+fn sync_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let Some(secret) = state.config.sync_secret.as_deref() else {
+        return Err((StatusCode::NOT_FOUND, "not found").into_response());
+    };
+    // A primary must never forward to itself; if this server is a
+    // secondary, its internal surface stays closed too.
+    if state.config.primary_server_url.is_some() {
+        return Err((StatusCode::NOT_FOUND, "not found").into_response());
+    }
+    let given = headers
+        .get(crate::sync::SYNC_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    // Length-checked constant-time-ish compare.
+    let ok = given.len() == secret.len()
+        && given.bytes().zip(secret.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    if ok {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response())
+    }
+}
+
+fn internal_result<T: serde::Serialize>(result: Result<T, crate::repo::RepoError>) -> Response {
+    match result {
+        Ok(value) => Json(serde_json::to_value(value).unwrap_or(serde_json::Value::Null))
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.0 })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalNameRequest {
+    display_name: String,
+}
+
+async fn internal_create_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalNameRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.create_user(&req.display_name).await)
+}
+
+#[derive(Deserialize)]
+struct InternalKeyedUserRequest {
+    google_sub: Option<String>,
+    device_id: Option<String>,
+    email: Option<String>,
+    display_name: String,
+}
+
+async fn internal_google_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalKeyedUserRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(sub) = req.google_sub else {
+        return (StatusCode::BAD_REQUEST, "google_sub required").into_response();
+    };
+    internal_result(state.users.get_or_create_google_user(&sub, &req.display_name).await)
+}
+
+async fn internal_device_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalKeyedUserRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(device_id) = req.device_id else {
+        return (StatusCode::BAD_REQUEST, "device_id required").into_response();
+    };
+    internal_result(state.users.get_or_create_device_user(&device_id, &req.display_name).await)
+}
+
+async fn internal_email_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalKeyedUserRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(email) = req.email else {
+        return (StatusCode::BAD_REQUEST, "email required").into_response();
+    };
+    internal_result(state.users.get_or_create_email_user(&email, &req.display_name).await)
+}
+
+async fn internal_get_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.get_user(id).await)
+}
+
+#[derive(Deserialize)]
+struct InternalUsernameTakenQuery {
+    username: String,
+    except: Option<String>,
+}
+
+async fn internal_username_taken(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<InternalUsernameTakenQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let except = q.except.as_deref().and_then(|s| s.parse::<Uuid>().ok());
+    match state.users.username_taken(&q.username, except).await {
+        Ok(taken) => Json(serde_json::json!({ "taken": taken })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalSetUsernameRequest {
+    id: Uuid,
+    username: String,
+    avatar_id: i64,
+}
+
+async fn internal_set_username(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalSetUsernameRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.set_username(req.id, &req.username, req.avatar_id).await)
+}
+
+#[derive(Deserialize)]
+struct InternalWalletDeltaRequest {
+    user_id: Uuid,
+    amount_shahi: i64,
+    reason: String,
+    reference: Option<String>,
+}
+
+async fn internal_wallet_credit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalWalletDeltaRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state
+        .wallets
+        .credit(req.user_id, req.amount_shahi, &req.reason, req.reference.as_deref())
+        .await
+    {
+        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+async fn internal_wallet_debit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalWalletDeltaRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state
+        .wallets
+        .debit(req.user_id, req.amount_shahi, &req.reason, req.reference.as_deref())
+        .await
+    {
+        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalGrantItemRequest {
+    user_id: Uuid,
+    item_id: String,
+}
+
+async fn internal_grant_item(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalGrantItemRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.grant_item(req.user_id, &req.item_id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+async fn internal_wallet_balance(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.balance(id).await {
+        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+async fn internal_wallet_ledger(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.wallets.ledger(id).await)
+}
+
+async fn internal_wallet_inventory(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.wallets.inventory(id).await)
+}
+
+async fn internal_rating(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.ratings.rating(id).await)
+}
+
+#[derive(Deserialize)]
+struct InternalRatingApplyRequest {
+    match_id: Uuid,
+    players: serde_json::Value,
+    winner_team: i16,
+}
+
+async fn internal_rating_apply(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalRatingApplyRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state
+        .ratings
+        .apply_match_rating(req.match_id, &req.players, req.winner_team)
+        .await
+    {
+        Ok(changes) => Json(serde_json::json!({ "changes": changes })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalLeaderboardQuery {
+    limit: Option<usize>,
+}
+
+async fn internal_rating_leaderboard(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<InternalLeaderboardQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.ratings.leaderboard(q.limit.unwrap_or(50).min(500)).await)
+}
+
+#[derive(Deserialize)]
+struct GuestLoginRequest {
+    display_name: String,
+    /// Persistent per-install id: same device = same account.
+    device_id: Option<String>,
+}
+
+async fn guest_login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<GuestLoginRequest>,
+) -> Response {
+    if !state.ip_limiter.check(&addr.ip().to_string()) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response();
+    }
+    let Some(name) = validate_display_name(&req.display_name) else {
+        return (StatusCode::BAD_REQUEST, "invalid display_name").into_response();
+    };
+    let login = match req.device_id.as_deref().map(str::trim).filter(|d| d.len() >= 8 && d.len() <= 128) {
+        Some(device_id) => state.users.get_or_create_device_user(device_id, &name).await,
+        None => state.guest_auth.login(&name).await,
+    };
+    match login {
+        Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
+            Ok(token) => Json(serde_json::json!({
+                "user_id": user.id,
+                "display_name": user.display_name,
+                "token": token,
+            }))
+            .into_response(),
+            Err(err) => {
+                tracing::error!(%err, "jwt issue failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
+            }
+        },
+        Err(err) => {
+            tracing::error!(%err, "guest login failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
+        }
+    }
+}
+
+
+fn bearer_user(state: &AppState, headers: &HeaderMap) -> Option<Uuid> {
+    let token = headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")?;
+    verify_token(&state.config.jwt_secret, token).ok().map(|c| c.sub)
+}
+
+/// Wallet sync: online balance is server-authoritative.
+async fn wallet_balance(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    // Starter grant once, so a fresh account can enter matches.
+    let ledger = state.wallets.ledger(user_id).await.unwrap_or_default();
+    if ledger.is_empty() {
+        let _ = state.wallets.credit(user_id, 200, "starter", Some("starter")).await;
+    }
+    let balance = state.wallets.balance(user_id).await.unwrap_or(0);
+    Json(serde_json::json!({"balance_shahi": balance})).into_response()
+}
+
+#[derive(Deserialize)]
+struct RewardedAdRequest { idempotency_key: String }
+
+/// Rewarded ad: +۱۰۰ شاهی, idempotent per key (replay = no-op).
+async fn rewarded_ad(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RewardedAdRequest>,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let key = req.idempotency_key.trim();
+    if key.len() < 8 || key.len() > 128 {
+        return (StatusCode::BAD_REQUEST, "invalid idempotency_key").into_response();
+    }
+    // Daily cap: at most ۵ rewarded credits per UTC day.
+    let day = crate::repo::now_unix() / 86_400;
+    let ledger = state.wallets.ledger(user_id).await.unwrap_or_default();
+    let today = ledger.iter().filter(|e| e.reason == "rewarded_ad" && e.created_at / 86_400 == day).count();
+    let reference = format!("rewarded_ad:{key}");
+    let already = ledger.iter().any(|e| e.reference.as_deref() == Some(reference.as_str()));
+    if !already && today >= 5 {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"daily_cap","message_fa":"سهمیه امروز تبلیغ تموم شده"}))).into_response();
+    }
+    match state.wallets.credit(user_id, 100, "rewarded_ad", Some(&reference)).await {
+        Ok(balance) => Json(serde_json::json!({"balance_shahi": balance})).into_response(),
+        Err(err) => { tracing::error!(%err, "rewarded ad credit failed"); (StatusCode::INTERNAL_SERVER_ERROR, "wallet failed").into_response() }
+    }
+}
+
+fn valid_email(email: &str) -> Option<String> {
+    let e = email.trim().to_lowercase();
+    let (local, domain) = e.split_once('@')?;
+    if local.is_empty() || local.len() > 64 || !domain.contains('.')
+        || domain.starts_with('.') || domain.ends_with('.')
+        || e.chars().any(|c| c.is_whitespace() || c.is_control()) || e.len() > 254 {
+        return None;
+    }
+    Some(e)
+}
+
+fn code_hash(secret: &str, email: &str, code: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    secret.hash(&mut h); email.hash(&mut h); code.hash(&mut h);
+    h.finish()
+}
+
+#[derive(Deserialize)]
+struct EmailRequest { email: String }
+
+async fn email_request(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<EmailRequest>,
+) -> Response {
+    if !state.ip_limiter.check(&addr.ip().to_string()) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"کمی صبر کن و دوباره بیازما"}))).into_response();
+    }
+    let Some(email) = valid_email(&req.email) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"رایانامه درست نیست"}))).into_response();
+    };
+    let (Some(host), Some(from)) = (state.config.smtp_host.clone(), state.config.smtp_from.clone()) else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_not_configured","message_fa":"فرستادن نشانه به رایانامه هنوز روشن نشده؛ چون مهمان وارد شو"}))).into_response();
+    };
+    let now = crate::repo::now_unix();
+    {
+        let codes = state.email_codes.lock().expect("email codes");
+        if let Some((_, _, _, last)) = codes.get(&email) {
+            if now - last < 60 {
+                return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"نشانه تازه فرستاده شد؛ یک دقیقه صبر کن"}))).into_response();
+            }
+        }
+    }
+    let code = format!("{:06}", rand::thread_rng().gen_range(0..1_000_000));
+    // Send first; only store the code if SMTP accepted it.
+    let sent = send_code_email(&state.config, &host, &from, &email, &code).await;
+    if let Err(err) = sent {
+        tracing::error!(%err, "email code send failed");
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":"smtp_failed","message_fa":"نشانه فرستاده نشد؛ دوباره بیازما"}))).into_response();
+    }
+    state.email_codes.lock().expect("email codes").insert(
+        email.clone(),
+        (code_hash(&state.config.jwt_secret, &email, &code), now + 600, 0, now),
+    );
+    Json(serde_json::json!({"ok": true, "message_fa": "نشانه به رایانامه‌ت فرستاده شد"})).into_response()
+}
+
+async fn send_code_email(
+    config: &ServerConfig, host: &str, from: &str, to: &str, code: &str,
+) -> Result<(), String> {
+    use lettre::transport::smtp::authentication::Credentials;
+    use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+    let email = Message::builder()
+        .from(from.parse().map_err(|e| format!("from: {e}"))?)
+        .to(to.parse().map_err(|e| format!("to: {e}"))?)
+        .subject("نشانه ورود حکم شاه")
+        .body(format!("نشانه ورود تو به حکم شاه: {code}\nاین نشانه ۱۰ دقیقه کار می‌کند."))
+        .map_err(|e| e.to_string())?;
+    let mut builder = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)
+        .map_err(|e| e.to_string())?
+        .port(config.smtp_port);
+    if let (Some(user), Some(pass)) = (&config.smtp_user, &config.smtp_pass) {
+        builder = builder.credentials(Credentials::new(user.clone(), pass.clone()));
+    }
+    builder.build().send(email).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct EmailVerify { email: String, code: String, display_name: Option<String> }
+
+async fn email_verify(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<EmailVerify>,
+) -> Response {
+    if !state.ip_limiter.check(&addr.ip().to_string()) {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"کمی صبر کن و دوباره بیازما"}))).into_response();
+    }
+    let Some(email) = valid_email(&req.email) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"رایانامه درست نیست"}))).into_response();
+    };
+    let now = crate::repo::now_unix();
+    let ok = {
+        let mut codes = state.email_codes.lock().expect("email codes");
+        match codes.get_mut(&email) {
+            Some((hash, expiry, attempts, _)) => {
+                *attempts += 1;
+                let good = *expiry >= now && *attempts <= 5
+                    && *hash == code_hash(&state.config.jwt_secret, &email, req.code.trim());
+                if good || *attempts > 5 { codes.remove(&email); }
+                good
+            }
+            None => false,
+        }
+    };
+    if !ok {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"bad_code","message_fa":"نشانه درست نیست یا زمانش گذشته"}))).into_response();
+    }
+    let name = req.display_name.as_deref().and_then(validate_display_name)
+        .unwrap_or_else(|| email.split('@').next().unwrap_or("بازیکن").to_string());
+    match state.users.get_or_create_email_user(&email, &name).await {
+        Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
+            Ok(token) => Json(serde_json::json!({
+                "user_id": user.id, "display_name": user.display_name,
+                "username": user.username, "avatar_id": user.avatar_id,
+                "needs_username": user.username.is_none(), "token": token,
+            })).into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response(),
+        },
+        Err(err) => {
+            tracing::error!(%err, "email login failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct GoogleLoginRequest {
+    id_token: String,
+}
+
+/// Google sign-in: verify ID token (JWKS + audience), register or
+/// load the user keyed by Google `sub`, issue the game JWT.
+/// Response adds `needs_username` for the first-login username pick.
+async fn google_login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<GoogleLoginRequest>,
+) -> Response {
+    if !state.ip_limiter.check(&addr.ip().to_string()) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response();
+    }
+    let Some(client_id) = state.config.google_client_id.clone() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "google_not_configured",
+                "message_fa": "ورود با گوگل هنوز فعال نشده",
+            })),
+        )
+            .into_response();
+    };
+    let jwks = match crate::auth::fetch_google_jwks().await {
+        Ok(jwks) => jwks,
+        Err(err) => {
+            tracing::error!(%err, "google jwks fetch failed");
+            return (StatusCode::BAD_GATEWAY, "auth failed").into_response();
+        }
+    };
+    let claims = match crate::auth::verify_google_id_token(&req.id_token, &jwks, &client_id) {
+        Ok(claims) => claims,
+        Err(_) => return (StatusCode::UNAUTHORIZED, "invalid google token").into_response(),
+    };
+    let name = claims
+        .name
+        .as_deref()
+        .and_then(validate_display_name)
+        .unwrap_or_else(|| "بازیکن".into());
+    match state
+        .users
+        .get_or_create_google_user(&claims.sub, &name)
+        .await
+    {
+        Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
+            Ok(token) => Json(serde_json::json!({
+                "user_id": user.id,
+                "display_name": user.display_name,
+                "username": user.username,
+                "avatar_id": user.avatar_id,
+                "needs_username": user.username.is_none(),
+                "token": token,
+            }))
+            .into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response(),
+        },
+        Err(err) => {
+            tracing::error!(%err, "google login failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
+        }
+    }
+}
+
+fn bearer_claims(state: &AppState, headers: &HeaderMap) -> Option<crate::auth::Claims> {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))?;
+    verify_token(&state.config.jwt_secret, token).ok()
+}
+
+#[derive(Deserialize)]
+struct UsernameCheckQuery {
+    name: String,
+}
+
+async fn check_username(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<UsernameCheckQuery>,
+) -> Response {
+    let Some(name) = crate::auth::validate_username(&query.name) else {
+        return Json(serde_json::json!({
+            "available": false,
+            "reason": "invalid",
+            "message_fa": "نام کاربری باید ۳ تا ۲۰ حرف فارسی/انگلیسی، عدد یا _ باشد",
+        }))
+        .into_response();
+    };
+    match state.users.username_taken(&name, None).await {
+        Ok(false) => Json(serde_json::json!({ "available": true })).into_response(),
+        Ok(true) => Json(serde_json::json!({
+            "available": false,
+            "reason": "taken",
+            "suggestions": crate::auth::username_suggestions(&name),
+        }))
+        .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "check failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetUsernameRequest {
+    username: String,
+    #[serde(default = "default_avatar")]
+    avatar_id: i64,
+}
+
+fn default_avatar() -> i64 {
+    1
+}
+
+/// First-login username pick (and later change, once per 30 days).
+async fn set_username(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetUsernameRequest>,
+) -> Response {
+    let Some(claims) = bearer_claims(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+    };
+    let Some(name) = crate::auth::validate_username(&req.username) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "invalid_username",
+                "message_fa": "نام کاربری باید ۳ تا ۲۰ حرف فارسی/انگلیسی، عدد یا _ باشد",
+            })),
+        )
+            .into_response();
+    };
+    match state
+        .users
+        .set_username(claims.sub, &name, req.avatar_id.clamp(1, 12))
+        .await
+    {
+        Ok(user) => Json(serde_json::json!({
+            "user_id": user.id,
+            "username": user.username,
+            "avatar_id": user.avatar_id,
+        }))
+        .into_response(),
+        Err(err) if err.0 == "username_taken" => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "username_taken",
+                "message_fa": "این نام کاربری گرفته شده",
+                "suggestions": crate::auth::username_suggestions(&name),
+            })),
+        )
+            .into_response(),
+        Err(err) if err.0 == "username_change_too_soon" => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "username_change_too_soon",
+                "message_fa": "تغییر نام کاربری هر ۳۰ روز یک بار ممکن است",
+            })),
+        )
+            .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "set username failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WsQuery {
+    token: Option<String>,
+}
+
+async fn ws_upgrade(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(query): Query<WsQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|s| s.to_string())
+        .or(query.token);
+    let Some(token) = token else {
+        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+    };
+    let claims = match verify_token(&state.config.jwt_secret, &token) {
+        Ok(claims) => claims,
+        Err(_) => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+    };
+    // The user must exist (guest users are created at login).
+    match state.users.get_user(claims.sub).await {
+        Ok(Some(_)) => {}
+        _ => return (StatusCode::UNAUTHORIZED, "unknown user").into_response(),
+    }
+    let ip = addr.ip().to_string();
+    ws.on_upgrade(move |socket| handle_socket(state, socket, claims.sub, claims.name, ip))
+}
+
+async fn handle_socket(
+    state: Arc<AppState>,
+    socket: WebSocket,
+    user_id: Uuid,
+    display_name: String,
+    ip: String,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let forward = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if sink.send(Message::Text(frame.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let send = |msg: &ServerMsg| {
+        let _ = tx.try_send(msg.to_wire());
+    };
+    send(&ServerMsg::Welcome { user_id });
+    state.register_online(user_id, &display_name, &tx);
+    // Reconnect: reattach to an existing seat, if any.
+    state.attach_existing_seat(user_id, &tx).await;
+
+    while let Some(frame) = stream.next().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => break,
+        };
+        match frame {
+            Message::Text(text) => {
+                if !state.user_limiter.check(&user_id.to_string()) || !state.ip_limiter.check(&ip) {
+                    send(&ServerMsg::error(
+                        "rate_limited",
+                        "درخواست‌ها زیاد است، کمی صبر کن",
+                    ));
+                    continue;
+                }
+                match parse_client_msg(&text) {
+                    Ok(msg) => {
+                        state.dispatch(user_id, &display_name, &tx, msg).await;
+                    }
+                    Err(err) => send(&err.to_server_msg()),
+                }
+            }
+            Message::Ping(payload) => {
+                let _ = tx.try_send(ServerMsg::Pong.to_wire());
+                let _ = payload;
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    state.unregister_online(user_id);
+    state.handle_disconnect(user_id).await;
+    forward.abort();
+}
+
+impl AppState {
+    /// On (re)connect: if the user holds a seat, reattach this socket.
+    async fn attach_existing_seat(&self, user_id: Uuid, tx: &mpsc::Sender<String>) {
+        enum Attach {
+            Playing(mpsc::Sender<TableCmd>, u8),
+            Waiting(Uuid),
+            None,
+        }
+        let attach = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            // Refresh queue socket if queued.
+            if let Some(key) = reg.queued_users.get(&user_id).copied() {
+                if let Some(queue) = reg.queues.get_mut(&key) {
+                    for entry in queue.iter_mut() {
+                        if entry.user_id == user_id {
+                            entry.tx = tx.clone();
+                        }
+                    }
+                }
+            }
+            match reg.user_seat.get(&user_id).copied() {
+                Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
+                    Some(room) if room.status == RoomStatus::Playing => {
+                        match room.table_tx.clone() {
+                            Some(table_tx) => Attach::Playing(table_tx, seat),
+                            None => Attach::None,
+                        }
+                    }
+                    Some(room) => {
+                        if let Occupant::Human { tx: seat_tx, .. } = &mut room.seats[seat as usize]
+                        {
+                            *seat_tx = Some(tx.clone());
+                        }
+                        Attach::Waiting(room_id)
+                    }
+                    None => Attach::None,
+                },
+                None => Attach::None,
+            }
+        };
+        match attach {
+            Attach::Playing(table_tx, seat) => {
+                let _ = table_tx
+                    .send(TableCmd::Connect {
+                        seat,
+                        tx: tx.clone(),
+                    })
+                    .await;
+            }
+            Attach::Waiting(room_id) => self.broadcast_room_state(room_id),
+            Attach::None => {}
+        }
+    }
+
+    async fn handle_disconnect(&self, user_id: Uuid) {
+        enum Gone {
+            Playing(mpsc::Sender<TableCmd>, u8),
+            Waiting(Uuid),
+            None,
+        }
+        let gone = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            match reg.user_seat.get(&user_id).copied() {
+                Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
+                    Some(room) if room.status == RoomStatus::Playing => {
+                        match room.table_tx.clone() {
+                            Some(table_tx) => Gone::Playing(table_tx, seat),
+                            None => Gone::None,
+                        }
+                    }
+                    Some(room) => {
+                        // Waiting room: free the seat. If the host left,
+                        // close the room and free everyone — and tell
+                        // the remaining members, or they sit in the
+                        // waiting room forever with no error.
+                        if room.host == user_id {
+                            let members: Vec<Uuid> = room
+                                .seats
+                                .iter()
+                                .filter_map(|o| match o {
+                                    Occupant::Human { user_id, .. } => Some(*user_id),
+                                    _ => None,
+                                })
+                                .collect();
+                            let notify: Vec<mpsc::Sender<String>> = room
+                                .seats
+                                .iter()
+                                .filter_map(|o| match o {
+                                    Occupant::Human {
+                                        user_id: member,
+                                        tx: Some(tx),
+                                        ..
+                                    } if *member != user_id => Some(tx.clone()),
+                                    _ => None,
+                                })
+                                .collect();
+                            let code = room.code.clone();
+                            // Drop the room borrow before touching the
+                            // rest of the registry.
+                            let _ = room;
+                            for member in members {
+                                reg.user_seat.remove(&member);
+                            }
+                            if let Some(code) = code {
+                                reg.code_to_room.remove(&code);
+                            }
+                            reg.rooms.remove(&room_id);
+                            let wire = ServerMsg::error(
+                                "host_left",
+                                "میزبان اتاق را ترک کرد؛ اتاق بسته شد",
+                            )
+                            .to_wire();
+                            for tx in notify {
+                                let _ = tx.try_send(wire.clone());
+                            }
+                            Gone::None
+                        } else {
+                            room.seats[seat as usize] = Occupant::Empty;
+                            let _ = room;
+                            reg.user_seat.remove(&user_id);
+                            Gone::Waiting(room_id)
+                        }
+                    }
+                    None => Gone::None,
+                },
+                None => Gone::None,
+            }
+        };
+        match gone {
+            Gone::Playing(table_tx, seat) => {
+                let _ = table_tx.send(TableCmd::Disconnect { seat }).await;
+            }
+            Gone::Waiting(room_id) => self.broadcast_room_state(room_id),
+            Gone::None => {}
+        }
+    }
+
+    async fn dispatch(
+        self: &Arc<Self>,
+        user_id: Uuid,
+        display_name: &str,
+        tx: &mpsc::Sender<String>,
+        msg: ClientMsg,
+    ) {
+        let result = match msg {
+            ClientMsg::Ping => {
+                let _ = tx.try_send(ServerMsg::Pong.to_wire());
+                Ok(())
+            }
+            ClientMsg::CreateRoom {
+                game,
+                rules,
+                bot_fill,
+                bot_fill_timeout_ms,
+                turn_timeout_ms,
+            } => {
+                self.create_room(
+                    user_id,
+                    display_name,
+                    tx,
+                    game,
+                    rules,
+                    bot_fill,
+                    bot_fill_timeout_ms,
+                    turn_timeout_ms,
+                )
+                .await
+            }
+            ClientMsg::JoinRoom { code } => self.join_room(user_id, display_name, tx, &code).await,
+            ClientMsg::QuickMatch {
+                game,
+                rules,
+                bot_fill_timeout_ms,
+                turn_timeout_ms,
+            } => {
+                self.quick_match(
+                    user_id,
+                    display_name,
+                    tx,
+                    game,
+                    rules,
+                    bot_fill_timeout_ms,
+                    turn_timeout_ms,
+                )
+                .await
+            }
+            ClientMsg::LeaveQueue => {
+                self.leave_queue(user_id);
+                Ok(())
+            }
+            ClientMsg::StartRoom => self.start_room(user_id).await,
+            ClientMsg::LeaveRoom => self.leave_room(user_id).await,
+            ClientMsg::Action { seq, action } => self.forward_action(user_id, seq, action).await,
+            ClientMsg::Resync => self.resync(user_id).await,
+            ClientMsg::Chat { text } => self.chat(user_id, display_name, "text", text, None).await,
+            ClientMsg::QuickChat { phrase_id } => match crate::chat::quick_phrase(&phrase_id) {
+                Some(text) => {
+                    self.chat(
+                        user_id,
+                        display_name,
+                        "quick",
+                        text.to_string(),
+                        Some(phrase_id),
+                    )
+                    .await
+                }
+                None => Err(ProtocolError::new(
+                    "malformed_message",
+                    "پیام آماده نامعتبر است",
+                )),
+            },
+            ClientMsg::Mute { seat, muted } => self.mute(user_id, seat, muted).await,
+            ClientMsg::Report { seat, reason } => self.report(user_id, seat, reason).await,
+            ClientMsg::LobbyJoin => {
+                self.lobby_join(user_id);
+                Ok(())
+            }
+            ClientMsg::LobbyLeave => {
+                self.lobby_leave(user_id);
+                Ok(())
+            }
+            ClientMsg::LobbyChat { text } => self.lobby_chat(user_id, display_name, text),
+            ClientMsg::LobbyMute {
+                user_id: target,
+                muted,
+            } => {
+                self.lobby_mute(user_id, target, muted);
+                Ok(())
+            }
+            ClientMsg::LobbyReport {
+                user_id: target,
+                reason,
+            } => self.lobby_report(user_id, target, reason).await,
+            ClientMsg::FriendRequest { user_id: target } => {
+                self.friend_request(user_id, display_name, target)
+            }
+            ClientMsg::FriendAccept { user_id: target } => {
+                self.friend_accept(user_id, target);
+                Ok(())
+            }
+            ClientMsg::FriendDecline { user_id: target } => {
+                self.friend_decline(user_id, target);
+                Ok(())
+            }
+            ClientMsg::FriendList => {
+                self.send_friend_list(user_id);
+                Ok(())
+            }
+            ClientMsg::GameInvite { user_id: target } => {
+                self.game_invite(user_id, display_name, target)
+            }
+        };
+        if let Err(err) = result {
+            let _ = tx.try_send(err.to_server_msg().to_wire());
+        }
+    }
+
+    // ---- public lobby chat + friends ----
+
+    fn register_online(&self, user_id: Uuid, display_name: &str, tx: &mpsc::Sender<String>) {
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.online
+                .insert(user_id, (display_name.to_string(), tx.clone()));
+            reg.names.insert(user_id, display_name.to_string());
+        }
+        // Keep the public-chat online count live even when the new
+        // connection never opens the lobby.
+        self.broadcast_lobby_presence();
+    }
+
+    fn unregister_online(&self, user_id: Uuid) {
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.online.remove(&user_id);
+            reg.lobby_members.remove(&user_id);
+        }
+        self.broadcast_lobby_presence();
+    }
+
+    fn public_user(reg: &Registry, user_id: Uuid) -> PublicUser {
+        PublicUser {
+            user_id,
+            display_name: reg
+                .names
+                .get(&user_id)
+                .cloned()
+                .unwrap_or_else(|| "بازیکن".into()),
+            online: reg.online.contains_key(&user_id),
+        }
+    }
+
+    fn broadcast_lobby_presence(&self) {
+        let (users, online_count, targets) = {
+            let reg = self.registry.lock().expect("registry lock");
+            let online_count = reg.online.len();
+            let users: Vec<PublicUser> = reg
+                .lobby_members
+                .iter()
+                .map(|id| Self::public_user(&reg, *id))
+                .collect();
+            let targets: Vec<mpsc::Sender<String>> = reg
+                .lobby_members
+                .iter()
+                .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
+                .collect();
+            (users, online_count, targets)
+        };
+        let wire = ServerMsg::LobbyPresence {
+            users,
+            online_count,
+        }
+        .to_wire();
+        for tx in targets {
+            let _ = tx.try_send(wire.clone());
+        }
+    }
+
+    fn lobby_join(&self, user_id: Uuid) {
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.lobby_members.insert(user_id);
+        }
+        self.broadcast_lobby_presence();
+    }
+
+    fn lobby_leave(&self, user_id: Uuid) {
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.lobby_members.remove(&user_id);
+        }
+        self.broadcast_lobby_presence();
+    }
+
+    fn lobby_chat(
+        &self,
+        user_id: Uuid,
+        display_name: &str,
+        text: String,
+    ) -> Result<(), ProtocolError> {
+        if !self.chat_limiter.check(&user_id.to_string()) {
+            return Err(ProtocolError::new(
+                "rate_limited",
+                "پیام‌ها زیاد است، کمی صبر کن",
+            ));
+        }
+        let text = crate::chat::sanitize_chat(&text)
+            .ok_or_else(|| ProtocolError::new("malformed_message", "پیام نامعتبر است"))?;
+        let targets = {
+            let reg = self.registry.lock().expect("registry lock");
+            if !reg.lobby_members.contains(&user_id) {
+                return Err(ProtocolError::new("not_in_lobby", "اول وارد چت عمومی شو"));
+            }
+            reg.lobby_members
+                .iter()
+                .filter(|id| {
+                    !reg.lobby_muted
+                        .get(id)
+                        .map(|m| m.contains(&user_id))
+                        .unwrap_or(false)
+                })
+                .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
+                .collect::<Vec<_>>()
+        };
+        let wire = ServerMsg::LobbyChat {
+            user_id,
+            display_name: display_name.to_string(),
+            text,
+        }
+        .to_wire();
+        for tx in targets {
+            let _ = tx.try_send(wire.clone());
+        }
+        Ok(())
+    }
+
+    fn lobby_mute(&self, user_id: Uuid, target: Uuid, muted: bool) {
+        let mut reg = self.registry.lock().expect("registry lock");
+        let entry = reg.lobby_muted.entry(user_id).or_default();
+        if muted {
+            entry.insert(target);
+        } else {
+            entry.remove(&target);
+        }
+    }
+
+    async fn lobby_report(
+        &self,
+        user_id: Uuid,
+        target: Uuid,
+        reason: Option<String>,
+    ) -> Result<(), ProtocolError> {
+        let record = ReportRecord {
+            id: Uuid::new_v4(),
+            reporter_user_id: user_id,
+            reported_user_id: Some(target),
+            room_id: None,
+            reason,
+            created_at: crate::repo::now_unix(),
+        };
+        let _ = self.moderation.save_report(&record).await;
+        let tx = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.online.get(&user_id).map(|(_, tx)| tx.clone())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(ServerMsg::ReportAck.to_wire());
+        }
+        Ok(())
+    }
+
+    fn friend_pair(a: Uuid, b: Uuid) -> (Uuid, Uuid) {
+        if a < b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    fn friend_request(
+        &self,
+        user_id: Uuid,
+        display_name: &str,
+        target: Uuid,
+    ) -> Result<(), ProtocolError> {
+        if target == user_id {
+            return Err(ProtocolError::malformed());
+        }
+        let notify = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            if reg
+                .friendships
+                .contains(&Self::friend_pair(user_id, target))
+            {
+                return Err(ProtocolError::new("already_friends", "همین حالا دوست هستید"));
+            }
+            // Mutual request = accept.
+            if reg.friend_requests.remove(&(target, user_id)) {
+                reg.friendships.insert(Self::friend_pair(user_id, target));
+                None
+            } else {
+                reg.friend_requests.insert((user_id, target));
+                reg.online.get(&target).map(|(_, tx)| tx.clone())
+            }
+        };
+        if let Some(tx) = notify {
+            let _ = tx.try_send(
+                ServerMsg::FriendRequestReceived {
+                    from: PublicUser {
+                        user_id,
+                        display_name: display_name.to_string(),
+                        online: true,
+                    },
+                }
+                .to_wire(),
+            );
+        }
+        self.send_friend_list(user_id);
+        self.send_friend_list(target);
+        Ok(())
+    }
+
+    fn friend_accept(&self, user_id: Uuid, target: Uuid) {
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            if reg.friend_requests.remove(&(target, user_id)) {
+                reg.friendships.insert(Self::friend_pair(user_id, target));
+            }
+        }
+        self.send_friend_list(user_id);
+        self.send_friend_list(target);
+    }
+
+    fn friend_decline(&self, user_id: Uuid, target: Uuid) {
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.friend_requests.remove(&(target, user_id));
+            reg.friend_requests.remove(&(user_id, target));
+        }
+        self.send_friend_list(user_id);
+        self.send_friend_list(target);
+    }
+
+    fn send_friend_list(&self, user_id: Uuid) {
+        let (msg, tx) = {
+            let reg = self.registry.lock().expect("registry lock");
+            let friends = reg
+                .friendships
+                .iter()
+                .filter(|(a, b)| *a == user_id || *b == user_id)
+                .map(|(a, b)| Self::public_user(&reg, if *a == user_id { *b } else { *a }))
+                .collect();
+            let incoming = reg
+                .friend_requests
+                .iter()
+                .filter(|(_, to)| *to == user_id)
+                .map(|(from, _)| Self::public_user(&reg, *from))
+                .collect();
+            let outgoing = reg
+                .friend_requests
+                .iter()
+                .filter(|(from, _)| *from == user_id)
+                .map(|(_, to)| Self::public_user(&reg, *to))
+                .collect();
+            (
+                ServerMsg::FriendList {
+                    friends,
+                    incoming,
+                    outgoing,
+                },
+                reg.online.get(&user_id).map(|(_, tx)| tx.clone()),
+            )
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(msg.to_wire());
+        }
+    }
+
+    fn game_invite(
+        &self,
+        user_id: Uuid,
+        display_name: &str,
+        target: Uuid,
+    ) -> Result<(), ProtocolError> {
+        let (code, tx) = {
+            let reg = self.registry.lock().expect("registry lock");
+            let code = reg
+                .user_seat
+                .get(&user_id)
+                .and_then(|(room_id, _)| reg.rooms.get(room_id))
+                .and_then(|room| room.code.clone())
+                .ok_or_else(|| {
+                    ProtocolError::new("no_room_code", "اول یک اتاق خصوصی بساز، بعد دعوت کن")
+                })?;
+            let tx = reg.online.get(&target).map(|(_, tx)| tx.clone());
+            (code, tx)
+        };
+        match tx {
+            Some(tx) => {
+                let _ = tx.try_send(
+                    ServerMsg::GameInvite {
+                        from: PublicUser {
+                            user_id,
+                            display_name: display_name.to_string(),
+                            online: true,
+                        },
+                        code,
+                    }
+                    .to_wire(),
+                );
+                Ok(())
+            }
+            None => Err(ProtocolError::new("user_offline", "این بازیکن آنلاین نیست")),
+        }
+    }
+
+    fn ensure_free(&self, reg: &Registry, user_id: Uuid) -> Result<(), ProtocolError> {
+        if reg.user_seat.contains_key(&user_id) || reg.queued_users.contains_key(&user_id) {
+            return Err(ProtocolError::new(
+                "already_in_room",
+                "همین حالا سر یک میز هستی",
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_room(
+        self: &Arc<Self>,
+        user_id: Uuid,
+        display_name: &str,
+        tx: &mpsc::Sender<String>,
+        game: GameKind,
+        rules: Option<serde_json::Value>,
+        bot_fill: Option<bool>,
+        bot_fill_timeout_ms: Option<u64>,
+        turn_timeout_ms: Option<u64>,
+    ) -> Result<(), ProtocolError> {
+        let rules = RoomRules::parse(game, rules)?;
+        let settings = self.settings_from(bot_fill, bot_fill_timeout_ms, turn_timeout_ms)?;
+        let room_id = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            self.ensure_free(&reg, user_id)?;
+            let code = generate_room_code(&reg);
+            let room_id = Uuid::new_v4();
+            let mut seats = [
+                Occupant::Empty,
+                Occupant::Empty,
+                Occupant::Empty,
+                Occupant::Empty,
+            ];
+            seats[0] = Occupant::Human {
+                user_id,
+                display_name: display_name.to_string(),
+                tx: Some(tx.clone()),
+            };
+            reg.code_to_room.insert(code.clone(), room_id);
+            reg.user_seat.insert(user_id, (room_id, 0));
+            reg.rooms.insert(
+                room_id,
+                Room {
+                    code: Some(code),
+                    rules,
+                    settings,
+                    host: user_id,
+                    status: RoomStatus::Waiting,
+                    seats,
+                    table_tx: None,
+                },
+            );
+            room_id
+        };
+        let _ = self.presence.set_presence(user_id, room_id).await;
+        self.broadcast_room_state(room_id);
+        Ok(())
+    }
+
+    async fn join_room(
+        self: &Arc<Self>,
+        user_id: Uuid,
+        display_name: &str,
+        tx: &mpsc::Sender<String>,
+        code: &str,
+    ) -> Result<(), ProtocolError> {
+        let code = normalize_room_code(&code);
+        let (room_id, full) = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            self.ensure_free(&reg, user_id)?;
+            let room_id = reg
+                .code_to_room
+                .get(&code)
+                .copied()
+                .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
+            let room = reg
+                .rooms
+                .get_mut(&room_id)
+                .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
+            if room.status != RoomStatus::Waiting {
+                return Err(ProtocolError::new("room_full", "این میز شروع شده است"));
+            }
+            let player_count = room.rules.player_count() as usize;
+            let seat = room.seats[..player_count]
+                .iter()
+                .position(|o| matches!(o, Occupant::Empty))
+                .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
+            room.seats[seat] = Occupant::Human {
+                user_id,
+                display_name: display_name.to_string(),
+                tx: Some(tx.clone()),
+            };
+            let full = room.seats[..player_count]
+                .iter()
+                .all(|o| matches!(o, Occupant::Human { .. }));
+            reg.user_seat.insert(user_id, (room_id, seat as u8));
+            (room_id, full)
+        };
+        let _ = self.presence.set_presence(user_id, room_id).await;
+        self.broadcast_room_state(room_id);
+        if full {
+            self.begin_match(room_id).await;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn quick_match(
+        self: &Arc<Self>,
+        user_id: Uuid,
+        display_name: &str,
+        tx: &mpsc::Sender<String>,
+        game: GameKind,
+        rules: Option<serde_json::Value>,
+        bot_fill_timeout_ms: Option<u64>,
+        turn_timeout_ms: Option<u64>,
+    ) -> Result<(), ProtocolError> {
+        let rules = RoomRules::parse(game, rules)?;
+        let player_count = rules.player_count();
+        let key = (game, player_count);
+        let settings = self.settings_from(Some(true), bot_fill_timeout_ms, turn_timeout_ms)?;
+        let (waiting, generation, timeout_ms) = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            self.ensure_free(&reg, user_id)?;
+            let (waiting, timeout_ms) = {
+                let queue = reg.queues.entry(key).or_default();
+                queue.push(QueueEntry {
+                    user_id,
+                    display_name: display_name.to_string(),
+                    tx: tx.clone(),
+                    rules,
+                    settings,
+                });
+                (queue.len(), queue[0].settings.bot_fill_timeout_ms)
+            };
+            reg.queued_users.insert(user_id, key);
+            let generation = {
+                let g = reg.queue_generation.entry(key).or_insert(0);
+                *g += 1;
+                *g
+            };
+            (waiting, generation, timeout_ms)
+        };
+        let _ = tx.try_send(
+            ServerMsg::QueueState {
+                game,
+                waiting,
+                player_count,
+            }
+            .to_wire(),
+        );
+        if waiting >= player_count as usize {
+            self.form_quick_match(game, player_count, false).await;
+        } else {
+            // Bot-fill timer: if this queue generation is still waiting
+            // after the timeout, match with bots filling empty seats.
+            let state = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+                let still = {
+                    let reg = state.registry.lock().expect("registry lock");
+                    reg.queue_generation.get(&key).copied() == Some(generation)
+                        && reg.queues.get(&key).is_some_and(|q| !q.is_empty())
+                };
+                if still {
+                    state.form_quick_match(game, player_count, true).await;
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Forms a quick-match room from the queue head. With `bot_fill`,
+    /// fewer than `player_count` humans is fine; otherwise exactly
+    /// `player_count` are taken.
+    async fn form_quick_match(self: &Arc<Self>, game: GameKind, player_count: u8, bot_fill: bool) {
+        let key = (game, player_count);
+        let room_id = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            let entries: Vec<QueueEntry> = {
+                let queue = reg.queues.entry(key).or_default();
+                if queue.is_empty() || (!bot_fill && queue.len() < player_count as usize) {
+                    return;
+                }
+                let take = queue.len().min(player_count as usize);
+                queue.drain(..take).collect()
+            };
+            for entry in &entries {
+                reg.queued_users.remove(&entry.user_id);
+            }
+            let generation = reg.queue_generation.entry(key).or_insert(0);
+            *generation += 1;
+            let room_id = Uuid::new_v4();
+            // First queued player's rules/settings win.
+            let rules = entries[0].rules.clone();
+            let settings = entries[0].settings;
+            let host = entries[0].user_id;
+            let mut seats = [
+                Occupant::Empty,
+                Occupant::Empty,
+                Occupant::Empty,
+                Occupant::Empty,
+            ];
+            for (i, entry) in entries.into_iter().enumerate() {
+                reg.user_seat.insert(entry.user_id, (room_id, i as u8));
+                seats[i] = Occupant::Human {
+                    user_id: entry.user_id,
+                    display_name: entry.display_name,
+                    tx: Some(entry.tx),
+                };
+            }
+            reg.rooms.insert(
+                room_id,
+                Room {
+                    code: None,
+                    rules,
+                    settings,
+                    host,
+                    status: RoomStatus::Waiting,
+                    seats,
+                    table_tx: None,
+                },
+            );
+            room_id
+        };
+        self.begin_match(room_id).await;
+    }
+
+    fn leave_queue(&self, user_id: Uuid) {
+        let mut reg = self.registry.lock().expect("registry lock");
+        if let Some(key) = reg.queued_users.remove(&user_id) {
+            if let Some(queue) = reg.queues.get_mut(&key) {
+                queue.retain(|e| e.user_id != user_id);
+            }
+            let generation = reg.queue_generation.entry(key).or_insert(0);
+            *generation += 1;
+        }
+    }
+
+    async fn start_room(self: &Arc<Self>, user_id: Uuid) -> Result<(), ProtocolError> {
+        let room_id = {
+            let reg = self.registry.lock().expect("registry lock");
+            let (room_id, _) = reg
+                .user_seat
+                .get(&user_id)
+                .copied()
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            let room = reg
+                .rooms
+                .get(&room_id)
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            if room.host != user_id {
+                return Err(ProtocolError::new(
+                    "not_host",
+                    "فقط سازنده اتاق می‌تواند بازی را شروع کند",
+                ));
+            }
+            if room.status != RoomStatus::Waiting {
+                return Err(ProtocolError::new(
+                    "match_not_started",
+                    "بازی همین حالا در جریان است",
+                ));
+            }
+            let humans = room
+                .seats
+                .iter()
+                .filter(|o| matches!(o, Occupant::Human { .. }))
+                .count();
+            if humans < room.rules.player_count() as usize && !room.settings.bot_fill {
+                return Err(ProtocolError::new("room_not_full", "میز هنوز پر نشده است"));
+            }
+            room_id
+        };
+        self.begin_match(room_id).await;
+        Ok(())
+    }
+
+    async fn leave_room(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+        // Leaving a waiting room frees the seat (host leaving closes it,
+        // same as disconnect). Leaving mid-match = disconnect semantics:
+        // the bot plays the seat.
+        self.handle_disconnect(user_id).await;
+        Ok(())
+    }
+
+    async fn forward_action(
+        &self,
+        user_id: Uuid,
+        seq: u64,
+        action: crate::protocol::Intent,
+    ) -> Result<(), ProtocolError> {
+        let (table_tx, seat) = {
+            let reg = self.registry.lock().expect("registry lock");
+            let (room_id, seat) = reg
+                .user_seat
+                .get(&user_id)
+                .copied()
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            let room = reg
+                .rooms
+                .get(&room_id)
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            match (&room.table_tx, room.status) {
+                (Some(tx), RoomStatus::Playing) => (tx.clone(), seat),
+                _ => {
+                    return Err(ProtocolError::new(
+                        "match_not_started",
+                        "بازی هنوز شروع نشده است",
+                    ))
+                }
+            }
+        };
+        table_tx
+            .send(TableCmd::Intent {
+                seat,
+                seq,
+                intent: action,
+            })
+            .await
+            .map_err(|_| ProtocolError::new("match_not_started", "بازی تمام شده است"))
+    }
+
+    /// Table chat: rate-limited, sanitized/filtered, relayed to the
+    /// room (waiting room via registry, live match via table actor).
+    async fn chat(
+        &self,
+        user_id: Uuid,
+        display_name: &str,
+        kind: &str,
+        text: String,
+        phrase_id: Option<String>,
+    ) -> Result<(), ProtocolError> {
+        if !self.chat_limiter.check(&user_id.to_string()) {
+            return Err(ProtocolError::new(
+                "rate_limited",
+                "پیام‌ها زیاد است، کمی صبر کن",
+            ));
+        }
+        let text = if kind == "text" {
+            crate::chat::sanitize_chat(&text)
+                .ok_or_else(|| ProtocolError::new("malformed_message", "پیام نامعتبر است"))?
+        } else {
+            text
+        };
+        enum Route {
+            Playing(mpsc::Sender<TableCmd>, u8),
+            Waiting(Vec<(mpsc::Sender<String>, String)>),
+        }
+        let route = {
+            let reg = self.registry.lock().expect("registry lock");
+            let (room_id, seat) = reg
+                .user_seat
+                .get(&user_id)
+                .copied()
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            let room = reg
+                .rooms
+                .get(&room_id)
+                .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            match (&room.table_tx, room.status) {
+                (Some(tx), RoomStatus::Playing) => Route::Playing(tx.clone(), seat),
+                _ => {
+                    let msg = ServerMsg::Chat {
+                        seat,
+                        display_name: display_name.to_string(),
+                        kind: kind.to_string(),
+                        text: text.clone(),
+                        phrase_id: phrase_id.clone(),
+                    };
+                    let frames = room
+                        .seats
+                        .iter()
+                        .filter_map(|occupant| match occupant {
+                            Occupant::Human { tx: Some(tx), .. } => {
+                                Some((tx.clone(), msg.to_wire()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    Route::Waiting(frames)
+                }
+            }
+        };
+        match route {
+            Route::Playing(table_tx, seat) => table_tx
+                .send(TableCmd::Chat {
+                    seat,
+                    kind: kind.to_string(),
+                    text,
+                    phrase_id,
+                })
+                .await
+                .map_err(|_| ProtocolError::new("match_not_started", "بازی تمام شده است")),
+            Route::Waiting(frames) => {
+                for (tx, frame) in frames {
+                    let _ = tx.try_send(frame);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn mute(&self, user_id: Uuid, muted_seat: u8, muted: bool) -> Result<(), ProtocolError> {
+        if muted_seat > 3 {
+            return Err(ProtocolError::malformed());
+        }
+        let target = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.user_seat
+                .get(&user_id)
+                .copied()
+                .and_then(|(room_id, seat)| {
+                    reg.rooms
+                        .get(&room_id)
+                        .and_then(|room| room.table_tx.clone().map(|tx| (tx, seat)))
+                })
+        };
+        if let Some((table_tx, seat)) = target {
+            let _ = table_tx
+                .send(TableCmd::Mute {
+                    seat,
+                    muted_seat,
+                    muted,
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn report(
+        &self,
+        user_id: Uuid,
+        seat: u8,
+        reason: Option<String>,
+    ) -> Result<(), ProtocolError> {
+        if seat > 3 {
+            return Err(ProtocolError::malformed());
+        }
+        let (room_id, reported_user_id) = {
+            let reg = self.registry.lock().expect("registry lock");
+            match reg.user_seat.get(&user_id).copied() {
+                Some((room_id, _)) => {
+                    let reported = reg.rooms.get(&room_id).and_then(|room| {
+                        match room.seats.get(seat as usize) {
+                            Some(Occupant::Human { user_id, .. }) => Some(*user_id),
+                            _ => None,
+                        }
+                    });
+                    (Some(room_id), reported)
+                }
+                None => (None, None),
+            }
+        };
+        let record = ReportRecord {
+            id: Uuid::new_v4(),
+            reporter_user_id: user_id,
+            reported_user_id,
+            room_id,
+            reason: reason.map(|r| r.chars().take(500).collect()),
+            created_at: crate::repo::now_unix(),
+        };
+        self.moderation
+            .save_report(&record)
+            .await
+            .map_err(|_| ProtocolError::new("malformed_message", "ثبت گزارش ناموفق بود"))?;
+        // Ack through the reporter's socket if we can find it.
+        let tx = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.user_seat
+                .get(&user_id)
+                .copied()
+                .and_then(|(room_id, seat)| {
+                    reg.rooms
+                        .get(&room_id)
+                        .and_then(|room| match room.seats.get(seat as usize) {
+                            Some(Occupant::Human { tx, .. }) => tx.clone(),
+                            _ => None,
+                        })
+                })
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(ServerMsg::ReportAck.to_wire());
+        }
+        Ok(())
+    }
+
+    async fn resync(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+        let target = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.user_seat
+                .get(&user_id)
+                .copied()
+                .and_then(|(room_id, seat)| {
+                    reg.rooms
+                        .get(&room_id)
+                        .and_then(|room| room.table_tx.clone().map(|tx| (tx, seat)))
+                })
+        };
+        if let Some((table_tx, seat)) = target {
+            let _ = table_tx.send(TableCmd::Resync { seat }).await;
+        }
+        Ok(())
+    }
+
+    /// Transitions a waiting room to playing: bots fill empty seats,
+    /// the table actor spawns and broadcasts initial state.
+    async fn begin_match(self: &Arc<Self>, room_id: Uuid) {
+        let spawn = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            let Some(room) = reg.rooms.get_mut(&room_id) else {
+                return;
+            };
+            if room.status != RoomStatus::Waiting {
+                return;
+            }
+            room.status = RoomStatus::Playing;
+            let player_count = room.rules.player_count() as usize;
+            let mut assignments: Vec<SeatAssignment> = Vec::with_capacity(player_count);
+            let mut initial_tx: Vec<Option<mpsc::Sender<String>>> =
+                Vec::with_capacity(player_count);
+            for occupant in room.seats[..player_count].iter_mut() {
+                match occupant {
+                    Occupant::Human {
+                        user_id,
+                        display_name,
+                        tx,
+                    } => {
+                        assignments.push(SeatAssignment::Human {
+                            user_id: *user_id,
+                            display_name: display_name.clone(),
+                        });
+                        initial_tx.push(tx.clone());
+                    }
+                    Occupant::Empty | Occupant::Bot => {
+                        *occupant = Occupant::Bot;
+                        assignments.push(SeatAssignment::Bot);
+                        initial_tx.push(None);
+                    }
+                }
+            }
+            TableSpawn {
+                room_id,
+                room_code: room.code.clone(),
+                rules: room.rules.clone(),
+                settings: room.settings,
+                seats: assignments,
+                initial_tx,
+                config: self.config.clone(),
+                supervisor_tx: self.supervisor_tx.clone(),
+            }
+        };
+        // Online entry: ۵۰ شاهی from every HUMAN seat only (bots
+        // pay nothing). Insufficient balance blocks the match:
+        // nobody is debited and the room returns to waiting.
+        let humans: Vec<Uuid> = spawn.seats.iter().filter_map(|seat| match seat {
+            SeatAssignment::Human { user_id, .. } => Some(*user_id),
+            SeatAssignment::Bot => None,
+        }).collect();
+        let mut insufficient: Option<Uuid> = None;
+        for user_id in &humans {
+            let ledger = self.wallets.ledger(*user_id).await.unwrap_or_default();
+            if ledger.is_empty() {
+                let _ = self.wallets.credit(*user_id, 200, "starter", Some("starter")).await;
+            }
+            if self.wallets.balance(*user_id).await.unwrap_or(0) < 50 {
+                insufficient = Some(*user_id);
+                break;
+            }
+        }
+        if let Some(broke) = insufficient {
+            {
+                let mut reg = self.registry.lock().expect("registry lock");
+                if let Some(room) = reg.rooms.get_mut(&room_id) {
+                    room.status = RoomStatus::Waiting;
+                    for occupant in room.seats.iter_mut() {
+                        if matches!(occupant, Occupant::Bot) {
+                            *occupant = Occupant::Empty;
+                        }
+                    }
+                }
+            }
+            for (seat, tx) in spawn.seats.iter().zip(spawn.initial_tx.iter()) {
+                if let (SeatAssignment::Human { user_id, .. }, Some(tx)) = (seat, tx) {
+                    let message = if *user_id == broke {
+                        "شاهی برخطت برای ورود (۵۰) بس نیست؛ تبلیغ ببین یا شاهی بگیر"
+                    } else {
+                        "بازی آغاز نشد؛ شاهی یکی از بازیکن‌ها بس نیست"
+                    };
+                    let _ = tx.try_send(ServerMsg::Error {
+                        code: "insufficient_shahi".to_string(),
+                        message_fa: message.to_string(),
+                    }.to_wire());
+                }
+            }
+            self.broadcast_room_state(room_id);
+            return;
+        }
+        let mut collected: i64 = 0;
+        let mut debited: Vec<Uuid> = Vec::new();
+        let mut debit_failed = false;
+        for user_id in &humans {
+            let reference = format!("match_entry:{}", spawn.room_id);
+            match self.wallets.debit(*user_id, 50, "match_entry", Some(&reference)).await {
+                Ok(_) => {
+                    collected += 50;
+                    debited.push(*user_id);
+                }
+                Err(err) => {
+                    // Fail closed: never start a paid match when an
+                    // entry could not be collected (e.g. primary
+                    // unreachable from the secondary server).
+                    tracing::warn!(%err, %user_id, "online entry debit failed after balance check");
+                    debit_failed = true;
+                    break;
+                }
+            }
+        }
+        if debit_failed {
+            for user_id in &debited {
+                let reference = format!("match_entry_refund:{}", spawn.room_id);
+                let _ = self
+                    .wallets
+                    .credit(*user_id, 50, "match_entry_refund", Some(&reference))
+                    .await;
+            }
+            {
+                let mut reg = self.registry.lock().expect("registry lock");
+                if let Some(room) = reg.rooms.get_mut(&room_id) {
+                    room.status = RoomStatus::Waiting;
+                    for occupant in room.seats.iter_mut() {
+                        if matches!(occupant, Occupant::Bot) {
+                            *occupant = Occupant::Empty;
+                        }
+                    }
+                }
+            }
+            for (seat, tx) in spawn.seats.iter().zip(spawn.initial_tx.iter()) {
+                if matches!(seat, SeatAssignment::Human { .. }) {
+                    if let Some(tx) = tx {
+                        let _ = tx.try_send(ServerMsg::Error {
+                            code: "wallet_unavailable".to_string(),
+                            message_fa: "بازی آغاز نشد؛ شاهی برخط در دسترس نیست، کمی بعد بیازما".to_string(),
+                        }.to_wire());
+                    }
+                }
+            }
+            self.broadcast_room_state(room_id);
+            return;
+        }
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.pots.insert(room_id, collected);
+        }
+        let table_tx = spawn_table(spawn);
+        {
+            let mut reg = self.registry.lock().expect("registry lock");
+            if let Some(room) = reg.rooms.get_mut(&room_id) {
+                room.table_tx = Some(table_tx);
+            }
+        }
+        self.broadcast_room_state(room_id);
+    }
+
+    fn broadcast_room_state(&self, room_id: Uuid) {
+        let frames: Vec<(mpsc::Sender<String>, String)> = {
+            let reg = self.registry.lock().expect("registry lock");
+            let Some(room) = reg.rooms.get(&room_id) else {
+                return;
+            };
+            let player_count = room.rules.player_count();
+            let seats: Vec<SeatInfo> = room.seats[..player_count as usize]
+                .iter()
+                .enumerate()
+                .map(|(i, occupant)| match occupant {
+                    Occupant::Empty => SeatInfo::empty(i as u8),
+                    Occupant::Bot => SeatInfo::bot(i as u8),
+                    Occupant::Human {
+                        display_name, tx, ..
+                    } => SeatInfo::human(i as u8, display_name, tx.is_some(), false),
+                })
+                .collect();
+            let status = match room.status {
+                RoomStatus::Waiting => "waiting",
+                RoomStatus::Playing => "playing",
+                RoomStatus::Finished => "finished",
+            };
+            room.seats
+                .iter()
+                .enumerate()
+                .filter_map(|(i, occupant)| match occupant {
+                    Occupant::Human { tx: Some(tx), .. } => {
+                        let msg = ServerMsg::RoomState {
+                            room_id,
+                            code: room.code.clone(),
+                            game: room.rules.game(),
+                            status: status.to_string(),
+                            your_seat: Some(i as u8),
+                            player_count,
+                            seats: seats.clone(),
+                        };
+                        Some((tx.clone(), msg.to_wire()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        for (tx, frame) in frames {
+            let _ = tx.try_send(frame);
+        }
+    }
+}
+
+/// Invite codes: 6 chars from an unambiguous alphabet (no 0/O/1/I/L).
+const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/// Normalizes a code typed by a player to the generated form, the same
+/// way the LAN client does: Persian/Arabic digits → ASCII, uppercase,
+/// keep only alphabet chars. A code typed in Persian digits (e.g. with
+/// ۳/۹) used to miss every room with `room_not_found`.
+fn normalize_room_code(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| match c {
+            '۰'..='۹' => Some((b'0' + (c as u32 - '۰' as u32) as u8) as char),
+            '٠'..='٩' => Some((b'0' + (c as u32 - '٠' as u32) as u8) as char),
+            c => Some(c.to_ascii_uppercase()),
+        })
+        .filter(|c| CODE_ALPHABET.contains(&(*c as u8)))
+        .collect()
+}
+
+fn generate_room_code(reg: &Registry) -> String {
+    let mut rng = rand::thread_rng();
+    loop {
+        let code: String = (0..6)
+            .map(|_| CODE_ALPHABET[rng.gen_range(0..CODE_ALPHABET.len())] as char)
+            .collect();
+        if !reg.code_to_room.contains_key(&code) {
+            return code;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_codes_are_unambiguous_and_unique() {
+        let mut reg = Registry::default();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let code = generate_room_code(&reg);
+            assert_eq!(code.len(), 6);
+            assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
+            reg.code_to_room.insert(code.clone(), Uuid::new_v4());
+            assert!(seen.insert(code), "duplicate code generated");
+        }
+    }
+
+    #[test]
+    fn room_code_normalization_matches_lan_client() {
+        assert_eq!(normalize_room_code(" ab3k9q "), "AB3K9Q");
+        assert_eq!(normalize_room_code("AB۳K۹Q"), "AB3K9Q");
+        assert_eq!(normalize_room_code("ab٣k٩q"), "AB3K9Q");
+        assert_eq!(normalize_room_code("AB3K9"), "AB3K9");
+        // Ambiguous chars (0/O/1/I/L) are dropped, never mapped.
+        assert_eq!(normalize_room_code("AB0K9Q"), "ABK9Q");
+    }
+}

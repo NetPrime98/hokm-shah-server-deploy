@@ -1,0 +1,635 @@
+//! Wire protocol types. See `docs/protocol.md`.
+//!
+//! Every message is JSON with `"v": 1` and a `"type"` tag. Client intents
+//! never carry a seat — the server derives it from the connection.
+//! Server `state` messages carry only the receiving seat's engine
+//! projection; hidden cards and the seed are never serialized.
+
+use hokm_engine::{Card, HaftVaChaharRuleSet, HokmRuleSet, ShelemRuleSet, Suit};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const PROTOCOL_VERSION: u64 = 1;
+pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Which game a room plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameKind {
+    Hokm,
+    Shelem,
+    /// هفت و چهار (Haft va Chahar / Pasur), wire name `"haft"`.
+    Haft,
+}
+
+impl GameKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GameKind::Hokm => "hokm",
+            GameKind::Shelem => "shelem",
+            GameKind::Haft => "haft",
+        }
+    }
+}
+
+/// The engine rule set for a room, by game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomRulesKind {
+    Hokm(HokmRuleSet),
+    Shelem(ShelemRuleSet),
+    Haft(HaftVaChaharRuleSet),
+}
+
+/// A validated room rule set (user-configurable, engine-validated).
+///
+/// `player_count` (2 or 4, default 4) rides inside the rules JSON for
+/// every game. It is extracted here as well as living in the engine
+/// rule set, so room seating/queues can size the table before the
+/// engine state exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomRules {
+    kind: RoomRulesKind,
+    player_count: u8,
+}
+
+impl RoomRules {
+    pub fn game(&self) -> GameKind {
+        match self.kind {
+            RoomRulesKind::Hokm(_) => GameKind::Hokm,
+            RoomRulesKind::Shelem(_) => GameKind::Shelem,
+            RoomRulesKind::Haft(_) => GameKind::Haft,
+        }
+    }
+
+    pub fn kind(&self) -> &RoomRulesKind {
+        &self.kind
+    }
+
+    /// Seats at this room's table: 2 or 4 (contiguous seats `0..n`).
+    pub fn player_count(&self) -> u8 {
+        self.player_count
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut value = match &self.kind {
+            RoomRulesKind::Hokm(r) => serde_json::to_value(r).unwrap_or_default(),
+            RoomRulesKind::Shelem(r) => serde_json::to_value(r).unwrap_or_default(),
+            RoomRulesKind::Haft(r) => serde_json::to_value(r).unwrap_or_default(),
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("player_count".into(), serde_json::json!(self.player_count));
+        }
+        value
+    }
+
+    /// Parses + validates client-supplied rules for `game`.
+    /// `None` means the standard defaults (4 players).
+    pub fn parse(game: GameKind, value: Option<serde_json::Value>) -> Result<Self, ProtocolError> {
+        let invalid = || ProtocolError::new("invalid_rules", "قوانین بازی معتبر نیست");
+        // player_count: 2|4, default 4. Read it before handing the JSON
+        // to the engine rule set (which also carries/validates it).
+        let player_count = match value.as_ref().and_then(|v| v.get("player_count")) {
+            None => 4,
+            Some(v) => match v.as_u64() {
+                Some(2) => 2,
+                Some(4) => 4,
+                _ => return Err(invalid()),
+            },
+        };
+        let kind = match game {
+            GameKind::Hokm => {
+                let rules: HokmRuleSet = match value {
+                    Some(v) => serde_json::from_value(v).map_err(|_| invalid())?,
+                    None => HokmRuleSet::default(),
+                };
+                rules.validate().map_err(|_| invalid())?;
+                RoomRulesKind::Hokm(rules)
+            }
+            GameKind::Shelem => {
+                let rules: ShelemRuleSet = match value {
+                    Some(v) => serde_json::from_value(v).map_err(|_| invalid())?,
+                    None => ShelemRuleSet::default(),
+                };
+                rules.validate().map_err(|_| invalid())?;
+                RoomRulesKind::Shelem(rules)
+            }
+            GameKind::Haft => {
+                let rules: HaftVaChaharRuleSet = match value {
+                    Some(v) => serde_json::from_value(v).map_err(|_| invalid())?,
+                    None => HaftVaChaharRuleSet::default(),
+                };
+                rules.validate().map_err(|_| invalid())?;
+                RoomRulesKind::Haft(rules)
+            }
+        };
+        Ok(RoomRules { kind, player_count })
+    }
+}
+
+/// Room settings supplied at creation / queue time, bounds-checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomSettings {
+    /// Fill empty seats with bots (host start / quick-match timeout).
+    pub bot_fill: bool,
+    /// Quick-match: wait this long for humans before bot-filling.
+    pub bot_fill_timeout_ms: u64,
+    /// Per-turn clock for human seats.
+    pub turn_timeout_ms: u64,
+}
+
+impl RoomSettings {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        if !(50..=300_000).contains(&self.turn_timeout_ms) {
+            return Err(ProtocolError::new(
+                "invalid_settings",
+                "زمان هر نوبت معتبر نیست",
+            ));
+        }
+        if self.bot_fill_timeout_ms > 600_000 {
+            return Err(ProtocolError::new(
+                "invalid_settings",
+                "زمان انتظار معتبر نیست",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A player intent. No seat: the server knows who sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Intent {
+    /// Hokm: حاکم chooses حکم (trump).
+    ChooseTrump { suit: Suit },
+    /// Play a card. Hokm/Shelem: into the current دست (trick),
+    /// `capture` must be empty. Haft va Chahar: `capture` is the exact
+    /// set of زمین (table) cards taken with it (empty = trail, legal
+    /// only when no capture exists under standard rules).
+    PlayCard {
+        card: Card,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        capture: Vec<Card>,
+    },
+    /// Haft va Chahar alias for `play_card` with a capture set.
+    PlayCardCapture { card: Card, capture: Vec<Card> },
+    /// Shelem: اعلام (bid).
+    Bid { amount: u32 },
+    /// Shelem: پاس (pass, final).
+    Pass,
+    /// Shelem: declarer discards face down.
+    Discard { cards: Vec<Card> },
+}
+
+impl Intent {
+    pub fn game(&self) -> Option<GameKind> {
+        match self {
+            Intent::ChooseTrump { .. } => Some(GameKind::Hokm),
+            Intent::Bid { .. } | Intent::Pass | Intent::Discard { .. } => Some(GameKind::Shelem),
+            Intent::PlayCardCapture { .. } => Some(GameKind::Haft),
+            Intent::PlayCard { .. } => None, // all games (capture: haft only)
+        }
+    }
+}
+
+/// Client → server messages.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    CreateRoom {
+        game: GameKind,
+        #[serde(default)]
+        rules: Option<serde_json::Value>,
+        #[serde(default)]
+        bot_fill: Option<bool>,
+        #[serde(default)]
+        bot_fill_timeout_ms: Option<u64>,
+        #[serde(default)]
+        turn_timeout_ms: Option<u64>,
+    },
+    JoinRoom {
+        code: String,
+    },
+    QuickMatch {
+        game: GameKind,
+        #[serde(default)]
+        rules: Option<serde_json::Value>,
+        #[serde(default)]
+        bot_fill_timeout_ms: Option<u64>,
+        #[serde(default)]
+        turn_timeout_ms: Option<u64>,
+    },
+    LeaveQueue,
+    StartRoom,
+    LeaveRoom,
+    Action {
+        seq: u64,
+        action: Intent,
+    },
+    Resync,
+    Ping,
+    /// Free-text table chat (max 200 chars, profanity-filtered).
+    Chat {
+        text: String,
+    },
+    /// Preset quick phrase / emoji by id (see `chat::QUICK_PHRASES`).
+    QuickChat {
+        phrase_id: String,
+    },
+    /// Mute/unmute a seat's chat for this user.
+    Mute {
+        seat: u8,
+        muted: bool,
+    },
+    /// Report a seat (stored via the moderation repository).
+    Report {
+        seat: u8,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Join the public lobby chat (چت عمومی).
+    LobbyJoin,
+    LobbyLeave,
+    LobbyChat {
+        text: String,
+    },
+    LobbyMute {
+        user_id: Uuid,
+        muted: bool,
+    },
+    LobbyReport {
+        user_id: Uuid,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    FriendRequest {
+        user_id: Uuid,
+    },
+    FriendAccept {
+        user_id: Uuid,
+    },
+    FriendDecline {
+        user_id: Uuid,
+    },
+    FriendList,
+    /// Invite a friend to your waiting room (uses its code).
+    GameInvite {
+        user_id: Uuid,
+    },
+}
+
+/// Public user presence for lobby/friends (no private data).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicUser {
+    pub user_id: Uuid,
+    pub display_name: String,
+    pub online: bool,
+}
+
+/// Parses one client text frame, enforcing size + protocol version.
+pub fn parse_client_msg(text: &str) -> Result<ClientMsg, ProtocolError> {
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err(ProtocolError::malformed());
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|_| ProtocolError::malformed())?;
+    match value.get("v").and_then(|v| v.as_u64()) {
+        Some(PROTOCOL_VERSION) => {}
+        Some(_) => {
+            return Err(ProtocolError::new(
+                "unsupported_version",
+                "نسخه برنامه پشتیبانی نمی‌شود",
+            ))
+        }
+        None => return Err(ProtocolError::malformed()),
+    }
+    serde_json::from_value(value).map_err(|_| ProtocolError::malformed())
+}
+
+/// Public seat presence, safe for every client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeatInfo {
+    pub seat: u8,
+    /// "human" | "bot" | "empty"
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub connected: bool,
+    pub afk: bool,
+}
+
+impl SeatInfo {
+    pub fn empty(seat: u8) -> Self {
+        Self {
+            seat,
+            kind: "empty".into(),
+            display_name: None,
+            connected: false,
+            afk: false,
+        }
+    }
+    pub fn bot(seat: u8) -> Self {
+        Self {
+            seat,
+            kind: "bot".into(),
+            display_name: Some(["رضا", "سارا", "مریم", "علی"][(seat % 4) as usize].into()),
+            connected: true,
+            afk: false,
+        }
+    }
+    pub fn human(seat: u8, display_name: &str, connected: bool, afk: bool) -> Self {
+        Self {
+            seat,
+            kind: "human".into(),
+            display_name: Some(display_name.to_string()),
+            connected,
+            afk,
+        }
+    }
+}
+
+/// Server → client messages. Serialized with `"v":1` injected.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome {
+        user_id: Uuid,
+    },
+    RoomState {
+        room_id: Uuid,
+        code: Option<String>,
+        game: GameKind,
+        /// "waiting" | "playing" | "finished"
+        status: String,
+        your_seat: Option<u8>,
+        /// Seats at the table (2 or 4); `seats` has this many entries.
+        player_count: u8,
+        seats: Vec<SeatInfo>,
+    },
+    QueueState {
+        game: GameKind,
+        waiting: usize,
+        player_count: u8,
+    },
+    /// Full per-seat state. `view` is the engine projection for the
+    /// receiving seat only; `events` are public engine events.
+    State {
+        room_id: Uuid,
+        game: GameKind,
+        your_seat: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ack_seq: Option<u64>,
+        view: serde_json::Value,
+        events: serde_json::Value,
+        seats: Vec<SeatInfo>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_deadline_ms: Option<i64>,
+    },
+    Ack {
+        seq: u64,
+        duplicate: bool,
+    },
+    /// Table chat relay. Carries no game state.
+    Chat {
+        seat: u8,
+        display_name: String,
+        /// "text" | "quick"
+        kind: String,
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        phrase_id: Option<String>,
+    },
+    ReportAck,
+    LobbyChat {
+        user_id: Uuid,
+        display_name: String,
+        text: String,
+    },
+    LobbyPresence {
+        users: Vec<PublicUser>,
+        /// Every connected user on the server (not only lobby members).
+        online_count: usize,
+    },
+    FriendList {
+        friends: Vec<PublicUser>,
+        incoming: Vec<PublicUser>,
+        outgoing: Vec<PublicUser>,
+    },
+    FriendRequestReceived {
+        from: PublicUser,
+    },
+    GameInvite {
+        from: PublicUser,
+        code: String,
+    },
+    Error {
+        code: String,
+        message_fa: String,
+    },
+    Pong,
+}
+
+impl ServerMsg {
+    pub fn error(code: &str, message_fa: &str) -> Self {
+        ServerMsg::Error {
+            code: code.to_string(),
+            message_fa: message_fa.to_string(),
+        }
+    }
+
+    /// Serializes to a wire frame with the protocol version injected.
+    pub fn to_wire(&self) -> String {
+        let mut value = serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}));
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("v".into(), serde_json::json!(PROTOCOL_VERSION));
+        }
+        value.to_string()
+    }
+}
+
+/// A protocol-level error with a stable code + Persian user message.
+#[derive(Debug, Clone)]
+pub struct ProtocolError {
+    pub code: &'static str,
+    pub message_fa: &'static str,
+}
+
+impl ProtocolError {
+    pub fn new(code: &'static str, message_fa: &'static str) -> Self {
+        Self { code, message_fa }
+    }
+    pub fn malformed() -> Self {
+        Self::new("malformed_message", "پیام نامعتبر است")
+    }
+    pub fn to_server_msg(&self) -> ServerMsg {
+        ServerMsg::error(self.code, self.message_fa)
+    }
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message_fa)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_messages() {
+        let msg = parse_client_msg(r#"{"v":1,"type":"ping"}"#).unwrap();
+        assert!(matches!(msg, ClientMsg::Ping));
+        let msg = parse_client_msg(
+            r#"{"v":1,"type":"action","seq":3,"action":{"kind":"bid","amount":115}}"#,
+        )
+        .unwrap();
+        match msg {
+            ClientMsg::Action { seq, action } => {
+                assert_eq!(seq, 3);
+                assert_eq!(action, Intent::Bid { amount: 115 });
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_version_and_garbage() {
+        assert_eq!(
+            parse_client_msg(r#"{"v":2,"type":"ping"}"#)
+                .unwrap_err()
+                .code,
+            "unsupported_version"
+        );
+        assert_eq!(
+            parse_client_msg("not json").unwrap_err().code,
+            "malformed_message"
+        );
+        assert_eq!(
+            parse_client_msg(r#"{"type":"ping"}"#).unwrap_err().code,
+            "malformed_message"
+        );
+        let big = "x".repeat(MAX_MESSAGE_BYTES + 1);
+        assert_eq!(
+            parse_client_msg(&big).unwrap_err().code,
+            "malformed_message"
+        );
+    }
+
+    #[test]
+    fn parses_haft_messages() {
+        let msg = parse_client_msg(
+            r#"{"v":1,"type":"create_room","game":"haft","rules":{"player_count":2}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            msg,
+            ClientMsg::CreateRoom {
+                game: GameKind::Haft,
+                ..
+            }
+        ));
+        // Canonical haft intent: play_card + capture set.
+        let msg = parse_client_msg(
+            r#"{"v":1,"type":"action","seq":1,"action":{"kind":"play_card","card":{"suit":"Hearts","rank":"Seven"},"capture":[{"suit":"Spades","rank":"Four"}]}}"#,
+        )
+        .unwrap();
+        match msg {
+            ClientMsg::Action { action, .. } => match action {
+                Intent::PlayCard { capture, .. } => assert_eq!(capture.len(), 1),
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+        // Alias kind, and capture defaults to empty for hokm/shelem.
+        let msg = parse_client_msg(
+            r#"{"v":1,"type":"action","seq":2,"action":{"kind":"play_card_capture","card":{"suit":"Hearts","rank":"Seven"},"capture":[]}}"#,
+        )
+        .unwrap();
+        match msg {
+            ClientMsg::Action { action, .. } => {
+                assert_eq!(action.game(), Some(GameKind::Haft));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let msg = parse_client_msg(
+            r#"{"v":1,"type":"action","seq":3,"action":{"kind":"play_card","card":{"suit":"Hearts","rank":"Seven"}}}"#,
+        )
+        .unwrap();
+        match msg {
+            ClientMsg::Action { action, .. } => match action {
+                Intent::PlayCard { capture, .. } => assert!(capture.is_empty()),
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rules_parse_and_validate() {
+        assert!(RoomRules::parse(GameKind::Hokm, None).is_ok());
+        assert!(RoomRules::parse(GameKind::Shelem, None).is_ok());
+        assert!(RoomRules::parse(GameKind::Haft, None).is_ok());
+        assert_eq!(
+            RoomRules::parse(GameKind::Haft, None)
+                .unwrap()
+                .player_count(),
+            4
+        );
+        // player_count 2 accepted for every game and round-trips to JSON.
+        for game in [GameKind::Hokm, GameKind::Shelem, GameKind::Haft] {
+            let mut value = RoomRules::parse(game, None).unwrap().to_json();
+            value["player_count"] = serde_json::json!(2);
+            let parsed = RoomRules::parse(game, Some(value)).unwrap();
+            assert_eq!(parsed.player_count(), 2);
+            assert_eq!(parsed.to_json()["player_count"], 2);
+        }
+        // player_count other than 2|4 is invalid.
+        let mut value = RoomRules::parse(GameKind::Haft, None).unwrap().to_json();
+        value["player_count"] = serde_json::json!(3);
+        assert_eq!(
+            RoomRules::parse(GameKind::Haft, Some(value))
+                .unwrap_err()
+                .code,
+            "invalid_rules"
+        );
+        // Invalid haft rules (cards_per_deal cannot tile the deck).
+        let bad = serde_json::to_value(HaftVaChaharRuleSet {
+            cards_per_deal: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(RoomRules::parse(GameKind::Haft, Some(bad)).is_err());
+        // Custom valid rules.
+        let custom = serde_json::to_value(HokmRuleSet {
+            match_target_points: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(RoomRules::parse(GameKind::Hokm, Some(custom)).is_ok());
+        // Invalid: kot below normal win.
+        let bad = serde_json::to_value(HokmRuleSet {
+            kot_points: 0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            RoomRules::parse(GameKind::Hokm, Some(bad))
+                .unwrap_err()
+                .code,
+            "invalid_rules"
+        );
+        // Wrong game's rules shape.
+        let shelem = serde_json::to_value(ShelemRuleSet::default()).unwrap();
+        assert!(RoomRules::parse(GameKind::Hokm, Some(shelem)).is_err());
+    }
+
+    #[test]
+    fn server_msg_wire_has_version() {
+        let wire = ServerMsg::Pong.to_wire();
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["v"], 1);
+        assert_eq!(value["type"], "pong");
+    }
+}
