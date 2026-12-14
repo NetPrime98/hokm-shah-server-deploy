@@ -1290,9 +1290,31 @@ async fn handle_socket(
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(256);
     let forward = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if sink.send(Message::Text(frame.into())).await.is_err() {
-                break;
+        // Server heartbeat: a protocol Ping every 20s keeps
+        // proxies/NAT (Altare, nginx, mobile carriers) from
+        // silently dropping an idle socket, and flushes the
+        // queued automatic Pong replies. Without it an idle
+        // connection looked connected but never delivered
+        // (owner report 2026-12-14: unstable connection).
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+        heartbeat.tick().await;
+        loop {
+            tokio::select! {
+                frame = rx.recv() => {
+                    let Some(frame) = frame else { break };
+                    if sink.send(Message::Text(frame.into())).await.is_err() {
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if sink
+                        .send(Message::Ping(Vec::<u8>::new().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
     });

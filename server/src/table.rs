@@ -36,7 +36,8 @@ pub enum TableCmd {
     Intent { seat: u8, seq: u64, intent: Intent },
     /// (Re)attach a socket to a seat; actor replies with full resync.
     Connect { seat: u8, tx: mpsc::Sender<String> },
-    /// Socket dropped; bot plays the seat until reconnect.
+    /// Socket dropped; the seat is held for the reconnect
+    /// window before a bot may play it.
     Disconnect { seat: u8 },
     /// Ask for a fresh full state for one seat.
     Resync { seat: u8 },
@@ -416,13 +417,22 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             current_turn = turn;
             turn_since = Instant::now();
         }
-        // Wake-up time: bot delay for bot-controlled seats, turn clock
-        // for connected humans.
+        // Wake-up time: bot delay for bot/AFK seats, turn clock
+        // for connected humans, and the full reconnect window
+        // for a disconnected human. A brief screen-off must not
+        // lose the turn: the bot used to play the seat 850ms
+        // after the socket dropped (owner report 2026-12-14).
         let wake = turn.map(|seat| {
-            if seats.get(seat.index()).map_or(true, |s| s.bot_controlled()) {
-                turn_since + spawn.config.bot_delay
-            } else {
-                turn_since + turn_timeout
+            match seats.get(seat.index()) {
+                Some(s) if !s.is_bot() && !s.connected && !s.afk => {
+                    s.disconnected_at
+                        .map(|t| t + spawn.config.reconnect_window)
+                        .unwrap_or(turn_since + spawn.config.reconnect_window)
+                }
+                Some(s) if s.bot_controlled() => {
+                    turn_since + spawn.config.bot_delay
+                }
+                _ => turn_since + turn_timeout,
             }
         });
         let cmd = match wake {
@@ -456,6 +466,15 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     if let Some(elapsed) = was_disconnected_for {
                         if elapsed > spawn.config.reconnect_window {
                             s.afk = true;
+                        } else {
+                            // Back inside the window: seat and
+                            // turn are theirs again, full clock.
+                            s.afk = false;
+                            if state.turn_seat().map(|t| t.index())
+                                == Some(seat as usize)
+                            {
+                                turn_since = Instant::now();
+                            }
                         }
                     }
                 }
@@ -467,8 +486,8 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     s.connected = false;
                     s.disconnected_at = Some(Instant::now());
                 }
-                // Their turn (if current) now runs on the bot delay.
-                turn_since = Instant::now();
+                // Turn clock pauses: the wake-up above holds the
+                // seat for the reconnect window.
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
             }
             Some(TableCmd::Resync { seat }) => {
@@ -509,6 +528,13 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     continue;
                 };
                 let bot_controlled = seats.get(seat.index()).map_or(true, |s| s.bot_controlled());
+                // Reconnect window expired with no return: only
+                // now may the bot take the seat (marked AFK).
+                if let Some(s) = seats.get_mut(seat.index()) {
+                    if !s.is_bot() && !s.connected && !s.afk {
+                        s.afk = true;
+                    }
+                }
                 if !bot_controlled {
                     // Human turn clock expired: auto-play + timeout count.
                     let s = &mut seats[seat.index()];
