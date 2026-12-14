@@ -312,6 +312,11 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/users/email", post(internal_email_user))
         .route("/internal/users/username", post(internal_set_username))
         .route("/internal/users/username-taken", get(internal_username_taken))
+        .route("/internal/users/by-google", get(internal_find_google_user))
+        .route("/internal/users/by-email", get(internal_find_email_user))
+        .route("/internal/users/by-device", get(internal_find_device_user))
+        .route("/internal/users/update-identity", post(internal_update_identity))
+        .route("/internal/rating/merge", post(internal_rating_merge))
         .route("/internal/users/{id}", get(internal_get_user))
         .route("/internal/wallet/credit", post(internal_wallet_credit))
         .route("/internal/wallet/debit", post(internal_wallet_debit))
@@ -500,6 +505,67 @@ async fn internal_set_username(
 }
 
 #[derive(Deserialize)]
+struct InternalFindUserQuery {
+    sub: Option<String>,
+    email: Option<String>,
+    device_id: Option<String>,
+}
+
+async fn internal_find_google_user(
+    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Query(q): Query<InternalFindUserQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.find_google_user(q.sub.as_deref().unwrap_or("")).await)
+}
+
+async fn internal_find_email_user(
+    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Query(q): Query<InternalFindUserQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.find_email_user(q.email.as_deref().unwrap_or("")).await)
+}
+
+async fn internal_find_device_user(
+    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Query(q): Query<InternalFindUserQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.find_device_user(q.device_id.as_deref().unwrap_or("")).await)
+}
+
+#[derive(Deserialize)]
+struct InternalUpdateIdentityRequest {
+    user: crate::repo::UserRecord,
+}
+
+async fn internal_update_identity(
+    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<InternalUpdateIdentityRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.update_user_identity(&req.user).await)
+}
+
+#[derive(Deserialize)]
+struct InternalRatingMergeRequest {
+    canonical_id: Uuid,
+    other_id: Uuid,
+}
+
+async fn internal_rating_merge(
+    State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<InternalRatingMergeRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.ratings.merge_rating(req.canonical_id, req.other_id).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+#[derive(Deserialize)]
 struct InternalWalletDeltaRequest {
     user_id: Uuid,
     amount_shahi: i64,
@@ -633,6 +699,131 @@ async fn internal_rating_leaderboard(
     internal_result(state.ratings.leaderboard(q.limit.unwrap_or(50).min(500)).await)
 }
 
+
+/// One account (owner decision 2026-12-14): username + Google/
+/// email + شاهی + شمار بازیکن all belong to the same user.
+/// Google/email login therefore attaches to the existing device/
+/// bearer account instead of creating a duplicate; a pre-existing
+/// duplicate is merged (identity, username, wallet, inventory,
+/// rating) into the canonical account.
+async fn merge_account_into(
+    state: &AppState,
+    canonical: &mut crate::repo::UserRecord,
+    other: crate::repo::UserRecord,
+) -> Result<(), crate::repo::RepoError> {
+    if canonical.id == other.id { return Ok(()); }
+    // Wallet: move the balance, removing a duplicate starter
+    // grant when both accounts received one.
+    let other_balance = state.wallets.balance(other.id).await.unwrap_or(0);
+    let can_ledger = state.wallets.ledger(canonical.id).await.unwrap_or_default();
+    let other_ledger = state.wallets.ledger(other.id).await.unwrap_or_default();
+    let has_starter = |ledger: &[crate::repo::LedgerEntry]| {
+        ledger.iter().any(|e| e.reason == "starter")
+    };
+    let duplicate_starter =
+        if has_starter(&can_ledger) && has_starter(&other_ledger) { 200 } else { 0 };
+    let delta = other_balance - duplicate_starter;
+    let reference = format!("merge:{}", other.id);
+    if delta > 0 {
+        let _ = state.wallets.credit(canonical.id, delta, "account_merge", Some(&reference)).await;
+    } else if delta < 0 {
+        let _ = state.wallets.debit(canonical.id, -delta, "account_merge", Some(&reference)).await;
+    }
+    if other_balance > 0 {
+        let debit_ref = format!("merge:{}", canonical.id);
+        let _ = state.wallets.debit(other.id, other_balance, "account_merge", Some(&debit_ref)).await;
+    }
+    for item in state.wallets.inventory(other.id).await.unwrap_or_default() {
+        let _ = state.wallets.grant_item(canonical.id, &item).await;
+    }
+    let _ = state.ratings.merge_rating(canonical.id, other.id).await;
+    // Identity fields: canonical keeps its own, fills gaps from
+    // the duplicate, then the duplicate is cleared so no second
+    // account can be reached by username/Google/email/device.
+    if canonical.username.is_none() {
+        canonical.username = other.username.clone();
+        canonical.username_changed_at = other.username_changed_at;
+        if let Some(name) = &canonical.username {
+            canonical.display_name = name.clone();
+        }
+    }
+    if canonical.google_sub.is_none() { canonical.google_sub = other.google_sub.clone(); }
+    if canonical.email.is_none() { canonical.email = other.email.clone(); }
+    if canonical.device_id.is_none() { canonical.device_id = other.device_id.clone(); }
+    let mut cleared = other;
+    cleared.username = None;
+    cleared.google_sub = None;
+    cleared.email = None;
+    cleared.device_id = None;
+    cleared.display_name = "merged".to_string();
+    state.users.update_user_identity(&cleared).await?;
+    *canonical = state.users.update_user_identity(canonical).await?;
+    Ok(())
+}
+
+async fn resolve_linked_account(
+    state: &AppState,
+    identity_user: Option<crate::repo::UserRecord>,
+    email_user: Option<crate::repo::UserRecord>,
+    link_user: Option<crate::repo::UserRecord>,
+    google_sub: Option<&str>,
+    email: Option<&str>,
+    device_id: Option<&str>,
+    display_name: &str,
+) -> Result<crate::repo::UserRecord, crate::repo::RepoError> {
+    // Canonical: the account that already has the username wins;
+    // otherwise the identity (Google/email) account; otherwise
+    // the device/bearer account.
+    let mut candidates: Vec<crate::repo::UserRecord> = Vec::new();
+    for user in [identity_user, email_user, link_user].into_iter().flatten() {
+        if !candidates.iter().any(|u| u.id == user.id) {
+            candidates.push(user);
+        }
+    }
+    if candidates.is_empty() {
+        let mut user = if let Some(sub) = google_sub {
+            state.users.get_or_create_google_user(sub, display_name).await?
+        } else if let Some(email) = email {
+            state.users.get_or_create_email_user(email, display_name).await?
+        } else {
+            state.users.create_user(display_name).await?
+        };
+        if user.email.is_none() { user.email = email.map(str::to_string); }
+        if user.device_id.is_none() { user.device_id = device_id.map(str::to_string); }
+        return state.users.update_user_identity(&user).await;
+    }
+    let canonical_idx = candidates
+        .iter()
+        .position(|u| u.username.is_some())
+        .unwrap_or(0);
+    let mut canonical = candidates.remove(canonical_idx);
+    for other in candidates {
+        merge_account_into(state, &mut canonical, other).await?;
+    }
+    if let Some(sub) = google_sub {
+        if canonical.google_sub.is_none() {
+            canonical.google_sub = Some(sub.to_string());
+        }
+    }
+    if let Some(email) = email {
+        if canonical.email.is_none() {
+            canonical.email = Some(email.to_string());
+        }
+    }
+    if let Some(device_id) = device_id {
+        if canonical.device_id.is_none() {
+            canonical.device_id = Some(device_id.to_string());
+        }
+    }
+    state.users.update_user_identity(&canonical).await
+}
+
+fn valid_device_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|d| d.len() >= 8 && d.len() <= 128)
+        .map(str::to_string)
+}
+
 #[derive(Deserialize)]
 struct GuestLoginRequest {
     display_name: String,
@@ -660,6 +851,9 @@ async fn guest_login(
             Ok(token) => Json(serde_json::json!({
                 "user_id": user.id,
                 "display_name": user.display_name,
+                "username": user.username,
+                "avatar_id": user.avatar_id,
+                "needs_username": user.username.is_none(),
                 "token": token,
             }))
             .into_response(),
@@ -807,11 +1001,17 @@ async fn send_code_email(
 }
 
 #[derive(Deserialize)]
-struct EmailVerify { email: String, code: String, display_name: Option<String> }
+struct EmailVerify {
+    email: String,
+    code: String,
+    display_name: Option<String>,
+    device_id: Option<String>,
+}
 
 async fn email_verify(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EmailVerify>,
 ) -> Response {
     if !state.ip_limiter.check(&addr.ip().to_string()) {
@@ -839,7 +1039,19 @@ async fn email_verify(
     }
     let name = req.display_name.as_deref().and_then(validate_display_name)
         .unwrap_or_else(|| email.split('@').next().unwrap_or("بازیکن").to_string());
-    match state.users.get_or_create_email_user(&email, &name).await {
+    let device_id = valid_device_id(req.device_id.as_deref());
+    let link_user = match bearer_claims(&state, &headers) {
+        Some(claims) => state.users.get_user(claims.sub).await.ok().flatten(),
+        None => match &device_id {
+            Some(device) => state.users.find_device_user(device).await.ok().flatten(),
+            None => None,
+        },
+    };
+    let identity_user = state.users.find_email_user(&email).await.ok().flatten();
+    match resolve_linked_account(
+        &state, identity_user, None, link_user,
+        None, Some(&email), device_id.as_deref(), &name,
+    ).await {
         Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
             Ok(token) => Json(serde_json::json!({
                 "user_id": user.id, "display_name": user.display_name,
@@ -858,6 +1070,7 @@ async fn email_verify(
 #[derive(Deserialize)]
 struct GoogleLoginRequest {
     id_token: String,
+    device_id: Option<String>,
 }
 
 /// Google sign-in: verify ID token (JWKS + audience), register or
@@ -866,6 +1079,7 @@ struct GoogleLoginRequest {
 async fn google_login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<GoogleLoginRequest>,
 ) -> Response {
     if !state.ip_limiter.check(&addr.ip().to_string()) {
@@ -897,11 +1111,23 @@ async fn google_login(
         .as_deref()
         .and_then(validate_display_name)
         .unwrap_or_else(|| "بازیکن".into());
-    match state
-        .users
-        .get_or_create_google_user(&claims.sub, &name)
-        .await
-    {
+    let device_id = valid_device_id(req.device_id.as_deref());
+    let link_user = match bearer_claims(&state, &headers) {
+        Some(bearer) => state.users.get_user(bearer.sub).await.ok().flatten(),
+        None => match &device_id {
+            Some(device) => state.users.find_device_user(device).await.ok().flatten(),
+            None => None,
+        },
+    };
+    let identity_user = state.users.find_google_user(&claims.sub).await.ok().flatten();
+    let email_user = match claims.email.as_deref() {
+        Some(email) => state.users.find_email_user(email).await.ok().flatten(),
+        None => None,
+    };
+    match resolve_linked_account(
+        &state, identity_user, email_user, link_user,
+        Some(&claims.sub), claims.email.as_deref(), device_id.as_deref(), &name,
+    ).await {
         Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
             Ok(token) => Json(serde_json::json!({
                 "user_id": user.id,
@@ -942,7 +1168,7 @@ async fn check_username(
         return Json(serde_json::json!({
             "available": false,
             "reason": "invalid",
-            "message_fa": "نام کاربری باید ۳ تا ۲۰ حرف فارسی/انگلیسی، عدد یا _ باشد",
+            "message_fa": "نام کاربری باید انگلیسی باشد: ۳ تا ۲۰ نویسه، فقط حروف انگلیسی، عدد، _ یا -",
         }))
         .into_response();
     };
@@ -983,7 +1209,7 @@ async fn set_username(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "invalid_username",
-                "message_fa": "نام کاربری باید ۳ تا ۲۰ حرف فارسی/انگلیسی، عدد یا _ باشد",
+                "message_fa": "نام کاربری باید انگلیسی باشد: ۳ تا ۲۰ نویسه، فقط حروف انگلیسی، عدد، _ یا -",
             })),
         )
             .into_response();
@@ -2429,6 +2655,45 @@ mod tests {
             reg.code_to_room.insert(code.clone(), Uuid::new_v4());
             assert!(seen.insert(code), "duplicate code generated");
         }
+    }
+
+    #[tokio::test]
+    async fn google_email_link_to_device_account_no_duplicate() {
+        // One account: device guest claims a username and earns
+        // شاهی/rating; Google then email login must land on the
+        // same user, not create duplicates.
+        let repo = Arc::new(InMemoryRepo::new());
+        let state = AppState::with_account_repos(
+            ServerConfig::default(),
+            repo.clone(), repo.clone(), repo.clone(),
+            Arc::new(crate::repo::InMemoryPresence::new()),
+            repo.clone(), repo.clone(),
+        );
+        let device = state.users
+            .get_or_create_device_user("device-12345678", "mehran99").await.unwrap();
+        let device = state.users.set_username(device.id, "mehran99", 1).await.unwrap();
+        state.wallets.credit(device.id, 200, "starter", Some("starter")).await.unwrap();
+        state.wallets.credit(device.id, 30, "match_win", Some("m1")).await.unwrap();
+
+        let linked = resolve_linked_account(
+            &state, None, None, Some(device.clone()),
+            Some("google-sub-1"), Some("mehran@example.com"),
+            Some("device-12345678"), "Mehran",
+        ).await.unwrap();
+        assert_eq!(linked.id, device.id);
+        assert_eq!(linked.username.as_deref(), Some("mehran99"));
+        assert_eq!(linked.google_sub.as_deref(), Some("google-sub-1"));
+        assert_eq!(linked.email.as_deref(), Some("mehran@example.com"));
+        assert_eq!(state.wallets.balance(linked.id).await.unwrap(), 230);
+
+        // Email login afterwards resolves to the same account.
+        let identity = state.users.find_email_user("mehran@example.com").await.unwrap();
+        let again = resolve_linked_account(
+            &state, identity, None, None,
+            None, Some("mehran@example.com"), Some("device-12345678"), "mehran99",
+        ).await.unwrap();
+        assert_eq!(again.id, device.id);
+        assert_eq!(again.username.as_deref(), Some("mehran99"));
     }
 
     #[test]

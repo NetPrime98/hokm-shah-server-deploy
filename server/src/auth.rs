@@ -146,36 +146,36 @@ pub async fn fetch_google_jwks() -> Result<serde_json::Value, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Username rules: 3..=20 chars, Persian/English letters, digits,
-/// `_` and ZWNJ; no leading/trailing underscore; profanity rejected.
+/// Username rules (owner decision 2026-12-14): any name the user
+/// wants, 3..=20 chars, English letters / digits / `_` / `-` only.
+/// No Persian or other scripts, and no extra restrictions beyond
+/// length, charset and uniqueness (checked by the repository).
 pub fn validate_username(name: &str) -> Option<String> {
     let trimmed = name.trim();
     let count = trimmed.chars().count();
     if !(3..=20).contains(&count) {
         return None;
     }
-    if trimmed.starts_with('_') || trimmed.ends_with('_') {
-        return None;
-    }
     let ok = trimmed
         .chars()
-        .all(|c| c.is_alphanumeric() || c == '_' || c == '\u{200c}');
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !ok {
-        return None;
-    }
-    if crate::chat::filter_profanity(trimmed) != trimmed {
         return None;
     }
     Some(trimmed.to_string())
 }
 
-/// Suggestions when a username is taken.
+/// Suggestions when a username is taken (kept inside the rules).
 pub fn username_suggestions(base: &str) -> Vec<String> {
+    let stem: String = base.chars().take(17).collect();
     vec![
-        format!("{base}_1"),
-        format!("{base}_شاه"),
-        format!("{base}2"),
+        format!("{stem}_1"),
+        format!("{stem}-shah"),
+        format!("{stem}2"),
     ]
+    .into_iter()
+    .filter(|s| validate_username(s).is_some())
+    .collect()
 }
 
 #[cfg(test)]
@@ -295,11 +295,13 @@ vUlhMMf3oiN8IzazReNgmc0=
 
     #[test]
     fn username_rules() {
-        assert_eq!(validate_username("مهران_شاه").as_deref(), Some("مهران_شاه"));
         assert_eq!(validate_username("mehran99").as_deref(), Some("mehran99"));
+        assert_eq!(validate_username("mehran-shah_99").as_deref(), Some("mehran-shah_99"));
+        assert_eq!(validate_username("_mehran").as_deref(), Some("_mehran"));
+        assert!(validate_username("مهران_شاه").is_none());
         assert!(validate_username("ab").is_none());
-        assert!(validate_username("_mehran").is_none());
         assert!(validate_username("a b c").is_none());
+        assert!(validate_username("mehran!").is_none());
         assert!(validate_username("x".repeat(21).as_str()).is_none());
     }
 
@@ -320,15 +322,15 @@ vUlhMMf3oiN8IzazReNgmc0=
             .get_or_create_google_user("sub-b", "رضا")
             .await
             .unwrap();
-        repo.set_username(a.id, "شاه_حکم", 3).await.unwrap();
-        assert!(repo.username_taken("شاه_حکم", None).await.unwrap());
+        repo.set_username(a.id, "shah_hokm", 3).await.unwrap();
+        assert!(repo.username_taken("shah_hokm", None).await.unwrap());
         assert_eq!(
-            repo.set_username(b.id, "شاه_حکم", 1).await.unwrap_err().0,
+            repo.set_username(b.id, "shah_hokm", 1).await.unwrap_err().0,
             "username_taken"
         );
         // Immediate change is blocked by the 30-day rule.
         assert_eq!(
-            repo.set_username(a.id, "نام_دیگر", 1).await.unwrap_err().0,
+            repo.set_username(a.id, "other_name", 1).await.unwrap_err().0,
             "username_change_too_soon"
         );
     }

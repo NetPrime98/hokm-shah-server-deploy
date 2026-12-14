@@ -107,6 +107,16 @@ pub trait UserRepository: Send + Sync {
         username: &str,
         avatar_id: i64,
     ) -> RepoResult<UserRecord>;
+    /// Account linking (one account: username + Google/email +
+    /// شاهی + rating): lookups without creating a duplicate.
+    async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>>;
+    async fn find_email_user(&self, email: &str) -> RepoResult<Option<UserRecord>>;
+    async fn find_device_user(&self, device_id: &str) -> RepoResult<Option<UserRecord>>;
+    /// Persists identity fields (username/google/email/device/
+    /// display/avatar) of an existing user; used to attach a
+    /// Google/email identity to the device account and to clear
+    /// a merged duplicate.
+    async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord>;
 }
 
 /// شمار بازیکن (online rating). Server-authoritative; applied once
@@ -127,6 +137,9 @@ pub trait RatingRepository: Send + Sync {
     /// Top players by points (جدول جایگاه), highest first.
     async fn leaderboard(&self, limit: usize)
         -> RepoResult<Vec<crate::rating::RatingRecord>>;
+    /// Merges `other`'s rating into `canonical` (account merge)
+    /// and resets `other`; idempotent once `other` is reset.
+    async fn merge_rating(&self, canonical: Uuid, other: Uuid) -> RepoResult<()>;
 }
 
 #[async_trait]
@@ -365,8 +378,15 @@ impl UserRepository for InMemoryRepo {
         let user = users
             .get_mut(&id)
             .ok_or_else(|| RepoError("user_not_found".into()))?;
-        // Changing an existing username: once per 30 days.
-        if user.username.is_some() {
+        // Re-claiming your own current username is idempotent
+        // (login flow re-submits it); only a different name is a
+        // change subject to the 30-day limit below.
+        let same_name = user
+            .username
+            .as_deref()
+            .map(|u| u.eq_ignore_ascii_case(username))
+            .unwrap_or(false);
+        if user.username.is_some() && !same_name {
             if let Some(changed) = user.username_changed_at {
                 if now_unix() - changed < 30 * 24 * 3600 {
                     return Err(RepoError("username_change_too_soon".into()));
@@ -377,6 +397,31 @@ impl UserRepository for InMemoryRepo {
         user.display_name = username.to_string();
         user.avatar_id = avatar_id;
         user.username_changed_at = Some(now_unix());
+        Ok(user.clone())
+    }
+
+    async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>> {
+        Ok(self.users.lock().expect("repo lock").values()
+            .find(|u| u.google_sub.as_deref() == Some(google_sub)).cloned())
+    }
+
+    async fn find_email_user(&self, email: &str) -> RepoResult<Option<UserRecord>> {
+        Ok(self.users.lock().expect("repo lock").values()
+            .find(|u| u.email.as_deref().map(|e| e.eq_ignore_ascii_case(email)).unwrap_or(false))
+            .cloned())
+    }
+
+    async fn find_device_user(&self, device_id: &str) -> RepoResult<Option<UserRecord>> {
+        Ok(self.users.lock().expect("repo lock").values()
+            .find(|u| u.device_id.as_deref() == Some(device_id)).cloned())
+    }
+
+    async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord> {
+        let mut users = self.users.lock().expect("repo lock");
+        if !users.contains_key(&user.id) {
+            return Err(RepoError("user_not_found".into()));
+        }
+        users.insert(user.id, user.clone());
         Ok(user.clone())
     }
 }
@@ -487,6 +532,23 @@ impl RatingRepository for InMemoryRepo {
         rows.sort_by(|a, b| b.points.cmp(&a.points).then(b.wins.cmp(&a.wins)));
         rows.truncate(limit);
         Ok(rows)
+    }
+
+    async fn merge_rating(&self, canonical: Uuid, other: Uuid) -> RepoResult<()> {
+        if canonical == other { return Ok(()); }
+        let mut ratings = self.ratings.lock().expect("repo lock");
+        let other_rec = ratings.remove(&other)
+            .unwrap_or_else(|| crate::rating::RatingRecord::new(other));
+        let rec = ratings.entry(canonical)
+            .or_insert_with(|| crate::rating::RatingRecord::new(canonical));
+        rec.points = (rec.points + other_rec.points - crate::rating::START)
+            .max(crate::rating::FLOOR);
+        rec.wins += other_rec.wins;
+        rec.losses += other_rec.losses;
+        rec.best_streak = rec.best_streak.max(other_rec.best_streak);
+        rec.updated_at = now_unix();
+        ratings.insert(other, crate::rating::RatingRecord::new(other));
+        Ok(())
     }
 }
 

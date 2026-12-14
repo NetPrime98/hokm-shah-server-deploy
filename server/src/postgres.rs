@@ -270,7 +270,12 @@ impl UserRepository for PostgresRepo {
             .get_user(id)
             .await?
             .ok_or_else(|| RepoError("user_not_found".into()))?;
-        if current.username.is_some() {
+        let same_name = current
+            .username
+            .as_deref()
+            .map(|u| u.eq_ignore_ascii_case(username))
+            .unwrap_or(false);
+        if current.username.is_some() && !same_name {
             if let Some(changed) = current.username_changed_at {
                 if crate::repo::now_unix() - changed < 30 * 24 * 3600 {
                     return Err(RepoError("username_change_too_soon".into()));
@@ -290,6 +295,74 @@ impl UserRepository for PostgresRepo {
         .map_err(|e| RepoError(e.to_string()))?;
         self.get_user(id)
             .await?
+            .ok_or_else(|| RepoError("user_not_found".into()))
+    }
+    async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users WHERE google_sub = $1",
+        ).bind(google_sub).fetch_optional(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|row| UserRecord {
+            id: row.get("id"), display_name: row.get("display_name"),
+            username: row.try_get("username").ok().flatten(),
+            google_sub: row.try_get("google_sub").ok().flatten(),
+            avatar_id: row.try_get("avatar_id").unwrap_or(1),
+            created_at: row.get("created_at"),
+            username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+        }))
+    }
+
+    async fn find_email_user(&self, email: &str) -> RepoResult<Option<UserRecord>> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users WHERE lower(email) = lower($1)",
+        ).bind(email).fetch_optional(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|row| UserRecord {
+            id: row.get("id"), display_name: row.get("display_name"),
+            username: row.try_get("username").ok().flatten(),
+            google_sub: row.try_get("google_sub").ok().flatten(),
+            avatar_id: row.try_get("avatar_id").unwrap_or(1),
+            created_at: row.get("created_at"),
+            username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+        }))
+    }
+
+    async fn find_device_user(&self, device_id: &str) -> RepoResult<Option<UserRecord>> {
+        let row = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id FROM users WHERE device_id = $1",
+        ).bind(device_id).fetch_optional(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|row| UserRecord {
+            id: row.get("id"), display_name: row.get("display_name"),
+            username: row.try_get("username").ok().flatten(),
+            google_sub: row.try_get("google_sub").ok().flatten(),
+            avatar_id: row.try_get("avatar_id").unwrap_or(1),
+            created_at: row.get("created_at"),
+            username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            email: row.try_get("email").ok().flatten(),
+            device_id: row.try_get("device_id").ok().flatten(),
+        }))
+    }
+
+    async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord> {
+        sqlx::query(
+            "UPDATE users SET display_name = $2, username = $3, google_sub = $4, \
+             email = $5, device_id = $6, avatar_id = $7, username_changed_at = $8 \
+             WHERE id = $1",
+        )
+        .bind(user.id).bind(&user.display_name).bind(&user.username)
+        .bind(&user.google_sub).bind(&user.email).bind(&user.device_id)
+        .bind(user.avatar_id).bind(user.username_changed_at)
+        .execute(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        self.get_user(user.id).await?
             .ok_or_else(|| RepoError("user_not_found".into()))
     }
 }
@@ -688,4 +761,32 @@ impl RatingRepository for PostgresRepo {
         .map_err(|e| RepoError(e.to_string()))?;
         Ok(rows.iter().map(rating_from_row).collect())
     }
+    async fn merge_rating(&self, canonical: Uuid, other: Uuid) -> RepoResult<()> {
+        if canonical == other { return Ok(()); }
+        let can = self.rating(canonical).await?;
+        let oth = self.rating(other).await?;
+        let points = (can.points + oth.points - crate::rating::START)
+            .max(crate::rating::FLOOR);
+        let now = crate::repo::now_unix();
+        sqlx::query(
+            "INSERT INTO player_ratings (user_id, points, wins, losses, streak, \
+             best_streak, last_delta, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+             ON CONFLICT (user_id) DO UPDATE SET points=$2, wins=$3, losses=$4, \
+             streak=$5, best_streak=$6, last_delta=$7, updated_at=$8",
+        )
+        .bind(canonical).bind(points).bind(can.wins + oth.wins)
+        .bind(can.losses + oth.losses).bind(can.streak)
+        .bind(can.best_streak.max(oth.best_streak)).bind(can.last_delta).bind(now)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO player_ratings (user_id, points, wins, losses, streak, \
+             best_streak, last_delta, updated_at) VALUES ($1,$2,0,0,0,0,0,$3) \
+             ON CONFLICT (user_id) DO UPDATE SET points=$2, wins=0, losses=0, \
+             streak=0, best_streak=0, last_delta=0, updated_at=$3",
+        )
+        .bind(other).bind(crate::rating::START).bind(now)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
 }
+

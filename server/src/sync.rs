@@ -225,6 +225,22 @@ impl UserRepository for RemoteAccountRepo {
         )
         .await
     }
+
+    async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>> {
+        self.get(&format!("/internal/users/by-google?sub={}", urlencoding(google_sub))).await
+    }
+
+    async fn find_email_user(&self, email: &str) -> RepoResult<Option<UserRecord>> {
+        self.get(&format!("/internal/users/by-email?email={}", urlencoding(email))).await
+    }
+
+    async fn find_device_user(&self, device_id: &str) -> RepoResult<Option<UserRecord>> {
+        self.get(&format!("/internal/users/by-device?device_id={}", urlencoding(device_id))).await
+    }
+
+    async fn update_user_identity(&self, user: &UserRecord) -> RepoResult<UserRecord> {
+        self.post("/internal/users/update-identity", serde_json::json!({ "user": user }), 0).await
+    }
 }
 
 #[async_trait]
@@ -337,6 +353,15 @@ impl RatingRepository for RemoteAccountRepo {
     async fn leaderboard(&self, limit: usize) -> RepoResult<Vec<RatingRecord>> {
         self.get(&format!("/internal/rating/leaderboard?limit={limit}"))
             .await
+    }
+
+    async fn merge_rating(&self, canonical: Uuid, other: Uuid) -> RepoResult<()> {
+        let _: serde_json::Value = self.post(
+            "/internal/rating/merge",
+            serde_json::json!({ "canonical_id": canonical, "other_id": other }),
+            0,
+        ).await?;
+        Ok(())
     }
 }
 
