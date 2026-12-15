@@ -36,9 +36,11 @@ pub enum TableCmd {
     Intent { seat: u8, seq: u64, intent: Intent },
     /// (Re)attach a socket to a seat; actor replies with full resync.
     Connect { seat: u8, tx: mpsc::Sender<String> },
-    /// Socket dropped; the seat is held for the reconnect
-    /// window before a bot may play it.
+    /// Socket dropped; the match pauses for the reconnect
+    /// window, then closes (no bot takeover).
     Disconnect { seat: u8 },
+    /// App backgrounded/foregrounded. Away pauses the match.
+    Presence { seat: u8, away: bool },
     /// Ask for a fresh full state for one seat.
     Resync { seat: u8 },
     /// Relay table chat from a seat (already sanitized/filtered).
@@ -62,6 +64,12 @@ pub enum ActorEvent {
     MatchFinished {
         room_id: Uuid,
         record: Box<MatchRecord>,
+    },
+    /// A human stayed away/disconnected past the reconnect
+    /// window: match closed without a result, entries refunded.
+    MatchAborted {
+        room_id: Uuid,
+        players: Vec<serde_json::Value>,
     },
 }
 
@@ -279,6 +287,9 @@ struct ActorSeat {
     afk: bool,
     consecutive_timeouts: u32,
     disconnected_at: Option<Instant>,
+    /// App in background since (socket may still be alive via
+    /// the foreground service).
+    away_since: Option<Instant>,
     last_seq: u64,
     /// Seats whose chat this seat has muted.
     muted: std::collections::HashSet<u8>,
@@ -288,16 +299,32 @@ impl ActorSeat {
     fn is_bot(&self) -> bool {
         matches!(self.assignment, SeatAssignment::Bot)
     }
-    /// Bot plays this seat right now (bot, AFK, or disconnected).
+    /// Bot plays this seat right now (bot seat or AFK by turn
+    /// timeouts). A disconnected/away human is NEVER bot-played:
+    /// the match pauses instead (owner 2026-12-15).
     fn bot_controlled(&self) -> bool {
-        self.is_bot() || self.afk || !self.connected
+        self.is_bot() || self.afk
+    }
+    /// When this human went absent (disconnect or background),
+    /// whichever came first.
+    fn absent_since(&self) -> Option<Instant> {
+        if self.is_bot() {
+            return None;
+        }
+        match (self.disconnected_at, self.away_since) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
     fn info(&self, seat: u8) -> SeatInfo {
         match &self.assignment {
             SeatAssignment::Bot => SeatInfo::bot(seat),
-            SeatAssignment::Human { display_name, .. } => {
-                SeatInfo::human(seat, display_name, self.connected, self.afk)
-            }
+            SeatAssignment::Human { display_name, .. } => SeatInfo::human(
+                seat,
+                display_name,
+                self.connected && self.away_since.is_none(),
+                self.afk || self.absent_since().is_some(),
+            ),
         }
     }
 }
@@ -395,6 +422,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 afk: false,
                 consecutive_timeouts: 0,
                 disconnected_at: None,
+                away_since: None,
                 last_seq: 0,
                 muted: std::collections::HashSet::new(),
             }
@@ -405,6 +433,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     // When the current turn began (for the human clock / bot delay).
     let mut turn_since = Instant::now();
     let mut current_turn = state.turn_seat();
+    let mut aborted = false;
 
     broadcast(&spawn, game, &state, &seats, initial_events, None);
 
@@ -417,24 +446,28 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             current_turn = turn;
             turn_since = Instant::now();
         }
-        // Wake-up time: bot delay for bot/AFK seats, turn clock
-        // for connected humans, and the full reconnect window
-        // for a disconnected human. A brief screen-off must not
-        // lose the turn: the bot used to play the seat 850ms
-        // after the socket dropped (owner report 2026-12-14).
-        let wake = turn.map(|seat| {
-            match seats.get(seat.index()) {
-                Some(s) if !s.is_bot() && !s.connected && !s.afk => {
-                    s.disconnected_at
-                        .map(|t| t + spawn.config.reconnect_window)
-                        .unwrap_or(turn_since + spawn.config.reconnect_window)
+        // Owner 2026-12-15: leaving the app must not let bots
+        // keep playing the match in the background. While ANY
+        // human is away/disconnected the whole match pauses
+        // (no bot moves, no turn clock); if they do not return
+        // within the reconnect window the match closes and
+        // entries are refunded — a bot never takes their seat.
+        let absent_deadline = seats
+            .iter()
+            .filter_map(|s| s.absent_since())
+            .min()
+            .map(|t| t + spawn.config.reconnect_window);
+        let wake = match absent_deadline {
+            Some(deadline) => Some(deadline),
+            None => turn.map(|seat| {
+                match seats.get(seat.index()) {
+                    Some(s) if s.bot_controlled() => {
+                        turn_since + spawn.config.bot_delay
+                    }
+                    _ => turn_since + turn_timeout,
                 }
-                Some(s) if s.bot_controlled() => {
-                    turn_since + spawn.config.bot_delay
-                }
-                _ => turn_since + turn_timeout,
-            }
-        });
+            }),
+        };
         let cmd = match wake {
             Some(deadline) => {
                 tokio::select! {
@@ -446,6 +479,10 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         };
         match cmd {
             Some(TableCmd::Intent { seat, seq, intent }) => {
+                // Acting means present again.
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    s.away_since = None;
+                }
                 handle_intent(
                     &spawn,
                     game,
@@ -459,24 +496,14 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             }
             Some(TableCmd::Connect { seat, tx }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
-                    let was_disconnected_for = s.disconnected_at.map(|t| t.elapsed());
                     s.tx = Some(tx);
                     s.connected = true;
                     s.disconnected_at = None;
-                    if let Some(elapsed) = was_disconnected_for {
-                        if elapsed > spawn.config.reconnect_window {
-                            s.afk = true;
-                        } else {
-                            // Back inside the window: seat and
-                            // turn are theirs again, full clock.
-                            s.afk = false;
-                            if state.turn_seat().map(|t| t.index())
-                                == Some(seat as usize)
-                            {
-                                turn_since = Instant::now();
-                            }
-                        }
-                    }
+                    s.away_since = None;
+                    // Back inside the window (past it the match
+                    // already closed): seat/turn theirs, full clock.
+                    s.afk = false;
+                    turn_since = Instant::now();
                 }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
             }
@@ -484,10 +511,25 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 if let Some(s) = seats.get_mut(seat as usize) {
                     s.tx = None;
                     s.connected = false;
-                    s.disconnected_at = Some(Instant::now());
+                    if s.disconnected_at.is_none() {
+                        s.disconnected_at = Some(Instant::now());
+                    }
                 }
-                // Turn clock pauses: the wake-up above holds the
-                // seat for the reconnect window.
+                // Match pauses (see wake-up above).
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+            }
+            Some(TableCmd::Presence { seat, away }) => {
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    if away {
+                        if s.away_since.is_none() {
+                            s.away_since = Some(Instant::now());
+                        }
+                    } else {
+                        s.away_since = None;
+                        // Resume with a full turn clock.
+                        turn_since = Instant::now();
+                    }
+                }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
             }
             Some(TableCmd::Resync { seat }) => {
@@ -523,18 +565,28 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 }
             }
             None => {
-                // Timer fired.
+                // Timer fired. If a human is still absent, the
+                // reconnect window expired: close the match
+                // (refund via supervisor) instead of letting
+                // bots play it out without them.
+                if seats.iter().any(|s| s.absent_since().is_some()) {
+                    aborted = true;
+                    let msg = ServerMsg::error(
+                        "match_aborted_away",
+                        "بازی متوقف و بسته شد چون یکی از بازیکن‌ها برنگشت؛ ورودی‌ت برگشت",
+                    )
+                    .to_wire();
+                    for s in seats.iter() {
+                        if let Some(tx) = &s.tx {
+                            let _ = tx.try_send(msg.clone());
+                        }
+                    }
+                    break;
+                }
                 let Some(seat) = state.turn_seat() else {
                     continue;
                 };
                 let bot_controlled = seats.get(seat.index()).map_or(true, |s| s.bot_controlled());
-                // Reconnect window expired with no return: only
-                // now may the bot take the seat (marked AFK).
-                if let Some(s) = seats.get_mut(seat.index()) {
-                    if !s.is_bot() && !s.connected && !s.afk {
-                        s.afk = true;
-                    }
-                }
                 if !bot_controlled {
                     // Human turn clock expired: auto-play + timeout count.
                     let s = &mut seats[seat.index()];
@@ -564,7 +616,22 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         }
     }
 
-    if state.is_over() {
+    if aborted {
+        let players: Vec<serde_json::Value> = seats
+            .iter()
+            .map(|s| match &s.assignment {
+                SeatAssignment::Bot => serde_json::json!("bot"),
+                SeatAssignment::Human { user_id, .. } => serde_json::json!(user_id),
+            })
+            .collect();
+        let _ = spawn
+            .supervisor_tx
+            .send(ActorEvent::MatchAborted {
+                room_id: spawn.room_id,
+                players,
+            })
+            .await;
+    } else if state.is_over() {
         let players: Vec<serde_json::Value> = seats
             .iter()
             .map(|s| match &s.assignment {

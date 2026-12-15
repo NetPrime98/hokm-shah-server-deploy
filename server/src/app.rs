@@ -343,6 +343,80 @@ impl AppState {
                         }
                         tracing::info!(%room_id, game = %record.game, "match finished");
                     }
+                    ActorEvent::MatchAborted { room_id, players } => {
+                        // Player stayed away past the window:
+                        // refund every human entry, no rating,
+                        // free the seats (owner 2026-12-15).
+                        let pot = {
+                            let mut reg = state.registry.lock().expect("registry lock");
+                            reg.pots.remove(&room_id).unwrap_or(0)
+                        };
+                        let humans: Vec<Uuid> = players
+                            .iter()
+                            .filter_map(|o| {
+                                o.as_str().and_then(|t| Uuid::parse_str(t).ok())
+                            })
+                            .collect();
+                        if pot > 0 && !humans.is_empty() {
+                            let share = pot / humans.len() as i64;
+                            let mut remainder = pot - share * humans.len() as i64;
+                            for user_id in humans {
+                                let amount = share
+                                    + if remainder > 0 {
+                                        remainder -= 1;
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                if amount <= 0 {
+                                    continue;
+                                }
+                                let reference =
+                                    format!("match_abort_refund:{room_id}");
+                                let wallets = state.wallets.clone();
+                                tokio::spawn(async move {
+                                    for attempt in 0..5 {
+                                        match wallets
+                                            .credit(
+                                                user_id,
+                                                amount,
+                                                "match_abort_refund",
+                                                Some(&reference),
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => return,
+                                            Err(err) => {
+                                                tracing::error!(%err, attempt, "abort refund failed");
+                                                tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        let freed = {
+                            let mut reg = state.registry.lock().expect("registry lock");
+                            let mut freed = Vec::new();
+                            if let Some(room) = reg.rooms.get_mut(&room_id) {
+                                room.status = RoomStatus::Finished;
+                                room.table_tx = None;
+                                for occupant in room.seats.iter() {
+                                    if let Occupant::Human { user_id, .. } = occupant {
+                                        freed.push(*user_id);
+                                    }
+                                }
+                            }
+                            for user_id in &freed {
+                                reg.user_seat.remove(user_id);
+                            }
+                            freed
+                        };
+                        for user_id in freed {
+                            let _ = state.presence.clear_presence(user_id).await;
+                        }
+                        tracing::info!(%room_id, "match aborted (player away)");
+                    }
                 }
             }
         });
@@ -1878,6 +1952,7 @@ impl AppState {
             }
             ClientMsg::StartRoom => self.start_room(user_id).await,
             ClientMsg::LeaveRoom => self.leave_room(user_id).await,
+            ClientMsg::Presence { away } => self.presence(user_id, away).await,
             ClientMsg::Action { seq, action } => self.forward_action(user_id, seq, action).await,
             ClientMsg::Resync => self.resync(user_id).await,
             ClientMsg::Chat { text } => self.chat(user_id, display_name, "text", text, None).await,
@@ -2938,6 +3013,27 @@ impl AppState {
         };
         if let Some(tx) = tx {
             let _ = tx.try_send(ServerMsg::ReportAck.to_wire());
+        }
+        Ok(())
+    }
+
+    /// App backgrounded/foregrounded: forward to the table so
+    /// the match pauses while the player is away and bots do
+    /// not play it without them (owner 2026-12-15).
+    async fn presence(&self, user_id: Uuid, away: bool) -> Result<(), ProtocolError> {
+        let target = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.user_seat
+                .get(&user_id)
+                .copied()
+                .and_then(|(room_id, seat)| {
+                    reg.rooms
+                        .get(&room_id)
+                        .and_then(|room| room.table_tx.clone().map(|tx| (tx, seat)))
+                })
+        };
+        if let Some((table_tx, seat)) = target {
+            let _ = table_tx.send(TableCmd::Presence { seat, away }).await;
         }
         Ok(())
     }

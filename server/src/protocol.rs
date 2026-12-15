@@ -230,6 +230,12 @@ pub enum ClientMsg {
     LeaveQueue,
     StartRoom,
     LeaveRoom,
+    /// App went to background (away=true) / came back. While a
+    /// human is away the match pauses; bots must not play it
+    /// without them (owner 2026-12-15).
+    Presence {
+        away: bool,
+    },
     Action {
         seq: u64,
         action: Intent,
