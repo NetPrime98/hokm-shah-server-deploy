@@ -636,6 +636,29 @@ async fn quick_match_fills_with_bots_after_timeout() {
 }
 
 #[tokio::test]
+async fn quick_match_single_human_fills_with_three_bots() {
+    // No real player online: one human alone in the queue still
+    // gets a match, with online bots in the other three seats.
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut c = Client::connect(&addr, &token).await;
+    c.send(json!({
+        "v":1,"type":"quick_match","game":"hokm",
+        "bot_fill_timeout_ms":300,"turn_timeout_ms":30000,
+    }))
+    .await;
+    let state = c.recv_until(|m| m["type"] == "state").await;
+    let kinds: Vec<&str> = state["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 1);
+    assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 3);
+}
+
+#[tokio::test]
 async fn room_errors_and_already_in_room() {
     let (addr, _) = spawn_server().await;
     let (_, token1) = guest_login(&addr, "مهران").await;
@@ -708,7 +731,11 @@ async fn join_room_accepts_persian_digit_code() {
             c => c,
         })
         .collect();
-    assert_ne!(persian, code);
+    // A code may randomly contain no digit at all; then the
+    // Persian form is identical and the join still must work.
+    if code.chars().any(|c| c.is_ascii_digit()) {
+        assert_ne!(persian, code);
+    }
     c2.send(json!({"v":1,"type":"join_room","code":persian})).await;
     let joined = c2.recv_until(|m| m["type"] == "room_state").await;
     assert_eq!(joined["code"], code);
@@ -972,4 +999,64 @@ async fn lobby_chat_friends_and_invite() {
         .await;
     let ack = c2.recv_until(|m| m["type"] == "report_ack").await;
     assert_eq!(ack["type"], "report_ack");
+}
+
+#[tokio::test]
+async fn lobby_cooldown_and_public_invite_join() {
+    let (addr, _) = spawn_server().await;
+    let (_, tok1) = guest_login(&addr, "علی").await;
+    let (_, tok2) = guest_login(&addr, "رضا").await;
+    let mut c1 = Client::connect(&addr, &tok1).await;
+    let mut c2 = Client::connect(&addr, &tok2).await;
+    c1.send(json!({"v":1,"type":"lobby_join"})).await;
+    c2.send(json!({"v":1,"type":"lobby_join"})).await;
+    // First lobby message passes; the next one inside 30s is refused
+    // with a clear Persian wait message.
+    c1.send(json!({"v":1,"type":"lobby_chat","text":"سلام"})).await;
+    c2.recv_until(|m| m["type"] == "lobby_chat").await;
+    c1.send(json!({"v":1,"type":"lobby_chat","text":"دوباره"})).await;
+    let err = c1.recv_until(|m| m["type"] == "error").await;
+    assert_eq!(err["code"], "rate_limited");
+    assert!(err["message_fa"].as_str().unwrap().contains("ثانیه صبر کن"));
+    // The other user (own cooldown) invites the whole lobby: a room
+    // is created and the invite carries its join code + game.
+    c2.send(json!({"v":1,"type":"lobby_invite","game":"shelem"})).await;
+    let invite = c1.recv_until(|m| m["type"] == "lobby_invite").await;
+    assert_eq!(invite["game"], "shelem");
+    let code = invite["code"].as_str().unwrap().to_string();
+    assert!(!code.is_empty());
+    // One-tap join with that code seats the invitee in the room.
+    c1.send(json!({"v":1,"type":"join_room","code":code})).await;
+    let room = c1.recv_until(|m| m["type"] == "room_state").await;
+    let humans = room["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "human")
+        .count();
+    assert_eq!(humans, 2);
+}
+
+#[tokio::test]
+async fn lobby_history_replays_on_rejoin_for_resync() {
+    let (addr, _) = spawn_server().await;
+    let (_, tok1) = guest_login(&addr, "علی").await;
+    let (_, tok2) = guest_login(&addr, "رضا").await;
+    let mut c1 = Client::connect(&addr, &tok1).await;
+    let mut c2 = Client::connect(&addr, &tok2).await;
+    c1.send(json!({"v":1,"type":"lobby_join"})).await;
+    c2.send(json!({"v":1,"type":"lobby_join"})).await;
+    c1.send(json!({"v":1,"type":"lobby_chat","text":"سلام"})).await;
+    let live = c2.recv_until(|m| m["type"] == "lobby_chat").await;
+    let live_id = live["id"].as_u64().expect("lobby message id");
+    assert!(live_id > 0);
+    // A user who was away (another app / reconnect) joins after
+    // the fact and gets the recent history replayed with the
+    // same id, so the client can resync without duplicates.
+    let (_, tok3) = guest_login(&addr, "سارا").await;
+    let mut c3 = Client::connect(&addr, &tok3).await;
+    c3.send(json!({"v":1,"type":"lobby_join"})).await;
+    let replay = c3.recv_until(|m| m["type"] == "lobby_chat").await;
+    assert_eq!(replay["id"].as_u64().unwrap(), live_id);
+    assert_eq!(replay["text"], "سلام");
 }

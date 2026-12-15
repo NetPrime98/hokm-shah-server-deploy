@@ -70,6 +70,15 @@ impl RoomRules {
         self.player_count
     }
 
+    /// Match target chosen for the room (امتیاز پایان بازی).
+    pub fn target_points(&self) -> u32 {
+        match &self.kind {
+            RoomRulesKind::Hokm(r) => r.match_target_points,
+            RoomRulesKind::Shelem(r) => r.match_target_points,
+            RoomRulesKind::Haft(r) => r.match_target_points,
+        }
+    }
+
     pub fn to_json(&self) -> serde_json::Value {
         let mut value = match &self.kind {
             RoomRulesKind::Hokm(r) => serde_json::to_value(r).unwrap_or_default(),
@@ -256,6 +265,13 @@ pub enum ClientMsg {
     /// lobby to join it with one tap.
     LobbyInvite {
         game: GameKind,
+        /// Room rules chosen by the inviter (player_count 2|4,
+        /// match_target_points, …); None = standard defaults.
+        #[serde(default)]
+        rules: Option<serde_json::Value>,
+        /// Table theme id chosen by the inviter (زمین بازی).
+        #[serde(default)]
+        table_theme: Option<String>,
     },
     LobbyMute {
         user_id: Uuid,
@@ -368,6 +384,9 @@ pub enum ServerMsg {
         your_seat: Option<u8>,
         /// Seats at the table (2 or 4); `seats` has this many entries.
         player_count: u8,
+        /// Host-chosen table theme id, when the room has one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        table_theme: Option<String>,
         seats: Vec<SeatInfo>,
     },
     QueueState {
@@ -419,6 +438,13 @@ pub enum ServerMsg {
         from: PublicUser,
         code: String,
         game: GameKind,
+        /// Seats at the invited table (2 or 4).
+        player_count: u8,
+        /// Host-chosen table theme id (زمین بازی), when set.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        table_theme: Option<String>,
+        /// Match target chosen by the inviter.
+        target_points: u32,
     },
     LobbyPresence {
         users: Vec<PublicUser>,
@@ -497,6 +523,19 @@ mod tests {
     fn parses_valid_messages() {
         let msg = parse_client_msg(r#"{"v":1,"type":"ping"}"#).unwrap();
         assert!(matches!(msg, ClientMsg::Ping));
+        // Lobby invite with chosen options: 2 players, table, target.
+        let msg = parse_client_msg(
+            r#"{"v":1,"type":"lobby_invite","game":"hokm","rules":{"player_count":2,"match_target_points":3},"table_theme":"kilim"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            msg,
+            ClientMsg::LobbyInvite {
+                game: GameKind::Hokm,
+                table_theme: Some(ref t),
+                ..
+            } if t == "kilim"
+        ));
         let msg = parse_client_msg(
             r#"{"v":1,"type":"action","seq":3,"action":{"kind":"bid","amount":115}}"#,
         )

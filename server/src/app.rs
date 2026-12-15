@@ -76,6 +76,9 @@ enum Occupant {
 struct Room {
     code: Option<String>,
     rules: RoomRules,
+    /// Host-chosen table theme id (زمین بازی), shown to everyone
+    /// seated at this room; None = each player's own table.
+    table_theme: Option<String>,
     settings: RoomSettings,
     host: Uuid,
     status: RoomStatus,
@@ -110,6 +113,9 @@ enum LobbyHistoryItem {
         from: PublicUser,
         code: String,
         game: GameKind,
+        player_count: u8,
+        table_theme: Option<String>,
+        target_points: u32,
     },
 }
 
@@ -140,11 +146,17 @@ impl LobbyHistoryItem {
                 from,
                 code,
                 game,
+                player_count,
+                table_theme,
+                target_points,
             } => ServerMsg::LobbyInvite {
                 id: *id,
                 from: from.clone(),
                 code: code.clone(),
                 game: *game,
+                player_count: *player_count,
+                table_theme: table_theme.clone(),
+                target_points: *target_points,
             }
             .to_wire(),
         }
@@ -158,8 +170,8 @@ struct Registry {
     /// user -> (room, seat) for seated users (waiting or playing).
     user_seat: HashMap<Uuid, (Uuid, u8)>,
     /// Quick-match queues keyed by (game, player_count).
-    queues: HashMap<(GameKind, u8), Vec<QueueEntry>>,
-    queued_users: HashMap<Uuid, (GameKind, u8)>,
+    queues: HashMap<(GameKind, u8, u32), Vec<QueueEntry>>,
+    queued_users: HashMap<Uuid, (GameKind, u8, u32)>,
     /// Online users: id -> (display name, socket).
     online: HashMap<Uuid, (String, mpsc::Sender<String>)>,
     /// Public lobby chat members + per-user mutes.
@@ -176,7 +188,7 @@ struct Registry {
     /// Last known display names (for offline friends list).
     names: HashMap<Uuid, String>,
     /// Bumped whenever a queue changes; stale bot-fill timers check it.
-    queue_generation: HashMap<(GameKind, u8), u64>,
+    queue_generation: HashMap<(GameKind, u8, u32), u64>,
     /// Collected entry pot per room (human entries only; bots
     /// neither pay nor receive). Paid out = exactly this amount.
     pots: HashMap<Uuid, i64>,
@@ -1922,8 +1934,13 @@ impl AppState {
                 self.send_friend_list(user_id);
                 Ok(())
             }
-            ClientMsg::LobbyInvite { game } => {
-                self.lobby_invite(user_id, display_name, tx, game).await
+            ClientMsg::LobbyInvite {
+                game,
+                rules,
+                table_theme,
+            } => {
+                self.lobby_invite(user_id, display_name, tx, game, rules, table_theme)
+                    .await
             }
             ClientMsg::GameInvite { user_id: target } => {
                 self.game_invite(user_id, display_name, target)
@@ -2100,31 +2117,56 @@ impl AppState {
         display_name: &str,
         tx: &mpsc::Sender<String>,
         game: GameKind,
+        rules: Option<serde_json::Value>,
+        table_theme: Option<String>,
     ) -> Result<(), ProtocolError> {
+        // Only the shipped table themes may ride an invite.
+        let table_theme = match table_theme.as_deref() {
+            None => None,
+            Some(t @ ("green" | "burgundy" | "safavid" | "palace" | "garden" | "kilim")) => {
+                Some(t.to_string())
+            }
+            Some(_) => {
+                return Err(ProtocolError::new(
+                    "invalid_settings",
+                    "زمین بازی معتبر نیست",
+                ))
+            }
+        };
         if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
                 "rate_limited",
                 format!("برای فراخوان بعدی {wait} ثانیه صبر کن"),
             ));
         }
-        self.create_room(user_id, display_name, tx, game, None, Some(true), None, None)
+        self.create_room(user_id, display_name, tx, game, rules, Some(true), None, None)
             .await?;
         let from = PublicUser {
             user_id,
             display_name: display_name.to_string(),
             online: true,
         };
-        let (id, code, targets) = {
+        let (id, code, player_count, target_points, targets) = {
             let mut reg = self.registry.lock().expect("registry lock");
             let (room_id, _) = reg
                 .user_seat
                 .get(&user_id)
                 .copied()
                 .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
-            let code = reg
+            if let Some(room) = reg.rooms.get_mut(&room_id) {
+                room.table_theme = table_theme.clone();
+            }
+            let (code, player_count, target_points) = reg
                 .rooms
                 .get(&room_id)
-                .and_then(|r| r.code.clone())
+                .map(|r| {
+                    (
+                        r.code.clone(),
+                        r.rules.player_count(),
+                        r.rules.target_points(),
+                    )
+                })
+                .and_then(|(code, pc, tp)| code.map(|c| (c, pc, tp)))
                 .ok_or_else(|| ProtocolError::new("no_room_code", "نشانه سرا ساخته نشد"))?;
             reg.lobby_next_id += 1;
             let id = reg.lobby_next_id;
@@ -2135,6 +2177,9 @@ impl AppState {
                     from: from.clone(),
                     code: code.clone(),
                     game,
+                    player_count,
+                    table_theme: table_theme.clone(),
+                    target_points,
                 },
             );
             let targets = reg
@@ -2149,13 +2194,16 @@ impl AppState {
                 })
                 .filter_map(|id| reg.online.get(id).map(|(_, t)| t.clone()))
                 .collect::<Vec<_>>();
-            (id, code, targets)
+            (id, code, player_count, target_points, targets)
         };
         let wire = ServerMsg::LobbyInvite {
             id,
             from,
             code,
             game,
+            player_count,
+            table_theme,
+            target_points,
         }
         .to_wire();
         for t in targets {
@@ -2391,6 +2439,7 @@ impl AppState {
                 Room {
                     code: Some(code),
                     rules,
+                    table_theme: None,
                     settings,
                     host: user_id,
                     status: RoomStatus::Waiting,
@@ -2465,7 +2514,7 @@ impl AppState {
     ) -> Result<(), ProtocolError> {
         let rules = RoomRules::parse(game, rules)?;
         let player_count = rules.player_count();
-        let key = (game, player_count);
+        let key = (game, player_count, rules.target_points());
         let settings = self.settings_from(Some(true), bot_fill_timeout_ms, turn_timeout_ms)?;
         // سطح بازیکن: same-level matchmaking (owner 2026-12-14).
         let level = self
@@ -2504,7 +2553,7 @@ impl AppState {
             .to_wire(),
         );
         if waiting >= player_count as usize {
-            self.form_quick_match(game, player_count, false, None).await;
+            self.form_quick_match(game, player_count, key.2, false, None).await;
         } else {
             // Bot-fill timer per waiting player: after the
             // timeout, seat the same-level players who are
@@ -2519,7 +2568,7 @@ impl AppState {
                 };
                 if still {
                     state
-                        .form_quick_match(game, player_count, true, Some(user_id))
+                        .form_quick_match(game, player_count, key.2, true, Some(user_id))
                         .await;
                 }
             });
@@ -2538,10 +2587,11 @@ impl AppState {
         self: &Arc<Self>,
         game: GameKind,
         player_count: u8,
+        target_points: u32,
         bot_fill: bool,
         anchor: Option<Uuid>,
     ) {
-        let key = (game, player_count);
+        let key = (game, player_count, target_points);
         let room_id = {
             let mut reg = self.registry.lock().expect("registry lock");
             let entries: Vec<QueueEntry> = {
@@ -2621,6 +2671,7 @@ impl AppState {
                 Room {
                     code: None,
                     rules,
+                    table_theme: None,
                     settings,
                     host,
                     status: RoomStatus::Waiting,
@@ -3103,6 +3154,7 @@ impl AppState {
                             status: status.to_string(),
                             your_seat: Some(i as u8),
                             player_count,
+                            table_theme: room.table_theme.clone(),
                             seats: seats.clone(),
                         };
                         Some((tx.clone(), msg.to_wire()))
