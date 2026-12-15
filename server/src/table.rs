@@ -26,7 +26,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub enum SeatAssignment {
     Human { user_id: Uuid, display_name: String },
-    Bot,
+    /// Fixed online persona (index into personas::PERSONAS).
+    Bot(usize),
 }
 
 /// Commands sent to a table actor.
@@ -49,6 +50,14 @@ pub enum TableCmd {
         kind: String,
         text: String,
         phrase_id: Option<String>,
+    },
+    /// A real human takes over a persona seat mid-game
+    /// (owner 2026-12-16): same hand, same score, play goes on.
+    ReplaceBot {
+        seat: u8,
+        user_id: Uuid,
+        display_name: String,
+        tx: mpsc::Sender<String>,
     },
     /// Mute/unmute `muted_seat`'s chat for `seat`.
     Mute {
@@ -242,10 +251,45 @@ impl GameState {
 
     /// Lets the engine bot move for `seat` (bot seat, AFK, disconnect,
     /// or turn-timeout auto-play). The bot sees only that seat's view.
-    fn apply_bot(&mut self, seat: Seat) -> Option<(serde_json::Value, serde_json::Value)> {
+    fn apply_bot(
+        &mut self,
+        seat: Seat,
+        persona: Option<usize>,
+        move_no: u64,
+    ) -> Option<(serde_json::Value, serde_json::Value)> {
+        // Human mistake (owner 2026-12-16): occasionally a
+        // persona plays a legal but not-best card from its OWN
+        // hand (projection only — hidden cards never seen).
+        // Rate depends on persona level; AFK/timeout seats
+        // (persona None) always play the engine's move.
+        let mistake = persona.is_some_and(|idx| {
+            crate::personas::roll_permille(idx, move_no, 0xB07) < crate::personas::persona(idx).mistake_permille
+        });
         match self {
             GameState::Hokm(state) => {
-                let action = choose_action(&project(state, seat))?;
+                let view = project(state, seat);
+                let best = choose_action(&view)?;
+                let action = if mistake {
+                    if let HokmAction::PlayCard { card: best_card, .. } = best {
+                        let alternatives: Vec<_> = view
+                            .own_hand
+                            .iter()
+                            .copied()
+                            .filter(|c| *c != best_card)
+                            .map(|card| HokmAction::PlayCard { seat, card })
+                            .filter(|a| hokm::apply_with_events(&state.clone(), *a).is_ok())
+                            .collect();
+                        if alternatives.is_empty() {
+                            best
+                        } else {
+                            alternatives[(move_no as usize) % alternatives.len()]
+                        }
+                    } else {
+                        best
+                    }
+                } else {
+                    best
+                };
                 let (next, events) = hokm::apply_with_events(state, action).ok()?;
                 *state = next;
                 Some((
@@ -254,7 +298,31 @@ impl GameState {
                 ))
             }
             GameState::Shelem(state) => {
-                let action = choose_shelem_action(&project_shelem(state, seat))?;
+                let view = project_shelem(state, seat);
+                let best = choose_shelem_action(&view)?;
+                let action = if mistake {
+                    if let ShelemAction::PlayCard { card: best_card, .. } = best {
+                        let alternatives: Vec<_> = view
+                            .own_hand
+                            .iter()
+                            .copied()
+                            .filter(|c| *c != best_card)
+                            .map(|card| ShelemAction::PlayCard { seat, card })
+                            .filter(|a| {
+                                shelem::apply_with_events(&state.clone(), a.clone()).is_ok()
+                            })
+                            .collect();
+                        if alternatives.is_empty() {
+                            best
+                        } else {
+                            alternatives[(move_no as usize) % alternatives.len()].clone()
+                        }
+                    } else {
+                        best
+                    }
+                } else {
+                    best
+                };
                 let (next, events) = shelem::apply_with_events(state, action.clone()).ok()?;
                 *state = next;
                 Some((
@@ -263,7 +331,36 @@ impl GameState {
                 ))
             }
             GameState::Haft(state) => {
-                let action = choose_haft_va_chahar_action(&project_haft_va_chahar(state, seat))?;
+                let view = project_haft_va_chahar(state, seat);
+                let best = choose_haft_va_chahar_action(&view)?;
+                let action = if mistake {
+                    if let HaftAction::PlayCard { card: best_card, .. } = &best {
+                        let alternatives: Vec<_> = view
+                            .own_hand
+                            .iter()
+                            .copied()
+                            .filter(|c| c != best_card)
+                            .map(|card| HaftAction::PlayCard {
+                                seat,
+                                card,
+                                capture: Vec::new(),
+                            })
+                            .filter(|a| {
+                                haft_va_chahar::apply_with_events(&state.clone(), a.clone())
+                                    .is_ok()
+                            })
+                            .collect();
+                        if alternatives.is_empty() {
+                            best
+                        } else {
+                            alternatives[(move_no as usize) % alternatives.len()].clone()
+                        }
+                    } else {
+                        best
+                    }
+                } else {
+                    best
+                };
                 let (next, events) =
                     haft_va_chahar::apply_with_events(state, action.clone()).ok()?;
                 *state = next;
@@ -296,8 +393,14 @@ struct ActorSeat {
 }
 
 impl ActorSeat {
+    fn persona(&self) -> Option<usize> {
+        match self.assignment {
+            SeatAssignment::Bot(idx) => Some(idx),
+            _ => None,
+        }
+    }
     fn is_bot(&self) -> bool {
-        matches!(self.assignment, SeatAssignment::Bot)
+        matches!(self.assignment, SeatAssignment::Bot(_))
     }
     /// Bot plays this seat right now (bot seat or AFK by turn
     /// timeouts). A disconnected/away human is NEVER bot-played:
@@ -318,7 +421,7 @@ impl ActorSeat {
     }
     fn info(&self, seat: u8) -> SeatInfo {
         match &self.assignment {
-            SeatAssignment::Bot => SeatInfo::bot(seat),
+            SeatAssignment::Bot(persona) => SeatInfo::bot(seat, *persona),
             SeatAssignment::Human { display_name, .. } => SeatInfo::human(
                 seat,
                 display_name,
@@ -414,7 +517,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         .into_iter()
         .zip(initial_tx)
         .map(|(assignment, tx)| {
-            let connected = matches!(assignment, SeatAssignment::Bot) || tx.is_some();
+            let connected = matches!(assignment, SeatAssignment::Bot(_)) || tx.is_some();
             ActorSeat {
                 assignment,
                 tx,
@@ -434,6 +537,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     let mut turn_since = Instant::now();
     let mut current_turn = state.turn_seat();
     let mut aborted = false;
+    let mut move_no: u64 = 0;
 
     broadcast(&spawn, game, &state, &seats, initial_events, None);
 
@@ -462,7 +566,16 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             None => turn.map(|seat| {
                 match seats.get(seat.index()) {
                     Some(s) if s.bot_controlled() => {
-                        turn_since + spawn.config.bot_delay
+                        // Persona think time: each recurring
+                        // player has their own speed, jittered
+                        // per move (owner 2026-12-16).
+                        let delay = match s.persona() {
+                            Some(idx) => Duration::from_millis(
+                                crate::personas::think_delay_ms(idx, move_no),
+                            ),
+                            None => spawn.config.bot_delay,
+                        };
+                        turn_since + delay
                     }
                     _ => turn_since + turn_timeout,
                 }
@@ -551,6 +664,29 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             }) => {
                 relay_chat(&seats, seat, &kind, &text, phrase_id);
             }
+            Some(TableCmd::ReplaceBot {
+                seat,
+                user_id,
+                display_name,
+                tx,
+            }) => {
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    if s.is_bot() {
+                        s.assignment = SeatAssignment::Human {
+                            user_id,
+                            display_name,
+                        };
+                        s.tx = Some(tx);
+                        s.connected = true;
+                        s.afk = false;
+                        s.disconnected_at = None;
+                        s.away_since = None;
+                        s.last_seq = 0;
+                        turn_since = Instant::now();
+                    }
+                }
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+            }
             Some(TableCmd::Mute {
                 seat,
                 muted_seat,
@@ -596,11 +732,52 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     }
                 }
                 let source = if bot_controlled { "bot" } else { "timeout" };
-                if let Some((events, action_json)) = state.apply_bot(seat) {
+                let persona_idx = seats.get(seat.index()).and_then(|s| s.persona());
+                move_no += 1;
+                if let Some((events, action_json)) =
+                    state.apply_bot(seat, persona_idx, move_no)
+                {
                     action_log.push(serde_json::json!({
                         "seat": seat.0, "source": source, "action": action_json,
                     }));
                     broadcast(&spawn, game, &state, &seats, events, None);
+                    // کری‌خوانی: occasionally, only after its
+                    // own move (never before the game starts).
+                    if let Some(idx) = persona_idx {
+                        if crate::personas::roll_permille(idx, move_no, 0xCA1)
+                            < crate::personas::persona(idx).kri_permille
+                        {
+                            const KRI: &[(&str, &str)] = &[
+                                ("mine", "این دست مال منه! 🔥"),
+                                ("watch_this", "حالا اینو ببین! 🔥"),
+                                ("no_chance", "شانس نداری رفیق! 🃏"),
+                                ("easy", "همین بود؟ خیلی آسون بود! 😌"),
+                                ("next_hand", "دست بعدی جبران می‌کنم! 💪"),
+                                ("cut_me", "حکم رو ببر ببینم! 😏"),
+                                ("kot_you", "کوتت می‌کنم، صبر کن! 😎"),
+                                ("ace_kept", "آس رو نگه داشتی؟ معلومه! 👀"),
+                                ("partner_where", "یارت هم نجاتت نمی‌ده! 😤"),
+                                ("shelem_you", "شلمت می‌کنم! 🎉"),
+                                ("trump_gone", "حکمات تموم شد؟ 😏"),
+                                ("nice_try", "تلاش خوبی بود، ولی نه! 😎"),
+                                ("big_talk", "حرف بزرگ می‌زنی، کارت کو؟ 🤔"),
+                                ("partner_save", "دو نفری هم حریفم نمی‌شید! 😎"),
+                                ("rematch", "یه دست دیگه می‌زنیم؟ 🔁"),
+                                ("emoji_cool", "😎"),
+                                ("emoji_fire", "🔥"),
+                                ("emoji_laugh", "🤣"),
+                            ];
+                            let (phrase_id, text) =
+                                KRI[((move_no as usize) + idx * 5) % KRI.len()];
+                            relay_chat(
+                                &seats,
+                                seat.0,
+                                "quick",
+                                text,
+                                Some(phrase_id.to_string()),
+                            );
+                        }
+                    }
                 } else {
                     // Bot could not move (should not happen); avoid a
                     // busy loop by nudging the turn clock.
@@ -620,7 +797,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         let players: Vec<serde_json::Value> = seats
             .iter()
             .map(|s| match &s.assignment {
-                SeatAssignment::Bot => serde_json::json!("bot"),
+                SeatAssignment::Bot(_) => serde_json::json!("bot"),
                 SeatAssignment::Human { user_id, .. } => serde_json::json!(user_id),
             })
             .collect();
@@ -635,7 +812,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         let players: Vec<serde_json::Value> = seats
             .iter()
             .map(|s| match &s.assignment {
-                SeatAssignment::Bot => serde_json::json!("bot"),
+                SeatAssignment::Bot(_) => serde_json::json!("bot"),
                 SeatAssignment::Human { user_id, .. } => serde_json::json!(user_id),
             })
             .collect();
@@ -740,6 +917,9 @@ fn relay_chat(
 ) {
     let display_name = match seats.get(from_seat as usize).map(|s| &s.assignment) {
         Some(SeatAssignment::Human { display_name, .. }) => display_name.clone(),
+        Some(SeatAssignment::Bot(idx)) => {
+            crate::personas::persona(*idx).username.to_string()
+        }
         _ => return,
     };
     let msg = ServerMsg::Chat {

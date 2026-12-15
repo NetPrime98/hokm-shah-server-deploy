@@ -368,6 +368,14 @@ pub struct SeatInfo {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Avatar / level / rating shown beside the name (personas
+    /// carry their fixed values; humans when known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rating: Option<i64>,
     pub connected: bool,
     pub afk: bool,
 }
@@ -378,15 +386,24 @@ impl SeatInfo {
             seat,
             kind: "empty".into(),
             display_name: None,
+            avatar_id: None,
+            level: None,
+            rating: None,
             connected: false,
             afk: false,
         }
     }
-    pub fn bot(seat: u8) -> Self {
+    /// A fixed online persona (owner 2026-12-16): stable
+    /// username/avatar/level/rating, same person every match.
+    pub fn bot(seat: u8, persona_index: usize) -> Self {
+        let persona = crate::personas::persona(persona_index);
         Self {
             seat,
             kind: "bot".into(),
-            display_name: Some(["رضا", "سارا", "مریم", "علی"][(seat % 4) as usize].into()),
+            display_name: Some(persona.username.to_string()),
+            avatar_id: Some(persona.avatar_id),
+            level: Some(persona.level),
+            rating: Some(crate::personas::rating_now(persona_index, crate::personas::now_unix())),
             connected: true,
             afk: false,
         }
@@ -396,6 +413,9 @@ impl SeatInfo {
             seat,
             kind: "human".into(),
             display_name: Some(display_name.to_string()),
+            avatar_id: None,
+            level: None,
+            rating: None,
             connected,
             afk,
         }

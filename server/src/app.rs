@@ -107,7 +107,8 @@ enum RoomStatus {
 
 enum Occupant {
     Empty,
-    Bot,
+    /// Fixed online persona seat (personas::PERSONAS index).
+    Bot(usize),
     Human {
         user_id: Uuid,
         display_name: String,
@@ -123,6 +124,11 @@ struct Room {
     table_theme: Option<String>,
     settings: RoomSettings,
     host: Uuid,
+    /// Half-filled persona room advertised in the lobby
+    /// (owner 2026-12-16); starts shortly after a human joins.
+    seeded: bool,
+    /// Level personas are picked near (quick-match level).
+    level_hint: i64,
     status: RoomStatus,
     seats: [Occupant; 4],
     table_tx: Option<mpsc::Sender<TableCmd>>,
@@ -253,6 +259,10 @@ struct Registry {
     /// kept only so an aborted match can refund each of them.
     /// Entry fees never fund the win prize (fixed system prize).
     entry_paid: HashMap<Uuid, (Vec<Uuid>, i64)>,
+    /// Last lobby advertisement per seeded room (anti-spam).
+    seeded_advertised: HashMap<Uuid, std::time::Instant>,
+    /// Persona lobby activity counter (rotates lines/personas).
+    persona_tick: u64,
 }
 
 impl AppState {
@@ -462,7 +472,288 @@ impl AppState {
                 }
             }
         });
+        // Persona lobby life (owner 2026-12-16): half-filled
+        // seeded rooms + occasional natural lobby chat/invites,
+        // only while real users are in the lobby. Personas are
+        // never added to the online registry, so the online
+        // count stays the real human count.
+        {
+            let weak = Arc::downgrade(&state);
+            tokio::spawn(async move {
+                let mut wait = 20u64;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    let Some(state) = weak.upgrade() else { break };
+                    wait = state.persona_lobby_tick().await;
+                }
+            });
+        }
         state
+    }
+
+    /// One persona-lobby beat; returns seconds until the next.
+    async fn persona_lobby_tick(self: &Arc<Self>) -> u64 {
+        self.ensure_seeded_rooms();
+        let (members, tick) = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            reg.persona_tick += 1;
+            (reg.lobby_members.len(), reg.persona_tick)
+        };
+        if members == 0 {
+            return 45;
+        }
+        // Alternate: natural chat line, then a seeded-room invite.
+        if tick % 2 == 0 {
+            let present = crate::personas::online_personas(crate::personas::now_unix());
+            if present.is_empty() {
+                return 45;
+            }
+            let idx = present[(tick as usize * 7 + 3) % present.len()];
+            let line = crate::personas::LOBBY_LINES
+                [(tick as usize / 2) % crate::personas::LOBBY_LINES.len()];
+            if let Some(text) = crate::chat::sanitize_chat(line) {
+                let persona = crate::personas::persona(idx);
+                let user_id = crate::personas::persona_user_id(idx);
+                let (id, targets) = {
+                    let mut reg = self.registry.lock().expect("registry lock");
+                    reg.lobby_next_id += 1;
+                    let id = reg.lobby_next_id;
+                    Self::push_lobby_history(
+                        &mut reg,
+                        LobbyHistoryItem::Chat {
+                            id,
+                            user_id,
+                            display_name: persona.username.to_string(),
+                            text: text.clone(),
+                        },
+                    );
+                    let targets = reg
+                        .lobby_members
+                        .iter()
+                        .filter(|id| {
+                            !reg.lobby_muted
+                                .get(id)
+                                .map(|m| m.contains(&user_id))
+                                .unwrap_or(false)
+                        })
+                        .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
+                        .collect::<Vec<_>>();
+                    (id, targets)
+                };
+                let wire = ServerMsg::LobbyChat {
+                    id,
+                    user_id,
+                    display_name: persona.username.to_string(),
+                    text,
+                }
+                .to_wire();
+                for tx in targets {
+                    let _ = tx.try_send(wire.clone());
+                }
+            }
+            return 50 + (tick % 40);
+        }
+        self.advertise_seeded_room();
+        // Bot-vs-bot (owner 2026-12-16): seeded tables play
+        // among themselves so games in progress look alive.
+        // Light and bounded: at most the 3 seeded tables, no
+        // شاهی/rating moves (no human seats), and a joining
+        // human replaces a persona mid-game.
+        let to_start: Vec<Uuid> = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.rooms
+                .iter()
+                .filter(|(id, r)| {
+                    r.seeded
+                        && r.status == RoomStatus::Waiting
+                        && reg.seeded_advertised.contains_key(id)
+                        && !r.seats
+                            .iter()
+                            .any(|o| matches!(o, Occupant::Human { .. }))
+                })
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        for room_id in to_start {
+            self.begin_match(room_id).await;
+        }
+        50 + (tick % 40)
+    }
+
+    /// Keeps one half-filled persona room per game waiting in
+    /// the lobby (2-3 personas seated, seats open for humans).
+    fn ensure_seeded_rooms(&self) {
+        let specs = [
+            (GameKind::Hokm, 2usize, 3i64),
+            (GameKind::Shelem, 3usize, 5i64),
+            (GameKind::Haft, 2usize, 4i64),
+        ];
+        let mut reg = self.registry.lock().expect("registry lock");
+        // Drop finished seeded rooms so a fresh table replaces it.
+        let finished: Vec<Uuid> = reg
+            .rooms
+            .iter()
+            .filter(|(_, r)| r.seeded && r.status == RoomStatus::Finished)
+            .map(|(id, _)| *id)
+            .collect();
+        for room_id in finished {
+            if let Some(room) = reg.rooms.remove(&room_id) {
+                if let Some(code) = room.code {
+                    reg.code_to_room.remove(&code);
+                }
+            }
+            reg.seeded_advertised.remove(&room_id);
+        }
+        for (game, persona_count, level) in specs {
+            let exists = reg
+                .rooms
+                .values()
+                .any(|r| r.seeded && r.rules.game() == game && r.status != RoomStatus::Finished);
+            if exists {
+                continue;
+            }
+            let Ok(rules) = RoomRules::parse(game, None) else {
+                continue;
+            };
+            let seed = reg.persona_tick.wrapping_mul(0x9e3779b97f4a7c15)
+                ^ (game as u64 + 1).wrapping_mul(0x2545f4914f6cdd1d)
+                ^ reg.rooms.len() as u64;
+            let personas = crate::personas::pick_personas(seed, persona_count, level);
+            let mut seats = [
+                Occupant::Empty,
+                Occupant::Empty,
+                Occupant::Empty,
+                Occupant::Empty,
+            ];
+            // Personas sit spread out (partner + opponents), the
+            // open seats are where humans land.
+            let positions: &[usize] = if persona_count >= 3 {
+                &[0, 1, 2]
+            } else {
+                &[1, 2]
+            };
+            for (pos, idx) in positions.iter().zip(personas.iter()) {
+                seats[*pos] = Occupant::Bot(*idx);
+            }
+            let code = generate_room_code(&reg);
+            let room_id = Uuid::new_v4();
+            let host = crate::personas::persona_user_id(personas[0]);
+            reg.code_to_room.insert(code.clone(), room_id);
+            reg.rooms.insert(
+                room_id,
+                Room {
+                    code: Some(code),
+                    rules,
+                    table_theme: None,
+                    settings: RoomSettings {
+                        bot_fill: true,
+                        bot_fill_timeout_ms: 8_000,
+                        turn_timeout_ms: self
+                            .config
+                            .default_turn_timeout
+                            .as_millis() as u64,
+                    },
+                    host,
+                    seeded: true,
+                    level_hint: level,
+                    status: RoomStatus::Waiting,
+                    seats,
+                    table_tx: None,
+                },
+            );
+        }
+    }
+
+    /// Posts one seeded-room invite card to the lobby (each
+    /// room at most once per 3 minutes: anti-spam).
+    fn advertise_seeded_room(&self) {
+        let now = std::time::Instant::now();
+        let advertised = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            let candidate = reg
+                .rooms
+                .iter()
+                .filter(|(id, r)| {
+                    r.seeded
+                        && r.status != RoomStatus::Finished
+                        && r.seats
+                            .iter()
+                            .any(|o| matches!(o, Occupant::Empty | Occupant::Bot(_)))
+                        && reg
+                            .seeded_advertised
+                            .get(id)
+                            .is_none_or(|t| now.duration_since(*t).as_secs() >= 180)
+                })
+                .map(|(id, r)| {
+                    let host_idx = r
+                        .seats
+                        .iter()
+                        .find_map(|o| match o {
+                            Occupant::Bot(idx) => Some(*idx),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    (
+                        *id,
+                        host_idx,
+                        r.code.clone(),
+                        r.rules.game(),
+                        r.rules.player_count(),
+                        r.rules.target_points(),
+                        r.rules.stake_entry(),
+                    )
+                })
+                .next();
+            let Some((room_id, host_idx, Some(code), game, player_count, target, stake)) =
+                candidate
+            else {
+                return;
+            };
+            reg.seeded_advertised.insert(room_id, now);
+            let persona = crate::personas::persona(host_idx);
+            let from = PublicUser {
+                user_id: crate::personas::persona_user_id(host_idx),
+                display_name: persona.username.to_string(),
+                online: true,
+            };
+            reg.lobby_next_id += 1;
+            let id = reg.lobby_next_id;
+            Self::push_lobby_history(
+                &mut reg,
+                LobbyHistoryItem::Invite {
+                    id,
+                    from: from.clone(),
+                    code: code.clone(),
+                    game,
+                    player_count,
+                    table_theme: None,
+                    target_points: target,
+                    stake_entry: stake,
+                },
+            );
+            let targets = reg
+                .lobby_members
+                .iter()
+                .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
+                .collect::<Vec<_>>();
+            (id, from, code, game, player_count, target, stake, targets)
+        };
+        let (id, from, code, game, player_count, target, stake, targets) = advertised;
+        let wire = ServerMsg::LobbyInvite {
+            id,
+            from,
+            code,
+            game,
+            player_count,
+            table_theme: None,
+            target_points: target,
+            stake_entry: stake,
+            stake_prize: stake * 2,
+        }
+        .to_wire();
+        for tx in targets {
+            let _ = tx.try_send(wire.clone());
+        }
     }
 
     fn settings_from(
@@ -536,8 +827,12 @@ async fn leaderboard(
     State(state): State<Arc<AppState>>,
 ) -> Json<serde_json::Value> {
     let rows = state.ratings.leaderboard(50).await.unwrap_or_default();
-    let mut out = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
+    // Personas climb the same league (owner 2026-12-16): their
+    // rating drifts slowly with their games, mixed in with real
+    // players by points — a winning human passes them.
+    let now = crate::personas::now_unix();
+    let mut entries: Vec<serde_json::Value> = Vec::new();
+    for row in rows.iter() {
         let name = state
             .users
             .get_user(row.user_id)
@@ -546,8 +841,7 @@ async fn leaderboard(
             .flatten()
             .map(|u| u.display_name)
             .unwrap_or_else(|| "بازیکن".to_string());
-        out.push(serde_json::json!({
-            "rank": index + 1,
+        entries.push(serde_json::json!({
             "display_name": name,
             "points": row.points,
             "level": row.level(),
@@ -557,6 +851,30 @@ async fn leaderboard(
             "streak": row.streak,
         }));
     }
+    for idx in 0..crate::personas::PERSONAS.len() {
+        let persona = crate::personas::persona(idx);
+        let points = crate::personas::rating_now(idx, now);
+        let (wins, losses) = crate::personas::record_now(idx, now);
+        entries.push(serde_json::json!({
+            "display_name": persona.username,
+            "points": points,
+            "level": crate::rating::level_for(points, wins + losses),
+            "tier": crate::rating::tier_name(points),
+            "wins": wins,
+            "losses": losses,
+            "streak": 0,
+        }));
+    }
+    entries.sort_by_key(|e| -e["points"].as_i64().unwrap_or(0));
+    entries.truncate(50);
+    let out: Vec<serde_json::Value> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut e)| {
+            e["rank"] = serde_json::json!(index + 1);
+            e
+        })
+        .collect();
     Json(serde_json::json!({ "leaderboard": out }))
 }
 
@@ -2024,7 +2342,7 @@ impl AppState {
                 self.lobby_leave(user_id);
                 Ok(())
             }
-            ClientMsg::LobbyChat { text } => self.lobby_chat(user_id, display_name, text),
+            ClientMsg::LobbyChat { text } => self.lobby_chat(user_id, display_name, text).await,
             ClientMsg::LobbyMute {
                 user_id: target,
                 muted,
@@ -2106,12 +2424,22 @@ impl AppState {
     fn broadcast_lobby_presence(&self) {
         let (users, online_count, targets) = {
             let reg = self.registry.lock().expect("registry lock");
-            let online_count = reg.online.len();
-            let users: Vec<PublicUser> = reg
+            // Rotating persona presence (owner 2026-12-16):
+            // only personas in their online hours right now are
+            // shown, and the count moves with them — never all
+            // 50, never a fixed or inflated number.
+            let present = crate::personas::online_personas(crate::personas::now_unix());
+            let online_count = reg.online.len() + present.len();
+            let mut users: Vec<PublicUser> = reg
                 .lobby_members
                 .iter()
                 .map(|id| Self::public_user(&reg, *id))
                 .collect();
+            users.extend(present.iter().map(|&idx| PublicUser {
+                user_id: crate::personas::persona_user_id(idx),
+                display_name: crate::personas::persona(idx).username.to_string(),
+                online: true,
+            }));
             let targets: Vec<mpsc::Sender<String>> = reg
                 .lobby_members
                 .iter()
@@ -2169,12 +2497,27 @@ impl AppState {
         self.broadcast_lobby_presence();
     }
 
-    fn lobby_chat(
-        &self,
+    /// Public-lobby activity needs a registered English
+    /// username (owner 2026-12-16) — enforced server-side so
+    /// it cannot be bypassed by an old/modified client.
+    async fn require_username(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+        let user = self.users.get_user(user_id).await.ok().flatten();
+        if user.and_then(|u| u.username).is_none() {
+            return Err(ProtocolError::new(
+                "username_required",
+                "اول یه نام کاربری انگلیسی انتخاب کن، بعد بیا توی چت عمومی حرف بزن و دعوت بفرست",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn lobby_chat(
+        self: &Arc<Self>,
         user_id: Uuid,
         display_name: &str,
         text: String,
     ) -> Result<(), ProtocolError> {
+        self.require_username(user_id).await?;
         if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
                 "rate_limited",
@@ -2216,11 +2559,60 @@ impl AppState {
             id,
             user_id,
             display_name: display_name.to_string(),
-            text,
+            text: text.clone(),
         }
         .to_wire();
         for tx in targets {
             let _ = tx.try_send(wire.clone());
+        }
+        // A present persona sometimes answers the real user,
+        // short and on-topic, a few seconds later (owner
+        // 2026-12-16). Not every message, never instantly.
+        let present = crate::personas::online_personas(crate::personas::now_unix());
+        if !present.is_empty() && id % 5 < 2 {
+            let idx = present[(id as usize * 3 + 1) % present.len()];
+            let reply = crate::personas::reply_for(&text, id).to_string();
+            let state = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(4 + id % 8)).await;
+                if let Some(text) = crate::chat::sanitize_chat(&reply) {
+                    let persona = crate::personas::persona(idx);
+                    let persona_id = crate::personas::persona_user_id(idx);
+                    let (rid, targets) = {
+                        let mut reg = state.registry.lock().expect("registry lock");
+                        if reg.lobby_members.is_empty() {
+                            return;
+                        }
+                        reg.lobby_next_id += 1;
+                        let rid = reg.lobby_next_id;
+                        Self::push_lobby_history(
+                            &mut reg,
+                            LobbyHistoryItem::Chat {
+                                id: rid,
+                                user_id: persona_id,
+                                display_name: persona.username.to_string(),
+                                text: text.clone(),
+                            },
+                        );
+                        let targets = reg
+                            .lobby_members
+                            .iter()
+                            .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
+                            .collect::<Vec<_>>();
+                        (rid, targets)
+                    };
+                    let wire = ServerMsg::LobbyChat {
+                        id: rid,
+                        user_id: persona_id,
+                        display_name: persona.username.to_string(),
+                        text,
+                    }
+                    .to_wire();
+                    for tx in targets {
+                        let _ = tx.try_send(wire.clone());
+                    }
+                }
+            });
         }
         Ok(())
     }
@@ -2237,6 +2629,7 @@ impl AppState {
         rules: Option<serde_json::Value>,
         table_theme: Option<String>,
     ) -> Result<(), ProtocolError> {
+        self.require_username(user_id).await?;
         // Only the shipped table themes may ride an invite.
         let table_theme = match table_theme.as_deref() {
             None => None,
@@ -2563,6 +2956,8 @@ impl AppState {
                     table_theme: None,
                     settings,
                     host: user_id,
+                    seeded: false,
+                    level_hint: 3,
                     status: RoomStatus::Waiting,
                     seats,
                     table_tx: None,
@@ -2583,7 +2978,19 @@ impl AppState {
         code: &str,
     ) -> Result<(), ProtocolError> {
         let code = normalize_room_code(&code);
-        let (room_id, full) = {
+        // Phase 1 (locked, no awaits): seat the human. A game
+        // already running among personas: the human takes a
+        // persona's seat and play continues with them.
+        enum JoinOutcome {
+            Waiting { room_id: Uuid, full: bool, seeded: bool },
+            Replaced {
+                room_id: Uuid,
+                seat: usize,
+                table_tx: Option<mpsc::Sender<TableCmd>>,
+                stake_entry: i64,
+            },
+        }
+        let outcome = {
             let mut reg = self.registry.lock().expect("registry lock");
             self.ensure_free(&reg, user_id)?;
             let room_id = reg
@@ -2595,29 +3002,111 @@ impl AppState {
                 .rooms
                 .get_mut(&room_id)
                 .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
-            if room.status != RoomStatus::Waiting {
-                return Err(ProtocolError::new("room_full", "این میز شروع شده است"));
-            }
             let player_count = room.rules.player_count() as usize;
-            let seat = room.seats[..player_count]
-                .iter()
-                .position(|o| matches!(o, Occupant::Empty))
-                .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
-            room.seats[seat] = Occupant::Human {
-                user_id,
-                display_name: display_name.to_string(),
-                tx: Some(tx.clone()),
-            };
-            let full = room.seats[..player_count]
-                .iter()
-                .all(|o| matches!(o, Occupant::Human { .. }));
-            reg.user_seat.insert(user_id, (room_id, seat as u8));
-            (room_id, full)
+            if room.status == RoomStatus::Playing && room.seeded {
+                let seat = room.seats[..player_count]
+                    .iter()
+                    .position(|o| matches!(o, Occupant::Bot(_)))
+                    .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
+                let table_tx = room.table_tx.clone();
+                let stake_entry = room.rules.stake_entry();
+                room.seats[seat] = Occupant::Human {
+                    user_id,
+                    display_name: display_name.to_string(),
+                    tx: Some(tx.clone()),
+                };
+                reg.user_seat.insert(user_id, (room_id, seat as u8));
+                reg.entry_paid
+                    .entry(room_id)
+                    .or_insert_with(|| (Vec::new(), stake_entry))
+                    .0
+                    .push(user_id);
+                JoinOutcome::Replaced { room_id, seat, table_tx, stake_entry }
+            } else {
+                if room.status != RoomStatus::Waiting {
+                    return Err(ProtocolError::new("room_full", "این میز شروع شده است"));
+                }
+                let seat = room.seats[..player_count]
+                    .iter()
+                    .position(|o| matches!(o, Occupant::Empty))
+                    .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
+                room.seats[seat] = Occupant::Human {
+                    user_id,
+                    display_name: display_name.to_string(),
+                    tx: Some(tx.clone()),
+                };
+                let full = room.seats[..player_count]
+                    .iter()
+                    .all(|o| !matches!(o, Occupant::Empty));
+                let seeded = room.seeded;
+                reg.user_seat.insert(user_id, (room_id, seat as u8));
+                JoinOutcome::Waiting { room_id, full, seeded }
+            }
+        };
+        let (room_id, full, seeded) = match outcome {
+            JoinOutcome::Waiting { room_id, full, seeded } => (room_id, full, seeded),
+            JoinOutcome::Replaced { room_id, seat, table_tx, stake_entry } => {
+                // Entry fee like any online table (refunded on
+                // abort via entry_paid); prize stays the fixed
+                // system prize if their team wins.
+                let reference = format!("match_entry:{room_id}");
+                if self
+                    .wallets
+                    .debit(user_id, stake_entry, "match_entry", Some(&reference))
+                    .await
+                    .is_err()
+                {
+                    let mut reg = self.registry.lock().expect("registry lock");
+                    if let Some(room) = reg.rooms.get_mut(&room_id) {
+                        room.seats[seat] = Occupant::Bot(0);
+                    }
+                    reg.user_seat.remove(&user_id);
+                    return Err(ProtocolError::new(
+                        "insufficient_shahi",
+                        "شاهی‌ت برای ورود این میز بس نیست",
+                    ));
+                }
+                if let Some(table_tx) = table_tx {
+                    let _ = table_tx
+                        .send(TableCmd::ReplaceBot {
+                            seat: seat as u8,
+                            user_id,
+                            display_name: display_name.to_string(),
+                            tx: tx.clone(),
+                        })
+                        .await;
+                }
+                let _ = self.presence.set_presence(user_id, room_id).await;
+                self.broadcast_room_state(room_id);
+                return Ok(());
+            }
         };
         let _ = self.presence.set_presence(user_id, room_id).await;
         self.broadcast_room_state(room_id);
         if full {
             self.begin_match(room_id).await;
+        } else if seeded {
+            // Half-filled persona room: give a second human a
+            // few seconds to take the last seat (humans first),
+            // then start with personas filling the rest.
+            let state = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                let ready = {
+                    let reg = state.registry.lock().expect("registry lock");
+                    reg.rooms.get(&room_id).is_some_and(|room| {
+                        room.status == RoomStatus::Waiting
+                            && room.seeded
+                            && room
+                                .seats
+                                .iter()
+                                .any(|o| matches!(o, Occupant::Human { .. }))
+                    })
+                };
+                if ready {
+                    state.begin_match(room_id).await;
+                }
+            });
         }
         Ok(())
     }
@@ -2773,6 +3262,7 @@ impl AppState {
             // First queued player's rules/settings win.
             let rules = entries[0].rules.clone();
             let settings = entries[0].settings;
+            let level_hint = entries[0].level;
             let host = entries[0].user_id;
             let mut seats = [
                 Occupant::Empty,
@@ -2796,6 +3286,8 @@ impl AppState {
                     table_theme: None,
                     settings,
                     host,
+                    seeded: false,
+                    level_hint,
                     status: RoomStatus::Waiting,
                     seats,
                     table_tx: None,
@@ -3116,6 +3608,30 @@ impl AppState {
             }
             room.status = RoomStatus::Playing;
             let player_count = room.rules.player_count() as usize;
+            // Personas for empty seats: fixed recurring players
+            // near the room level, distinct within the table and
+            // not repeating a persona already seated (seeded
+            // rooms). Humans always seat first; personas only
+            // fill what is left (owner 2026-12-16).
+            let seated_personas: Vec<usize> = room.seats[..player_count]
+                .iter()
+                .filter_map(|o| match o {
+                    Occupant::Bot(idx) => Some(*idx),
+                    _ => None,
+                })
+                .collect();
+            let empty_count = room.seats[..player_count]
+                .iter()
+                .filter(|o| matches!(o, Occupant::Empty))
+                .count();
+            let seed = room_id.as_u128() as u64 ^ (room_id.as_u128() >> 64) as u64;
+            let mut fresh = crate::personas::pick_personas(
+                seed,
+                empty_count + seated_personas.len(),
+                room.level_hint,
+            )
+            .into_iter()
+            .filter(|idx| !seated_personas.contains(idx));
             let mut assignments: Vec<SeatAssignment> = Vec::with_capacity(player_count);
             let mut initial_tx: Vec<Option<mpsc::Sender<String>>> =
                 Vec::with_capacity(player_count);
@@ -3132,9 +3648,14 @@ impl AppState {
                         });
                         initial_tx.push(tx.clone());
                     }
-                    Occupant::Empty | Occupant::Bot => {
-                        *occupant = Occupant::Bot;
-                        assignments.push(SeatAssignment::Bot);
+                    Occupant::Bot(idx) => {
+                        assignments.push(SeatAssignment::Bot(*idx));
+                        initial_tx.push(None);
+                    }
+                    Occupant::Empty => {
+                        let idx = fresh.next().unwrap_or(0);
+                        *occupant = Occupant::Bot(idx);
+                        assignments.push(SeatAssignment::Bot(idx));
                         initial_tx.push(None);
                     }
                 }
@@ -3157,7 +3678,7 @@ impl AppState {
         let stake_entry = spawn.rules.stake_entry();
         let humans: Vec<Uuid> = spawn.seats.iter().filter_map(|seat| match seat {
             SeatAssignment::Human { user_id, .. } => Some(*user_id),
-            SeatAssignment::Bot => None,
+            SeatAssignment::Bot(_) => None,
         }).collect();
         // Wallet checks in parallel (owner 2026-12-15: اتصال
         // هنگ می‌کنه): on the Iran server every wallet call is
@@ -3184,9 +3705,11 @@ impl AppState {
                 let mut reg = self.registry.lock().expect("registry lock");
                 if let Some(room) = reg.rooms.get_mut(&room_id) {
                     room.status = RoomStatus::Waiting;
-                    for occupant in room.seats.iter_mut() {
-                        if matches!(occupant, Occupant::Bot) {
-                            *occupant = Occupant::Empty;
+                    if !room.seeded {
+                        for occupant in room.seats.iter_mut() {
+                            if matches!(occupant, Occupant::Bot(_)) {
+                                *occupant = Occupant::Empty;
+                            }
                         }
                     }
                 }
@@ -3250,9 +3773,11 @@ impl AppState {
                 let mut reg = self.registry.lock().expect("registry lock");
                 if let Some(room) = reg.rooms.get_mut(&room_id) {
                     room.status = RoomStatus::Waiting;
-                    for occupant in room.seats.iter_mut() {
-                        if matches!(occupant, Occupant::Bot) {
-                            *occupant = Occupant::Empty;
+                    if !room.seeded {
+                        for occupant in room.seats.iter_mut() {
+                            if matches!(occupant, Occupant::Bot(_)) {
+                                *occupant = Occupant::Empty;
+                            }
                         }
                     }
                 }
@@ -3296,7 +3821,7 @@ impl AppState {
                 .enumerate()
                 .map(|(i, occupant)| match occupant {
                     Occupant::Empty => SeatInfo::empty(i as u8),
-                    Occupant::Bot => SeatInfo::bot(i as u8),
+                    Occupant::Bot(idx) => SeatInfo::bot(i as u8, *idx),
                     Occupant::Human {
                         display_name, tx, ..
                     } => SeatInfo::human(i as u8, display_name, tx.is_some(), false),

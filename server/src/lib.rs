@@ -17,6 +17,7 @@ pub mod ratelimit;
 pub mod rating;
 pub mod repo;
 pub mod sync;
+pub mod personas;
 pub mod table;
 
 #[cfg(feature = "postgres")]
