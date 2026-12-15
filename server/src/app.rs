@@ -33,23 +33,20 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-/// Online entry fee per human player (شاهی). It is an entry cost
-/// only: it never funds the winner's prize (owner 2026-12-15,
-/// ESRA self-declaration). Refunded if the match is aborted.
-const ONLINE_ENTRY_SHAHI: i64 = 50;
-/// Fixed system-funded win prize: every human winner receives
-/// exactly this from the system/developer, independent of how
-/// many humans/bots played or how much entry was collected.
-/// Bots receive nothing.
-const ONLINE_SYSTEM_WIN_SHAHI: i64 = 100;
+/// Stake tiers (owner 2026-12-15): entry 50/200/500 شاهی, fixed
+/// system-funded prize 100/400/1000 per human winner. Entry is
+/// a cost only and never funds the prize; refunded on abort.
+/// The tier rides in the room rules (`stake_entry`, validated
+/// in protocol::RoomRules::parse against STAKE_TIERS).
 
 /// Fixed system prize payouts for a finished match: one
-/// (user, ONLINE_SYSTEM_WIN_SHAHI) per human on the winning
+/// (user, prize) per human on the winning
 /// team. Bot seats are not user ids in `players`, so they are
 /// skipped naturally.
 fn system_win_payouts(
     players: &serde_json::Value,
     winner_team: i16,
+    prize: i64,
 ) -> Vec<(Uuid, i64)> {
     let Some(seats) = players.as_array() else {
         return Vec::new();
@@ -59,7 +56,18 @@ fn system_win_payouts(
         .enumerate()
         .filter(|(seat, _)| (*seat as i16) % 2 == winner_team)
         .filter_map(|(_, o)| o.as_str().and_then(|t| Uuid::parse_str(t).ok()))
-        .map(|user_id| (user_id, ONLINE_SYSTEM_WIN_SHAHI))
+        .map(|user_id| (user_id, prize))
+        .collect()
+}
+
+/// Persian digits for user-facing amounts (۵۰، ۲۰۰، ۵۰۰).
+fn fa_digits(n: i64) -> String {
+    n.to_string()
+        .chars()
+        .map(|c| match c {
+            '0'..='9' => char::from_u32('۰' as u32 + c as u32 - '0' as u32).unwrap(),
+            _ => c,
+        })
         .collect()
 }
 
@@ -150,6 +158,7 @@ enum LobbyHistoryItem {
         player_count: u8,
         table_theme: Option<String>,
         target_points: u32,
+        stake_entry: i64,
     },
 }
 
@@ -183,6 +192,7 @@ impl LobbyHistoryItem {
                 player_count,
                 table_theme,
                 target_points,
+                stake_entry,
             } => ServerMsg::LobbyInvite {
                 id: *id,
                 from: from.clone(),
@@ -191,6 +201,8 @@ impl LobbyHistoryItem {
                 player_count: *player_count,
                 table_theme: table_theme.clone(),
                 target_points: *target_points,
+                stake_entry: *stake_entry,
+                stake_prize: stake_entry * 2,
             }
             .to_wire(),
         }
@@ -203,9 +215,11 @@ struct Registry {
     code_to_room: HashMap<String, Uuid>,
     /// user -> (room, seat) for seated users (waiting or playing).
     user_seat: HashMap<Uuid, (Uuid, u8)>,
-    /// Quick-match queues keyed by (game, player_count).
-    queues: HashMap<(GameKind, u8, u32), Vec<QueueEntry>>,
-    queued_users: HashMap<Uuid, (GameKind, u8, u32)>,
+    /// Quick-match queues keyed by (game, player_count,
+    /// target_points, stake_entry): only same-tier, same-level
+    /// players are ever seated together.
+    queues: HashMap<(GameKind, u8, u32, i64), Vec<QueueEntry>>,
+    queued_users: HashMap<Uuid, (GameKind, u8, u32, i64)>,
     /// Online users: id -> (display name, socket).
     online: HashMap<Uuid, (String, mpsc::Sender<String>)>,
     /// Public lobby chat members + per-user mutes.
@@ -222,11 +236,11 @@ struct Registry {
     /// Last known display names (for offline friends list).
     names: HashMap<Uuid, String>,
     /// Bumped whenever a queue changes; stale bot-fill timers check it.
-    queue_generation: HashMap<(GameKind, u8, u32), u64>,
+    queue_generation: HashMap<(GameKind, u8, u32, i64), u64>,
     /// Humans whose online entry fee was collected per room,
     /// kept only so an aborted match can refund each of them.
     /// Entry fees never fund the win prize (fixed system prize).
-    entry_paid: HashMap<Uuid, Vec<Uuid>>,
+    entry_paid: HashMap<Uuid, (Vec<Uuid>, i64)>,
 }
 
 impl AppState {
@@ -319,16 +333,20 @@ impl AppState {
                         }
                         // Fixed system-funded win prize (owner
                         // 2026-12-15): each human winner gets
-                        // exactly ONLINE_SYSTEM_WIN_SHAHI from the
+                        // exactly the tier prize (2x entry) from the
                         // system, independent of entry fees or
                         // human/bot count. Bots get nothing.
-                        {
+                        let stake_prize = {
                             let mut reg = state.registry.lock().expect("registry lock");
                             reg.entry_paid.remove(&room_id);
-                        }
+                            reg.rooms
+                                .get(&room_id)
+                                .map(|r| r.rules.stake_prize())
+                                .unwrap_or(100)
+                        };
                         if let Some(winner_team) = record.winner_team {
                             for (user_id, amount) in
-                                system_win_payouts(&record.players, winner_team)
+                                system_win_payouts(&record.players, winner_team, stake_prize)
                             {
                                 let reference =
                                     format!("match_win_system:{}", record.id);
@@ -376,9 +394,11 @@ impl AppState {
                         // free the seats (owner 2026-12-15).
                         // Refund the fixed entry fee to every
                         // human who actually paid it.
-                        let paid_humans = {
+                        let (paid_humans, paid_entry) = {
                             let mut reg = state.registry.lock().expect("registry lock");
-                            reg.entry_paid.remove(&room_id).unwrap_or_default()
+                            reg.entry_paid
+                                .remove(&room_id)
+                                .unwrap_or_default()
                         };
                         let _ = &players;
                         for user_id in paid_humans {
@@ -390,7 +410,7 @@ impl AppState {
                                     match wallets
                                         .credit(
                                             user_id,
-                                            ONLINE_ENTRY_SHAHI,
+                                            paid_entry,
                                             "match_abort_refund",
                                             Some(&reference),
                                         )
@@ -2231,7 +2251,7 @@ impl AppState {
             display_name: display_name.to_string(),
             online: true,
         };
-        let (id, code, player_count, target_points, targets) = {
+        let (id, code, player_count, target_points, stake_entry, targets) = {
             let mut reg = self.registry.lock().expect("registry lock");
             let (room_id, _) = reg
                 .user_seat
@@ -2241,7 +2261,7 @@ impl AppState {
             if let Some(room) = reg.rooms.get_mut(&room_id) {
                 room.table_theme = table_theme.clone();
             }
-            let (code, player_count, target_points) = reg
+            let (code, player_count, target_points, stake_entry) = reg
                 .rooms
                 .get(&room_id)
                 .map(|r| {
@@ -2249,9 +2269,10 @@ impl AppState {
                         r.code.clone(),
                         r.rules.player_count(),
                         r.rules.target_points(),
+                        r.rules.stake_entry(),
                     )
                 })
-                .and_then(|(code, pc, tp)| code.map(|c| (c, pc, tp)))
+                .and_then(|(code, pc, tp, se)| code.map(|c| (c, pc, tp, se)))
                 .ok_or_else(|| ProtocolError::new("no_room_code", "نشانه سرا ساخته نشد"))?;
             reg.lobby_next_id += 1;
             let id = reg.lobby_next_id;
@@ -2265,6 +2286,7 @@ impl AppState {
                     player_count,
                     table_theme: table_theme.clone(),
                     target_points,
+                    stake_entry,
                 },
             );
             let targets = reg
@@ -2279,7 +2301,7 @@ impl AppState {
                 })
                 .filter_map(|id| reg.online.get(id).map(|(_, t)| t.clone()))
                 .collect::<Vec<_>>();
-            (id, code, player_count, target_points, targets)
+            (id, code, player_count, target_points, stake_entry, targets)
         };
         let wire = ServerMsg::LobbyInvite {
             id,
@@ -2289,6 +2311,8 @@ impl AppState {
             player_count,
             table_theme,
             target_points,
+            stake_entry,
+            stake_prize: stake_entry * 2,
         }
         .to_wire();
         for t in targets {
@@ -2599,7 +2623,7 @@ impl AppState {
     ) -> Result<(), ProtocolError> {
         let rules = RoomRules::parse(game, rules)?;
         let player_count = rules.player_count();
-        let key = (game, player_count, rules.target_points());
+        let key = (game, player_count, rules.target_points(), rules.stake_entry());
         let settings = self.settings_from(Some(true), bot_fill_timeout_ms, turn_timeout_ms)?;
         // سطح بازیکن: same-level matchmaking (owner 2026-12-14).
         let level = self
@@ -2638,7 +2662,7 @@ impl AppState {
             .to_wire(),
         );
         if waiting >= player_count as usize {
-            self.form_quick_match(game, player_count, key.2, false, None).await;
+            self.form_quick_match(game, player_count, key.2, key.3, false, None).await;
         } else {
             // Bot-fill timer per waiting player: after the
             // timeout, seat the same-level players who are
@@ -2653,7 +2677,7 @@ impl AppState {
                 };
                 if still {
                     state
-                        .form_quick_match(game, player_count, key.2, true, Some(user_id))
+                        .form_quick_match(game, player_count, key.2, key.3, true, Some(user_id))
                         .await;
                 }
             });
@@ -2673,10 +2697,11 @@ impl AppState {
         game: GameKind,
         player_count: u8,
         target_points: u32,
+        stake_entry: i64,
         bot_fill: bool,
         anchor: Option<Uuid>,
     ) {
-        let key = (game, player_count, target_points);
+        let key = (game, player_count, target_points, stake_entry);
         let room_id = {
             let mut reg = self.registry.lock().expect("registry lock");
             let entries: Vec<QueueEntry> = {
@@ -3113,9 +3138,11 @@ impl AppState {
                 supervisor_tx: self.supervisor_tx.clone(),
             }
         };
-        // Online entry: ۵۰ شاهی from every HUMAN seat only (bots
-        // pay nothing). Insufficient balance blocks the match:
-        // nobody is debited and the room returns to waiting.
+        // Online entry: the room's stake tier (50/200/500) from
+        // every HUMAN seat only (bots pay nothing). Insufficient
+        // balance blocks the match: nobody is debited and the
+        // room returns to waiting.
+        let stake_entry = spawn.rules.stake_entry();
         let humans: Vec<Uuid> = spawn.seats.iter().filter_map(|seat| match seat {
             SeatAssignment::Human { user_id, .. } => Some(*user_id),
             SeatAssignment::Bot => None,
@@ -3138,7 +3165,7 @@ impl AppState {
         .await;
         let insufficient: Option<Uuid> = balances
             .iter()
-            .find(|(_, balance)| *balance < ONLINE_ENTRY_SHAHI)
+            .find(|(_, balance)| *balance < stake_entry)
             .map(|(user_id, _)| *user_id);
         if let Some(broke) = insufficient {
             {
@@ -3155,13 +3182,16 @@ impl AppState {
             for (seat, tx) in spawn.seats.iter().zip(spawn.initial_tx.iter()) {
                 if let (SeatAssignment::Human { user_id, .. }, Some(tx)) = (seat, tx) {
                     let message = if *user_id == broke {
-                        "شاهی برخطت برای ورود (۵۰) بس نیست؛ تبلیغ ببین یا شاهی بگیر"
+                        format!(
+                            "شاهی‌ت برای ورود این میز ({}) بس نیست؛ تبلیغ ببین و شاهی بگیر یا میز ارزون‌تر انتخاب کن",
+                            fa_digits(stake_entry)
+                        )
                     } else {
-                        "بازی آغاز نشد؛ شاهی یکی از بازیکن‌ها بس نیست"
+                        "بازی آغاز نشد؛ شاهی یکی از بازیکن‌ها برای این میز بس نیست".to_string()
                     };
                     let _ = tx.try_send(ServerMsg::Error {
                         code: "insufficient_shahi".to_string(),
-                        message_fa: message.to_string(),
+                        message_fa: message,
                     }.to_wire());
                 }
             }
@@ -3177,7 +3207,7 @@ impl AppState {
             async move {
                 let reference = format!("match_entry:{room_id_for_ref}");
                 let result = wallets
-                    .debit(user_id, ONLINE_ENTRY_SHAHI, "match_entry", Some(&reference))
+                    .debit(user_id, stake_entry, "match_entry", Some(&reference))
                     .await;
                 (user_id, result)
             }
@@ -3201,7 +3231,7 @@ impl AppState {
                 let reference = format!("match_entry_refund:{}", spawn.room_id);
                 let _ = self
                     .wallets
-                    .credit(*user_id, ONLINE_ENTRY_SHAHI, "match_entry_refund", Some(&reference))
+                    .credit(*user_id, stake_entry, "match_entry_refund", Some(&reference))
                     .await;
             }
             {
@@ -3230,7 +3260,7 @@ impl AppState {
         }
         {
             let mut reg = self.registry.lock().expect("registry lock");
-            reg.entry_paid.insert(room_id, debited);
+            reg.entry_paid.insert(room_id, (debited, stake_entry));
         }
         let table_tx = spawn_table(spawn);
         {
@@ -3278,6 +3308,8 @@ impl AppState {
                             your_seat: Some(i as u8),
                             player_count,
                             table_theme: room.table_theme.clone(),
+                            stake_entry: room.rules.stake_entry(),
+                            stake_prize: room.rules.stake_prize(),
                             seats: seats.clone(),
                         };
                         Some((tx.clone(), msg.to_wire()))
@@ -3436,20 +3468,59 @@ mod tests {
         // One human winner + bot partner (bot seat = null):
         // exactly 100 from the system, not a share of entries.
         let players = serde_json::json!([a.to_string(), c.to_string(), null, null]);
-        assert_eq!(system_win_payouts(&players, 0), vec![(a, 100)]);
+        assert_eq!(system_win_payouts(&players, 0, 100), vec![(a, 100)]);
         // Two human winners: each still exactly 100.
         let players = serde_json::json!([
             a.to_string(), c.to_string(), b.to_string(), Uuid::new_v4().to_string()
         ]);
         assert_eq!(
-            system_win_payouts(&players, 0),
+            system_win_payouts(&players, 0, 100),
             vec![(a, 100), (b, 100)]
         );
         // Two-player match, single winner: still exactly 100.
         let players = serde_json::json!([a.to_string(), c.to_string()]);
-        assert_eq!(system_win_payouts(&players, 1), vec![(c, 100)]);
-        assert_eq!(ONLINE_ENTRY_SHAHI, 50);
-        assert_eq!(ONLINE_SYSTEM_WIN_SHAHI, 100);
+        assert_eq!(system_win_payouts(&players, 1, 100), vec![(c, 100)]);
+    }
+
+    #[test]
+    fn stake_tiers_entry_and_fixed_system_prize() {
+        // Every tier: entry 50/200/500, prize exactly 2x per
+        // human winner, independent of human/bot count.
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        for (entry, prize) in [(50, 100), (200, 400), (500, 1000)] {
+            for game in [GameKind::Hokm, GameKind::Shelem, GameKind::Haft] {
+                for player_count in [2, 4] {
+                    let mut value = RoomRules::parse(game, None).unwrap().to_json();
+                    value["player_count"] = serde_json::json!(player_count);
+                    value["stake_entry"] = serde_json::json!(entry);
+                    let rules = RoomRules::parse(game, Some(value)).unwrap();
+                    assert_eq!(rules.stake_entry(), entry);
+                    assert_eq!(rules.stake_prize(), prize);
+                    assert_eq!(rules.to_json()["stake_entry"], entry);
+                }
+            }
+            // One human winner (bot partner): full tier prize.
+            let players =
+                serde_json::json!([a.to_string(), b.to_string(), null, null]);
+            assert_eq!(
+                system_win_payouts(&players, 0, prize),
+                vec![(a, prize)]
+            );
+        }
+        // Default tier is 50/100; invalid tiers are rejected.
+        let rules = RoomRules::parse(GameKind::Hokm, None).unwrap();
+        assert_eq!(rules.stake_entry(), 50);
+        assert_eq!(rules.stake_prize(), 100);
+        for bad in [0, 49, 100, 300, 1000, -50] {
+            let mut value = RoomRules::parse(GameKind::Hokm, None).unwrap().to_json();
+            value["stake_entry"] = serde_json::json!(bad);
+            assert!(
+                RoomRules::parse(GameKind::Hokm, Some(value)).is_err(),
+                "stake_entry {bad} must be rejected"
+            );
+        }
+        assert_eq!(fa_digits(500), "۵۰۰");
     }
 
     #[test]

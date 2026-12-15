@@ -50,7 +50,15 @@ pub enum RoomRulesKind {
 pub struct RoomRules {
     kind: RoomRulesKind,
     player_count: u8,
+    /// Stake tier entry (شاهی): 50 | 200 | 500 (owner 2026-12-15).
+    /// Rides inside the rules JSON like `player_count`; the fixed
+    /// system win prize is exactly twice the entry.
+    stake_entry: i64,
 }
+
+/// The only valid online stake tiers (entry شاهی). Prize per
+/// human winner is fixed at 2x entry, paid by the system.
+pub const STAKE_TIERS: [i64; 3] = [50, 200, 500];
 
 impl RoomRules {
     pub fn game(&self) -> GameKind {
@@ -70,6 +78,16 @@ impl RoomRules {
         self.player_count
     }
 
+    /// Stake tier entry fee (شاهی) for this room.
+    pub fn stake_entry(&self) -> i64 {
+        self.stake_entry
+    }
+
+    /// Fixed system-funded prize per human winner (شاهی).
+    pub fn stake_prize(&self) -> i64 {
+        self.stake_entry * 2
+    }
+
     /// Match target chosen for the room (امتیاز پایان بازی).
     pub fn target_points(&self) -> u32 {
         match &self.kind {
@@ -87,6 +105,7 @@ impl RoomRules {
         };
         if let Some(obj) = value.as_object_mut() {
             obj.insert("player_count".into(), serde_json::json!(self.player_count));
+            obj.insert("stake_entry".into(), serde_json::json!(self.stake_entry));
         }
         value
     }
@@ -102,6 +121,15 @@ impl RoomRules {
             Some(v) => match v.as_u64() {
                 Some(2) => 2,
                 Some(4) => 4,
+                _ => return Err(invalid()),
+            },
+        };
+        // stake_entry: one of STAKE_TIERS, default 50. Anything
+        // else is rejected server-side, never silently repriced.
+        let stake_entry = match value.as_ref().and_then(|v| v.get("stake_entry")) {
+            None => 50,
+            Some(v) => match v.as_i64() {
+                Some(e) if STAKE_TIERS.contains(&e) => e,
                 _ => return Err(invalid()),
             },
         };
@@ -131,7 +159,7 @@ impl RoomRules {
                 RoomRulesKind::Haft(rules)
             }
         };
-        Ok(RoomRules { kind, player_count })
+        Ok(RoomRules { kind, player_count, stake_entry })
     }
 }
 
@@ -393,6 +421,10 @@ pub enum ServerMsg {
         /// Host-chosen table theme id, when the room has one.
         #[serde(skip_serializing_if = "Option::is_none")]
         table_theme: Option<String>,
+        /// Stake tier: entry fee (شاهی) for this room.
+        stake_entry: i64,
+        /// Fixed system prize per human winner (شاهی).
+        stake_prize: i64,
         seats: Vec<SeatInfo>,
     },
     QueueState {
@@ -451,6 +483,10 @@ pub enum ServerMsg {
         table_theme: Option<String>,
         /// Match target chosen by the inviter.
         target_points: u32,
+        /// Stake tier entry (شاهی) chosen by the inviter.
+        stake_entry: i64,
+        /// Fixed system prize per human winner (شاهی).
+        stake_prize: i64,
     },
     LobbyPresence {
         users: Vec<PublicUser>,
