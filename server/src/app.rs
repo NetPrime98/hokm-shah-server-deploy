@@ -170,6 +170,18 @@ impl LobbyHistoryItem {
         }
     }
 
+    /// Wire form for history replay on (re)join: flagged
+    /// `history:true` so clients never badge replayed old
+    /// messages as unread (owner 2026-12-15).
+    fn to_wire_history(&self) -> String {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&self.to_wire()).unwrap_or_default();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("history".into(), serde_json::json!(true));
+        }
+        value.to_string()
+    }
+
     fn to_wire(&self) -> String {
         match self {
             LobbyHistoryItem::Chat {
@@ -2133,7 +2145,7 @@ impl AppState {
                 .lobby_history
                 .iter()
                 .filter(|item| !muted.contains(&item.sender()))
-                .map(|item| item.to_wire())
+                .map(|item| item.to_wire_history())
                 .collect();
             let target = reg.online.get(&user_id).map(|(_, tx)| tx.clone());
             (history, target)

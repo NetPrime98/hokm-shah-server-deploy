@@ -340,6 +340,11 @@ pub struct HaftVaChaharPlayerView {
     pub captured_clubs: [u8; 2],
     /// سور counts by team this hand.
     pub surs: [u32; 2],
+    /// Points each team has banked THIS hand so far (pile points +
+    /// net surs; clubs-majority is only decided at hand end, so it
+    /// is excluded here). Public: captured piles are public tallies.
+    #[serde(default)]
+    pub hand_points: [u32; 2],
     pub deal_number: u32,
     pub turn: Option<Seat>,
     pub last_capturer: Option<Seat>,
@@ -377,6 +382,33 @@ pub fn project_haft_va_chahar(state: &HaftState, seat: Seat) -> HaftVaChaharPlay
                         .count() as u8,
                 ],
                 surs: p.surs,
+                hand_points: {
+                    let mut pts = crate::haft_va_chahar::score_hand(
+                        state.rules(),
+                        &p.captured,
+                        p.surs,
+                    );
+                    // Clubs majority is an end-of-hand award; do not
+                    // show it as banked while the hand is running.
+                    let clubs = [
+                        p.captured[0]
+                            .iter()
+                            .filter(|c| c.suit == Suit::Clubs)
+                            .count(),
+                        p.captured[1]
+                            .iter()
+                            .filter(|c| c.suit == Suit::Clubs)
+                            .count(),
+                    ];
+                    if clubs[0] > clubs[1] {
+                        pts[0] = pts[0]
+                            .saturating_sub(state.rules().clubs_majority_points);
+                    } else if clubs[1] > clubs[0] {
+                        pts[1] = pts[1]
+                            .saturating_sub(state.rules().clubs_majority_points);
+                    }
+                    pts
+                },
                 deal_number: p.deal_number,
                 turn: Some(p.turn),
                 last_capturer: p.last_capturer,
@@ -398,6 +430,7 @@ pub fn project_haft_va_chahar(state: &HaftState, seat: Seat) -> HaftVaChaharPlay
             captured_counts: [0; 2],
             captured_clubs: [0; 2],
             surs: [0; 2],
+            hand_points: [0; 2],
             deal_number: 0,
             turn: None,
             last_capturer: None,
