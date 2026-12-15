@@ -51,8 +51,12 @@ pub struct AppState {
     user_limiter: RateLimiter,
     ip_limiter: RateLimiter,
     chat_limiter: RateLimiter,
-    /// Public lobby: one message (or invite) per user per 30s.
+    /// Public lobby chat: one message per user per 30s.
     lobby_limiter: RateLimiter,
+    /// Lobby invites have their OWN 30s cooldown: sharing the
+    /// chat limiter meant sending an invite muted the host's
+    /// chat for 30s (owner 2026-12-15).
+    lobby_invite_limiter: RateLimiter,
     supervisor_tx: mpsc::Sender<ActorEvent>,
 }
 
@@ -231,6 +235,7 @@ impl AppState {
             ip_limiter: RateLimiter::new(config.ip_rate.0, config.ip_rate.1),
             chat_limiter: RateLimiter::new(config.chat_rate.0, config.chat_rate.1),
             lobby_limiter: RateLimiter::new(1.0, 1.0 / 30.0),
+            lobby_invite_limiter: RateLimiter::new(1.0, 1.0 / 30.0),
             guest_auth: GuestProvider::new(users.clone()),
             email_codes: Mutex::new(HashMap::new()),
             config,
@@ -2208,7 +2213,7 @@ impl AppState {
                 ))
             }
         };
-        if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
+        if let Some(wait) = self.lobby_invite_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
                 "rate_limited",
                 format!("برای فراخوان بعدی {wait} ثانیه صبر کن"),
@@ -3110,17 +3115,26 @@ impl AppState {
             SeatAssignment::Human { user_id, .. } => Some(*user_id),
             SeatAssignment::Bot => None,
         }).collect();
-        let mut insufficient: Option<Uuid> = None;
-        for user_id in &humans {
-            let ledger = self.wallets.ledger(*user_id).await.unwrap_or_default();
-            if ledger.is_empty() {
-                let _ = self.wallets.credit(*user_id, 200, "starter", Some("starter")).await;
+        // Wallet checks in parallel (owner 2026-12-15: اتصال
+        // هنگ می‌کنه): on the Iran server every wallet call is
+        // a round trip to Altare, and sequential ledger+balance
+        // per human stalled match start for seconds.
+        let balances = futures_util::future::join_all(humans.iter().map(|user_id| {
+            let wallets = self.wallets.clone();
+            let user_id = *user_id;
+            async move {
+                let ledger = wallets.ledger(user_id).await.unwrap_or_default();
+                if ledger.is_empty() {
+                    let _ = wallets.credit(user_id, 200, "starter", Some("starter")).await;
+                }
+                (user_id, wallets.balance(user_id).await.unwrap_or(0))
             }
-            if self.wallets.balance(*user_id).await.unwrap_or(0) < 50 {
-                insufficient = Some(*user_id);
-                break;
-            }
-        }
+        }))
+        .await;
+        let insufficient: Option<Uuid> = balances
+            .iter()
+            .find(|(_, balance)| *balance < 50)
+            .map(|(user_id, _)| *user_id);
         if let Some(broke) = insufficient {
             {
                 let mut reg = self.registry.lock().expect("registry lock");
@@ -3149,23 +3163,33 @@ impl AppState {
             self.broadcast_room_state(room_id);
             return;
         }
+        // Debits in parallel too (idempotent reference per
+        // user); fail closed if any entry cannot be collected.
+        let room_id_for_ref = spawn.room_id;
+        let debit_results = futures_util::future::join_all(humans.iter().map(|user_id| {
+            let wallets = self.wallets.clone();
+            let user_id = *user_id;
+            async move {
+                let reference = format!("match_entry:{room_id_for_ref}");
+                let result = wallets
+                    .debit(user_id, 50, "match_entry", Some(&reference))
+                    .await;
+                (user_id, result)
+            }
+        }))
+        .await;
         let mut collected: i64 = 0;
         let mut debited: Vec<Uuid> = Vec::new();
         let mut debit_failed = false;
-        for user_id in &humans {
-            let reference = format!("match_entry:{}", spawn.room_id);
-            match self.wallets.debit(*user_id, 50, "match_entry", Some(&reference)).await {
+        for (user_id, result) in debit_results {
+            match result {
                 Ok(_) => {
                     collected += 50;
-                    debited.push(*user_id);
+                    debited.push(user_id);
                 }
                 Err(err) => {
-                    // Fail closed: never start a paid match when an
-                    // entry could not be collected (e.g. primary
-                    // unreachable from the secondary server).
                     tracing::warn!(%err, %user_id, "online entry debit failed after balance check");
                     debit_failed = true;
-                    break;
                 }
             }
         }
