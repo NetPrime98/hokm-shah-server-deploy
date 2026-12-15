@@ -832,37 +832,67 @@ async fn leaderboard(
     // players by points — a winning human passes them.
     let now = crate::personas::now_unix();
     let mut entries: Vec<serde_json::Value> = Vec::new();
+    let mut seen_names = std::collections::HashSet::new();
     for row in rows.iter() {
-        let name = state
-            .users
-            .get_user(row.user_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|u| u.display_name)
-            .unwrap_or_else(|| "بازیکن".to_string());
+        // Clean league (owner 2026-12-16): only real accounts
+        // with a registered username, one row each — no
+        // «بازیکن» placeholders, no merged/duplicate accounts.
+        let Some(user) = state.users.get_user(row.user_id).await.ok().flatten() else {
+            continue;
+        };
+        let Some(username) = user.username.clone() else {
+            continue;
+        };
+        if !seen_names.insert(username.to_lowercase()) {
+            continue;
+        }
+        let online = {
+            let reg = state.registry.lock().expect("registry lock");
+            reg.online.contains_key(&row.user_id)
+        };
         entries.push(serde_json::json!({
-            "display_name": name,
+            "user_id": row.user_id,
+            "display_name": username,
+            "avatar_id": user.avatar_id,
+            "online": online,
             "points": row.points,
             "level": row.level(),
             "tier": row.tier_name(),
             "wins": row.wins,
             "losses": row.losses,
             "streak": row.streak,
+            "activity": [],
         }));
     }
     for idx in 0..crate::personas::PERSONAS.len() {
         let persona = crate::personas::persona(idx);
         let points = crate::personas::rating_now(idx, now);
         let (wins, losses) = crate::personas::record_now(idx, now);
+        // Believable recent activity for the profile page.
+        let games = ["حکم", "شلم", "هفت‌وچهار"];
+        let activity: Vec<String> = (0..4)
+            .map(|k| {
+                let h = crate::personas::roll_permille(idx, (now / 3600) as u64, k);
+                let game = games[(h as usize + k as usize) % 3];
+                if h % 10 < 4 + (persona.level as u32) / 2 {
+                    format!("برد در {game} آنلاین")
+                } else {
+                    format!("باخت در {game} آنلاین")
+                }
+            })
+            .collect();
         entries.push(serde_json::json!({
+            "user_id": crate::personas::persona_user_id(idx),
             "display_name": persona.username,
+            "avatar_id": persona.avatar_id,
+            "online": crate::personas::is_online(idx, now),
             "points": points,
             "level": crate::rating::level_for(points, wins + losses),
             "tier": crate::rating::tier_name(points),
             "wins": wins,
             "losses": losses,
             "streak": 0,
+            "activity": activity,
         }));
     }
     entries.sort_by_key(|e| -e["points"].as_i64().unwrap_or(0));
