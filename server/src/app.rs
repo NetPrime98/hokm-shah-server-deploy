@@ -33,6 +33,36 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+/// Online entry fee per human player (شاهی). It is an entry cost
+/// only: it never funds the winner's prize (owner 2026-12-15,
+/// ESRA self-declaration). Refunded if the match is aborted.
+const ONLINE_ENTRY_SHAHI: i64 = 50;
+/// Fixed system-funded win prize: every human winner receives
+/// exactly this from the system/developer, independent of how
+/// many humans/bots played or how much entry was collected.
+/// Bots receive nothing.
+const ONLINE_SYSTEM_WIN_SHAHI: i64 = 100;
+
+/// Fixed system prize payouts for a finished match: one
+/// (user, ONLINE_SYSTEM_WIN_SHAHI) per human on the winning
+/// team. Bot seats are not user ids in `players`, so they are
+/// skipped naturally.
+fn system_win_payouts(
+    players: &serde_json::Value,
+    winner_team: i16,
+) -> Vec<(Uuid, i64)> {
+    let Some(seats) = players.as_array() else {
+        return Vec::new();
+    };
+    seats
+        .iter()
+        .enumerate()
+        .filter(|(seat, _)| (*seat as i16) % 2 == winner_team)
+        .filter_map(|(_, o)| o.as_str().and_then(|t| Uuid::parse_str(t).ok()))
+        .map(|user_id| (user_id, ONLINE_SYSTEM_WIN_SHAHI))
+        .collect()
+}
+
 /// Shared application state.
 pub struct AppState {
     pub config: ServerConfig,
@@ -193,9 +223,10 @@ struct Registry {
     names: HashMap<Uuid, String>,
     /// Bumped whenever a queue changes; stale bot-fill timers check it.
     queue_generation: HashMap<(GameKind, u8, u32), u64>,
-    /// Collected entry pot per room (human entries only; bots
-    /// neither pay nor receive). Paid out = exactly this amount.
-    pots: HashMap<Uuid, i64>,
+    /// Humans whose online entry fee was collected per room,
+    /// kept only so an aborted match can refund each of them.
+    /// Entry fees never fund the win prize (fixed system prize).
+    entry_paid: HashMap<Uuid, Vec<Uuid>>,
 }
 
 impl AppState {
@@ -286,44 +317,35 @@ impl AppState {
                                 }
                             });
                         }
-                        // Online pot: exactly what human entries
-                        // collected (bots pay/receive nothing),
-                        // split among human winners only.
+                        // Fixed system-funded win prize (owner
+                        // 2026-12-15): each human winner gets
+                        // exactly ONLINE_SYSTEM_WIN_SHAHI from the
+                        // system, independent of entry fees or
+                        // human/bot count. Bots get nothing.
+                        {
+                            let mut reg = state.registry.lock().expect("registry lock");
+                            reg.entry_paid.remove(&room_id);
+                        }
                         if let Some(winner_team) = record.winner_team {
-                            let pot = {
-                                let mut reg = state.registry.lock().expect("registry lock");
-                                reg.pots.remove(&room_id).unwrap_or(0)
-                            };
-                            if pot > 0 {
-                                if let Some(players) = record.players.as_array() {
-                                    let winners: Vec<Uuid> = players.iter().enumerate()
-                                        .filter(|(seat, _)| (*seat as i16) % 2 == winner_team)
-                                        .filter_map(|(_, o)| o.as_str().and_then(|t| Uuid::parse_str(t).ok()))
-                                        .collect();
-                                    if !winners.is_empty() {
-                                        let share = pot / winners.len() as i64;
-                                        let mut remainder = pot - share * winners.len() as i64;
-                                        for user_id in winners {
-                                            let amount = share + if remainder > 0 { remainder -= 1; 1 } else { 0 };
-                                            let reference = format!("match_win:{}", record.id);
-                                            // Idempotent reference: safe to
-                                            // retry until the primary
-                                            // accepts the payout.
-                                            let wallets = state.wallets.clone();
-                                            tokio::spawn(async move {
-                                                for attempt in 0..5 {
-                                                    match wallets.credit(user_id, amount, "match_win", Some(&reference)).await {
-                                                        Ok(_) => return,
-                                                        Err(err) => {
-                                                            tracing::error!(%err, attempt, "pot payout failed");
-                                                            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
-                                                        }
-                                                    }
-                                                }
-                                            });
+                            for (user_id, amount) in
+                                system_win_payouts(&record.players, winner_team)
+                            {
+                                let reference =
+                                    format!("match_win_system:{}", record.id);
+                                // Idempotent reference: safe to
+                                // retry until the primary accepts.
+                                let wallets = state.wallets.clone();
+                                tokio::spawn(async move {
+                                    for attempt in 0..5 {
+                                        match wallets.credit(user_id, amount, "match_win_system", Some(&reference)).await {
+                                            Ok(_) => return,
+                                            Err(err) => {
+                                                tracing::error!(%err, attempt, "system win payout failed");
+                                                tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                                            }
                                         }
                                     }
-                                }
+                                });
                             }
                         }
                         let freed = {
@@ -352,53 +374,36 @@ impl AppState {
                         // Player stayed away past the window:
                         // refund every human entry, no rating,
                         // free the seats (owner 2026-12-15).
-                        let pot = {
+                        // Refund the fixed entry fee to every
+                        // human who actually paid it.
+                        let paid_humans = {
                             let mut reg = state.registry.lock().expect("registry lock");
-                            reg.pots.remove(&room_id).unwrap_or(0)
+                            reg.entry_paid.remove(&room_id).unwrap_or_default()
                         };
-                        let humans: Vec<Uuid> = players
-                            .iter()
-                            .filter_map(|o| {
-                                o.as_str().and_then(|t| Uuid::parse_str(t).ok())
-                            })
-                            .collect();
-                        if pot > 0 && !humans.is_empty() {
-                            let share = pot / humans.len() as i64;
-                            let mut remainder = pot - share * humans.len() as i64;
-                            for user_id in humans {
-                                let amount = share
-                                    + if remainder > 0 {
-                                        remainder -= 1;
-                                        1
-                                    } else {
-                                        0
-                                    };
-                                if amount <= 0 {
-                                    continue;
-                                }
-                                let reference =
-                                    format!("match_abort_refund:{room_id}");
-                                let wallets = state.wallets.clone();
-                                tokio::spawn(async move {
-                                    for attempt in 0..5 {
-                                        match wallets
-                                            .credit(
-                                                user_id,
-                                                amount,
-                                                "match_abort_refund",
-                                                Some(&reference),
-                                            )
-                                            .await
-                                        {
-                                            Ok(_) => return,
-                                            Err(err) => {
-                                                tracing::error!(%err, attempt, "abort refund failed");
-                                                tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
-                                            }
+                        let _ = &players;
+                        for user_id in paid_humans {
+                            let reference =
+                                format!("match_abort_refund:{room_id}");
+                            let wallets = state.wallets.clone();
+                            tokio::spawn(async move {
+                                for attempt in 0..5 {
+                                    match wallets
+                                        .credit(
+                                            user_id,
+                                            ONLINE_ENTRY_SHAHI,
+                                            "match_abort_refund",
+                                            Some(&reference),
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => return,
+                                        Err(err) => {
+                                            tracing::error!(%err, attempt, "abort refund failed");
+                                            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
                                         }
                                     }
-                                });
-                            }
+                                }
+                            });
                         }
                         let freed = {
                             let mut reg = state.registry.lock().expect("registry lock");
@@ -3133,7 +3138,7 @@ impl AppState {
         .await;
         let insufficient: Option<Uuid> = balances
             .iter()
-            .find(|(_, balance)| *balance < 50)
+            .find(|(_, balance)| *balance < ONLINE_ENTRY_SHAHI)
             .map(|(user_id, _)| *user_id);
         if let Some(broke) = insufficient {
             {
@@ -3172,19 +3177,17 @@ impl AppState {
             async move {
                 let reference = format!("match_entry:{room_id_for_ref}");
                 let result = wallets
-                    .debit(user_id, 50, "match_entry", Some(&reference))
+                    .debit(user_id, ONLINE_ENTRY_SHAHI, "match_entry", Some(&reference))
                     .await;
                 (user_id, result)
             }
         }))
         .await;
-        let mut collected: i64 = 0;
         let mut debited: Vec<Uuid> = Vec::new();
         let mut debit_failed = false;
         for (user_id, result) in debit_results {
             match result {
                 Ok(_) => {
-                    collected += 50;
                     debited.push(user_id);
                 }
                 Err(err) => {
@@ -3198,7 +3201,7 @@ impl AppState {
                 let reference = format!("match_entry_refund:{}", spawn.room_id);
                 let _ = self
                     .wallets
-                    .credit(*user_id, 50, "match_entry_refund", Some(&reference))
+                    .credit(*user_id, ONLINE_ENTRY_SHAHI, "match_entry_refund", Some(&reference))
                     .await;
             }
             {
@@ -3227,7 +3230,7 @@ impl AppState {
         }
         {
             let mut reg = self.registry.lock().expect("registry lock");
-            reg.pots.insert(room_id, collected);
+            reg.entry_paid.insert(room_id, debited);
         }
         let table_tx = spawn_table(spawn);
         {
@@ -3423,6 +3426,30 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         assert_eq!(state.wallets.balance(inviter.id).await.unwrap(), 500);
         assert_eq!(REFERRAL_REWARD_SHAHI, 500);
+    }
+
+    #[test]
+    fn system_win_prize_is_fixed_regardless_of_human_count() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+        // One human winner + bot partner (bot seat = null):
+        // exactly 100 from the system, not a share of entries.
+        let players = serde_json::json!([a.to_string(), c.to_string(), null, null]);
+        assert_eq!(system_win_payouts(&players, 0), vec![(a, 100)]);
+        // Two human winners: each still exactly 100.
+        let players = serde_json::json!([
+            a.to_string(), c.to_string(), b.to_string(), Uuid::new_v4().to_string()
+        ]);
+        assert_eq!(
+            system_win_payouts(&players, 0),
+            vec![(a, 100), (b, 100)]
+        );
+        // Two-player match, single winner: still exactly 100.
+        let players = serde_json::json!([a.to_string(), c.to_string()]);
+        assert_eq!(system_win_payouts(&players, 1), vec![(c, 100)]);
+        assert_eq!(ONLINE_ENTRY_SHAHI, 50);
+        assert_eq!(ONLINE_SYSTEM_WIN_SHAHI, 100);
     }
 
     #[test]
