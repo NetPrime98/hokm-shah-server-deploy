@@ -174,68 +174,215 @@ pub fn roll_permille(index: usize, move_no: u64, salt: u64) -> u32 {
         as u32
 }
 
-/// Natural lobby lines personas occasionally post (colloquial,
-/// profanity-free; still passed through the chat filter).
-pub const LOBBY_LINES: &[&str] = &[
-    "سلام بچه‌ها، کی حکم می‌زنه؟",
-    "یه دست شلم بزنیم؟",
-    "من هستم، میز بسازید بیام",
-    "دیروز یه حاکم‌کوت زدم، هنوز دارم کیف می‌کنم 😎",
-    "کی هفت‌وچهار بلده؟ بیاد بازی",
-    "تازه اومدم، یه میز خالی هست؟",
-    "حکم چهارنفره کی میاد؟",
-    "یار خوب می‌خوام، کسی هست؟",
-    "این دست آخری خیلی نزدیک بود 😅",
-    "سلام، بازی سریع کی می‌زنه؟",
-    "من نیم ساعت هستم، هرکی خواست دعوت بفرسته",
-    "شلم‌بازا کجان؟",
-    "آس حکم دست کی بود؟ قایمش کرده بود 😂",
-    "یکی بیاد یارم بشه، تنهایی نمی‌شه",
-    "سور زدم دست قبل، دلم خنک شد",
-    "حاکم شدم ولی حکمم ضعیف بود، کوت شدیم 😅",
-    "کیا اهل شلمن؟ اعلام بالا می‌خوام",
-    "دست آخر رو باختم، جبران می‌کنم",
-    "بچه‌ها میز ۵۰تایی بزنیم یا ۲۰۰تایی؟",
-    "من تازه سطحم رفت بالا، بیاید ببینم کی حریفمه 😏",
-    "هفت‌وچهار سوراش خیلی حال می‌ده",
-    "کسی هست دو نفره حکم بزنیم؟",
-    "یارم آسش رو نگه داشت تا آخر، آفرین بهش 👏",
-    "سلام سلام، چه خبرا؟ بازی هست؟",
-    "امروز شانس ندارم، هر دستی می‌بازم",
-    "یه میز ساختم، بیاید دیگه منتظرم",
-    "حکم رو باید برید، وگرنه دست می‌ره",
-    "شلم اعلام کردم ۱۳۰، دعا کنید بگیرمش 😬",
-    "کی میاد یه دست سریع بزنیم بریم؟",
-    "دست قبل حاکم‌کوت خوردیم، هنوز داغم",
-    "بازیکنای قدیمی کجان؟ دلم تنگ شده برا یه دست حسابی",
-    "من اومدم، کی دعوت می‌فرسته؟",
-    "سور پشت سور، امروز روز منه 🔥",
-    "اگه یارم خوب بازی کنه این دست مال ماست",
-    "چرا هیچ‌کس شلم نمی‌زنه؟ ترسیدید؟ 😂",
-    "یه دست حکم بزنیم، بعدش می‌رم",
+/// How a persona talks in the public lobby (owner 2026-12-16):
+/// each persona keeps its own style — some barely talk, some
+/// joke, some only look for a friend to add, some ask short
+/// questions. Chat is social / friend-seeking, not about score,
+/// rating or league.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatStyle {
+    Quiet,
+    Joker,
+    FriendSeeker,
+    Asker,
+    Regular,
+}
+
+pub fn chat_style(index: usize) -> ChatStyle {
+    match hash64((index as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ 0x51ab) % 10 {
+        0 | 1 => ChatStyle::Quiet,
+        2 | 3 => ChatStyle::Joker,
+        4 | 5 | 6 => ChatStyle::FriendSeeker,
+        7 => ChatStyle::Asker,
+        _ => ChatStyle::Regular,
+    }
+}
+
+/// Relative chance this persona is the one who speaks.
+pub fn chat_weight(index: usize) -> u64 {
+    match chat_style(index) {
+        ChatStyle::Quiet => 1,
+        ChatStyle::Joker => 4,
+        ChatStyle::FriendSeeker => 5,
+        ChatStyle::Asker => 3,
+        ChatStyle::Regular => 4,
+    }
+}
+
+const QUIET_LINES: &[&str] = &[
+    "سلام", "کی آنلاینه؟", "منم هستم", "ادم کنین", "دوست میخام",
+    "کسی هست؟", "سلام بچه ها", "من اومدم", "یار میخام", "بریم بازی؟",
+    "هستم", "اد کنید لطفا", "تنهام، یکی بیاد", "سلاممم", "کی بیداره؟",
+    "دوست جدید میخام", "منو اد کن", "هستین؟", "اوکی من هستم",
+    "سلام، تازه اومدم", "یکی ادم کنه", "بازی کنیم؟", "من اینجام",
+    "رفیق میخام", "کسی آنلاین نیست؟",
 ];
 
+const JOKER_LINES: &[&str] = &[
+    "سلامممم کی بیداره 😄", "من اومدم بترکونم 😂", "ادم کنین قول میدم خوب باشم",
+    "دوست میخام ولی تنبلم، شما بیاید 😅", "کی حوصله ش سر رفته؟ منم همینم",
+    "سلام به همه، مخصوصا اونایی که ادم میکنن 😎", "تنهایی بازی کردن غم انگیزه ها",
+    "یه رفیق پایه میخام، هست؟", "من تازه کارم ولی پرروام 😂",
+    "کی آنلاینه این موقع؟", "اد کن ببینیم چی میشه", "دوستام همه خوابن، شما بیدارید؟",
+    "سلام، کسی دلش بازی میخاد؟", "من هستم، فقط یکی صدام کنه",
+    "رفیق پیدا کردن سخت تر از بردن شده 😅", "بیا دوست بشیم، ضرر نمیکنی",
+    "هیشکی نیست؟ با خودم حرف بزنم؟ 😂", "ادم کن، بعدش با هم بازی میکنیم",
+    "سلام بچه ها، چه خبرا", "من اومدم دنبال دوست، کی هست؟",
+    "یه یار خوب میخام، داوطلب؟", "حوصلم سر رفته، یکی بیاد حرف بزنیم",
+    "دوست میخام برای بازیای شبانه", "کی پایه ست؟", "اد کنید دیگه، خجالت نکشید 😄",
+];
+
+const FRIEND_LINES: &[&str] = &[
+    "سلام، کی آنلاینه؟ ادم کنین دوست بشیم", "دنبال یه دوست ثابت برای بازی میگردم",
+    "من تازه اومدم، کسی ادم میکنه؟", "دوست میخام، هر شب بازی کنیم",
+    "کی دوست میخاد؟ من هستم", "ادم کنین، با هم بازی کنیم",
+    "یه رفیق پایه میخام، کسی هست؟", "سلام بچه ها، دوست جدید میخام",
+    "منو اد کن، بعدا با هم بازی میکنیم", "کسی هست دوست بشیم؟",
+    "دنبال یار ثابت میگردم، نه یه دست و خدافظ", "اد کنید، لیست دوستام خالیه 😅",
+    "سلام، من اینجام، دوست میخام", "کی آنلاینه؟ بیا دوست بشیم",
+    "یه دوست خوب پیدا کنم دیگه تنها بازی نمیکنم", "ادم کنین لطفا",
+    "رفیق میخام برای حکم و شلم، هست؟", "من پایه م، یکی ادم کنه",
+    "دوستاتون رو هم بیارید، جمعمون جمع بشه", "سلام، کسی دنبال دوست میگرده؟ منم",
+    "اد کن، هر وقت آنلاین بودم بازی میکنیم", "یه دوست همیشگی میخام، کی هست؟",
+    "تنها بازی کردن حال نمیده، ادم کنین", "کی میاد دوست بشیم و بازی کنیم؟",
+    "من هستم، درخواست دوستی بفرستید", "دوست جدید، بازی جدید، کی هست؟",
+    "سلام سلام، ادم کنین دیگه", "دنبال رفیقم، پیداش نمیکنم 😄",
+];
+
+const ASKER_LINES: &[&str] = &[
+    "سلام، شما اهل کجایید؟", "کیا از تهرانن؟", "بچه ها چند سالتونه؟",
+    "شما بیشتر حکم میزنید یا شلم؟", "کیا شبا آنلاینن؟", "اهل کدوم شهرید؟",
+    "تازه اومدید یا قدیمی اید؟", "شما با دوستاتون بازی میکنید یا تنها؟",
+    "کیا هفت و چهار دوست دارن؟", "از کجا با بازی آشنا شدید؟",
+    "شما روزی چقدر بازی میکنید؟", "کسی هست همشهری باشیم؟",
+    "بچه ها کی آنلاینه؟", "شما یار ثابت دارید؟", "اهل کدوم استانید؟",
+    "کیا تازه نصب کردن؟", "شما بیشتر کی آنلاین میشید؟",
+    "دوست پیدا کردید اینجا؟", "کیا اهل بازی شبانه ن؟",
+    "سلام، معرفی کنید خودتونو", "شما از کدوم شهر بازی میکنید؟",
+    "کیا دوست میخان؟ دستا بالا", "تنها بازی میکنید یا با رفیق؟",
+    "بچه ها چه خبرا؟", "کی بیداره هنوز؟",
+];
+
+const REGULAR_LINES: &[&str] = &[
+    "سلام بچه ها، چه خبر", "من اومدم، کی هست؟", "ادم کنین، با هم بازی کنیم",
+    "امشب کی آنلاینه؟", "دوست میخام، کسی پایه ست؟", "سلام، تازه اومدم اینجا",
+    "یار ثابت پیدا کردم بالاخره 😄", "کی میاد یه دست بازی کنیم و دوست بشیم",
+    "من هر شب اینجام، ادم کنین", "بچه ها جمع بشید بازی کنیم",
+    "سلام به همه، خوبید؟", "دنبال دوست میگردم، هست؟",
+    "اد کنید، بعدش دعوت میفرستم", "کی حوصله بازی داره؟",
+    "من هستم، درخواست بفرستید", "رفیق پایه کجاست؟",
+    "سلاممم، کی بیداره", "دوست جدید میخام، معرفی کنید",
+    "بیاید دوست بشیم، بازی تنهایی مزه نمیده", "کی آنلاینه این ساعت؟",
+    "ادم کن، قول میدم یار خوبی باشم", "بچه ها کسی دوست میخاد؟",
+    "من اومدم دنبال رفیق", "سلام، اهل کجایید شما؟",
+    "هرکی دوست میخاد ادم کنه", "امشب جمعمون جمعه؟",
+];
+
+/// Very short reactions, used when a second persona chimes in
+/// right after another message (natural burst).
+pub const REACTION_LINES: &[&str] = &[
+    "منم", "آره", "سلام", "من هستم", "ادم کن", "بیا", "اوکی",
+    "منم میام", "حله", "دقیقا 😄", "منو هم اد کن", "هستم هستم",
+    "بریم", "آره بابا", "من پایه م",
+];
+
+fn pool_for(style: ChatStyle) -> &'static [&'static str] {
+    match style {
+        ChatStyle::Quiet => QUIET_LINES,
+        ChatStyle::Joker => JOKER_LINES,
+        ChatStyle::FriendSeeker => FRIEND_LINES,
+        ChatStyle::Asker => ASKER_LINES,
+        ChatStyle::Regular => REGULAR_LINES,
+    }
+}
+
+/// One lobby line in this persona's own style. Seed should
+/// change per message (time/tick) so lines do not cycle in a
+/// fixed order; the caller also avoids recent repeats.
+pub fn pick_chat_line(index: usize, seed: u64) -> &'static str {
+    let pool = pool_for(chat_style(index));
+    let h = hash64(seed ^ (index as u64).wrapping_mul(0x2545f4914f6cdd1d));
+    pool[(h as usize) % pool.len()]
+}
+
+pub fn pick_reaction(seed: u64) -> &'static str {
+    REACTION_LINES[(hash64(seed ^ 0x7eac) as usize) % REACTION_LINES.len()]
+}
+
+/// Seconds until the next persona lobby message: deliberately
+/// irregular — sometimes minutes of silence, sometimes a quick
+/// follow-up. Never a fixed rhythm.
+pub fn next_chat_wait_secs(seed: u64) -> u64 {
+    let h = hash64(seed ^ 0xc0ffee);
+    match h % 100 {
+        0..=34 => 180 + (h >> 8) % 300, // 3..8 min silence
+        35..=74 => 70 + (h >> 8) % 130, // 70s..3.3min
+        75..=94 => 30 + (h >> 8) % 45,  // 30..75s
+        _ => 10 + (h >> 8) % 18,        // quick follow-up
+    }
+}
+
+/// Seconds until the next seeded-room invite: rare and
+/// irregular, so invites never feel like advertising.
+pub fn next_invite_wait_secs(seed: u64) -> u64 {
+    240 + (hash64(seed ^ 0x1a71e) % 300)
+}
+
 /// Short natural reply to a real user's lobby message, matched
-/// to what they said (owner 2026-12-16). Colloquial Persian,
-/// game terms, varied so it never sounds canned.
+/// to what they said. Social and friend-seeking (owner
+/// 2026-12-16): greetings, adding friends, short questions —
+/// no score/rating talk.
 pub fn reply_for(text: &str, seed: u64) -> &'static str {
-    let pick = |options: &[&'static str]| options[(seed as usize) % options.len()];
-    if text.contains("سلام") || text.contains("درود") {
-        pick(&["سلام! بیا یه دست بزنیم", "سلام رفیق، بازی هست؟", "سلام! من هستم، میز بساز"])
-    } else if text.contains("شلم") {
-        pick(&["شلم؟ من هستم، دعوت بفرست", "بیا شلم بزنیم، اعلامت چنده؟ 😏", "شلم‌بازم، بیا"])
-    } else if text.contains("هفت") || text.contains("سور") {
-        pick(&["هفت‌وچهار منم میام", "سور می‌زنم حواست باشه 😎", "بیا هفت‌وچهار، میز بساز"])
-    } else if text.contains("حکم") || text.contains("حاکم") || text.contains("کوت") {
-        pick(&["حکم من هستم، بیا", "حاکم‌کوتت می‌کنم صبر کن 😂", "بیا حکم بزنیم، یارم شو"])
-    } else if text.contains("یار") || text.contains("دعوت") || text.contains("میز") || text.contains("بازی") {
-        pick(&["من هستم، دعوت بفرست بیام", "بیا من یارتم", "میز بساز، اومدم"])
-    } else if text.contains("بردم") || text.contains("برنده") {
-        pick(&["آفرین 👏 دست بعدی من می‌برم", "شانس آوردی، بیا دوباره", "ایول، حریفت منم"])
-    } else if text.contains("باختم") || text.contains("باخت") {
-        pick(&["اشکال نداره، دست بعدی جبران می‌کنی", "بیا با من بازی کن، می‌بریم", "منم امروز همش می‌بازم 😅"])
+    let pick = |options: &[&'static str]| options[(hash64(seed) as usize) % options.len()];
+    if text.contains("سلام") || text.contains("درود") || text.contains("هی") {
+        pick(&["سلاممم، خوبی؟", "سلام رفیق، ادم کن دوست بشیم", "سلام! تازه اومدی؟", "سلام بچه ها، منم هستم"])
+    } else if text.contains("اد") || text.contains("دوست") || text.contains("رفیق") {
+        pick(&["منو اد کن، دوست میشیم", "درخواست فرستادم، قبول کن", "بیا دوست بشیم، ادت میکنم", "منم دوست میخام، اد کن"])
+    } else if text.contains("کجا") || text.contains("شهر") || text.contains("اهل") {
+        pick(&["من تهرانم، تو کجایی؟", "من از مشهدم، شما؟", "اصفهانم، همشهری هست؟", "من شیرازم، تو اهل کجایی؟"])
+    } else if text.contains("سن") || text.contains("سال") {
+        pick(&["من ۲۸ سالمه، تو چی؟", "۳۱ سالمه، شما؟", "من ۲۴م، بقیه چندن؟"])
+    } else if text.contains("بازی") || text.contains("حکم") || text.contains("شلم") || text.contains("یار") {
+        pick(&["بیا با هم بازی کنیم، ادت کنم؟", "من هستم، اول ادم کن", "بریم بازی، دوست هم میشیم", "یار میخای؟ من پایه م"])
+    } else if text.contains("تنها") || text.contains("حوصله") {
+        pick(&["منم حوصلم سر رفته، بیا حرف بزنیم", "ادم کن، تنها نمونی", "بیا دوست بشیم، بازی کنیم"])
+    } else if text.contains("خوب") || text.contains("چطوری") || text.contains("خبر") {
+        pick(&["خوبم مرسی، تو چطوری؟", "بد نیستم، تو خوبی؟", "عالیم، تازه اومدم بازی"])
     } else {
-        pick(&["آره موافقم", "بیا یه دست بزنیم ببینیم", "من هستم، بازی کنیم؟", "حله، دعوت بفرست"])
+        pick(&["آره", "منم همینطور", "ادم کن حرف بزنیم", "بیا دوست بشیم", "حله، من هستم"])
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn chat_is_social_short_and_varied() {
+        let mut all = HashSet::new();
+        for pool in [QUIET_LINES, JOKER_LINES, FRIEND_LINES, ASKER_LINES, REGULAR_LINES] {
+            assert!(pool.len() >= 25);
+            for line in pool {
+                assert!(line.chars().count() <= 60, "too long: {line}");
+                for banned in ["امتیاز", "رتبه", "لیگ", "سطحم", "برترها"] {
+                    assert!(!line.contains(banned), "score talk: {line}");
+                }
+                all.insert(*line);
+            }
+        }
+        assert!(all.len() >= 120, "need wide variety: {}", all.len());
+        // Every style is represented in the roster.
+        let styles: HashSet<_> = (0..50).map(|i| format!("{:?}", chat_style(i))).collect();
+        assert_eq!(styles.len(), 5);
+    }
+
+    #[test]
+    fn chat_wait_is_irregular() {
+        let waits: HashSet<_> = (0..200).map(|s| next_chat_wait_secs(s * 7919)).collect();
+        assert!(waits.len() > 60, "rhythm must not be predictable");
+        assert!(waits.iter().any(|w| *w >= 180), "needs minutes of silence");
+        assert!(waits.iter().any(|w| *w <= 30), "needs quick follow-ups");
     }
 }
 

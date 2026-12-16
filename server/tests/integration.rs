@@ -82,6 +82,18 @@ async fn guest_login(addr: &str, name: &str) -> (String, String) {
     )
 }
 
+/// Lobby activity needs a registered English username
+/// (owner 2026-12-16), so lobby tests register one first.
+async fn register_username(addr: &str, token: &str, username: &str) {
+    let body = json!({"username": username, "avatar_id": 1}).to_string();
+    let request = format!(
+        "POST /auth/username HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, value) = http(addr, &request).await;
+    assert_eq!(status, 200, "username registration failed: {value}");
+}
+
 struct Client {
     ws: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -949,19 +961,28 @@ async fn lobby_chat_friends_and_invite() {
     let (addr, _repo) = spawn_server().await;
     let (id1, tok1) = guest_login(&addr, "علی").await;
     let (id2, tok2) = guest_login(&addr, "رضا").await;
-    let mut c1 = Client::connect(&addr, &tok1).await;
+        register_username(&addr, &tok1, "ali_test").await;
+    register_username(&addr, &tok2, "reza_test").await;
+let mut c1 = Client::connect(&addr, &tok1).await;
     let mut c2 = Client::connect(&addr, &tok2).await;
     c1.send(json!({"v":1,"type":"lobby_join"})).await;
     c2.send(json!({"v":1,"type":"lobby_join"})).await;
+    // Presence lists both humans plus whichever personas are
+    // in their online hours right now (rotating presence).
     let presence = c1
         .recv_until(|m| {
             m["type"] == "lobby_presence"
-                && m["users"].as_array().map(|u| u.len()).unwrap_or(0) == 2
+                && m["users"]
+                    .as_array()
+                    .map(|u| {
+                        u.iter().any(|x| x["user_id"] == id1.as_str())
+                            && u.iter().any(|x| x["user_id"] == id2.as_str())
+                    })
+                    .unwrap_or(false)
         })
         .await;
-    assert_eq!(presence["users"].as_array().unwrap().len(), 2);
-    // Online count covers every connected user, not only lobby members.
-    assert_eq!(presence["online_count"], 2);
+    assert!(presence["users"].as_array().unwrap().len() >= 2);
+    assert!(presence["online_count"].as_u64().unwrap() >= 2);
     // Filtered lobby chat reaches the other member.
     c1.send(json!({"v":1,"type":"lobby_chat","text":"سلام fuck"}))
         .await;
@@ -1006,7 +1027,9 @@ async fn lobby_cooldown_and_public_invite_join() {
     let (addr, _) = spawn_server().await;
     let (_, tok1) = guest_login(&addr, "علی").await;
     let (_, tok2) = guest_login(&addr, "رضا").await;
-    let mut c1 = Client::connect(&addr, &tok1).await;
+        register_username(&addr, &tok1, "ali_cool").await;
+    register_username(&addr, &tok2, "reza_cool").await;
+let mut c1 = Client::connect(&addr, &tok1).await;
     let mut c2 = Client::connect(&addr, &tok2).await;
     c1.send(json!({"v":1,"type":"lobby_join"})).await;
     c2.send(json!({"v":1,"type":"lobby_join"})).await;
@@ -1042,7 +1065,9 @@ async fn lobby_history_replays_on_rejoin_for_resync() {
     let (addr, _) = spawn_server().await;
     let (_, tok1) = guest_login(&addr, "علی").await;
     let (_, tok2) = guest_login(&addr, "رضا").await;
-    let mut c1 = Client::connect(&addr, &tok1).await;
+        register_username(&addr, &tok1, "ali_hist").await;
+    register_username(&addr, &tok2, "reza_hist").await;
+let mut c1 = Client::connect(&addr, &tok1).await;
     let mut c2 = Client::connect(&addr, &tok2).await;
     c1.send(json!({"v":1,"type":"lobby_join"})).await;
     c2.send(json!({"v":1,"type":"lobby_join"})).await;
