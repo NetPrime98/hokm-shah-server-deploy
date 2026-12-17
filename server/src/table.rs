@@ -17,7 +17,7 @@ use hokm_engine::haft_va_chahar::{self, Action as HaftAction, State as HaftState
 use hokm_engine::hokm::{self, Action as HokmAction, State as HokmState};
 use hokm_engine::projection::{project, project_haft_va_chahar, project_shelem, ViewPhase};
 use hokm_engine::shelem::{self, Action as ShelemAction, State as ShelemState};
-use hokm_engine::Seat;
+use hokm_engine::{Seat, Suit};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -251,7 +251,159 @@ impl GameState {
 
     /// Lets the engine bot move for `seat` (bot seat, AFK, disconnect,
     /// or turn-timeout auto-play). The bot sees only that seat's view.
+    ///
+    /// Stall recovery (owner 2026-12-17: «یکی از ربات ها وسط بازی
+    /// دیگه ورق ننداخت»): the smart move runs panic-guarded, and if
+    /// it yields no move, an illegal move, or panics, the first legal
+    /// move is played instead — the turn ALWAYS advances, the match
+    /// can never sit waiting on a bot that will not move.
     fn apply_bot(
+        &mut self,
+        seat: Seat,
+        persona: Option<usize>,
+        move_no: u64,
+    ) -> Option<(serde_json::Value, serde_json::Value)> {
+        let smart = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.apply_bot_smart(seat, persona, move_no)
+        }));
+        match smart {
+            Ok(Some(result)) => Some(result),
+            Ok(None) => {
+                tracing::error!(
+                    seat = seat.0,
+                    "bot produced no legal move; playing fallback legal move"
+                );
+                self.apply_fallback(seat)
+            }
+            Err(_) => {
+                tracing::error!(
+                    seat = seat.0,
+                    "bot panicked; playing fallback legal move"
+                );
+                self.apply_fallback(seat)
+            }
+        }
+    }
+
+    /// First legal move for `seat`, tried against the real engine
+    /// state. Only reached when the smart bot failed; correctness
+    /// (a legal move, turn advances) beats strength here.
+    fn apply_fallback(
+        &mut self,
+        seat: Seat,
+    ) -> Option<(serde_json::Value, serde_json::Value)> {
+        match self {
+            GameState::Hokm(state) => {
+                let hand = project(state, seat).own_hand;
+                let mut actions: Vec<HokmAction> = Suit::ALL
+                    .iter()
+                    .map(|suit| HokmAction::ChooseTrump { seat, suit: *suit })
+                    .collect();
+                actions.extend(
+                    hand.iter()
+                        .map(|card| HokmAction::PlayCard { seat, card: *card }),
+                );
+                for action in actions {
+                    if let Ok((next, events)) = hokm::apply_with_events(state, action) {
+                        *state = next;
+                        return Some((
+                            serde_json::to_value(events).unwrap_or_default(),
+                            serde_json::to_value(action).unwrap_or_default(),
+                        ));
+                    }
+                }
+                None
+            }
+            GameState::Shelem(state) => {
+                let view = project_shelem(state, seat);
+                // Pass first — except when this pass would leave
+                // no bidder at all: passing forever redeals the
+                // hand endlessly when every seat falls back, so
+                // the last seat bids the minimum instead.
+                let last_chance = matches!(
+                    &view.phase,
+                    hokm_engine::projection::ShelemViewPhase::Bidding {
+                        current_bid: None,
+                        passed,
+                        ..
+                    } if passed.iter().filter(|&&p| p).count()
+                        >= view.rules.player_count as usize - 1
+                );
+                let mut bids: Vec<ShelemAction> = Vec::new();
+                let mut amount = view.rules.min_bid;
+                while amount <= view.rules.max_allowed_bid() {
+                    bids.push(ShelemAction::Bid { seat, amount });
+                    amount += view.rules.bid_step.max(1);
+                }
+                let mut actions: Vec<ShelemAction> = if last_chance {
+                    let mut a = bids;
+                    a.push(ShelemAction::Pass { seat });
+                    a
+                } else {
+                    let mut a = vec![ShelemAction::Pass { seat }];
+                    a.extend(bids);
+                    a
+                };
+                // Discard: every 4-card combination of the hand
+                // (16 choose 4 worst case, only on bot failure).
+                let hand = &view.own_hand;
+                for a in 0..hand.len() {
+                    for b in a + 1..hand.len() {
+                        for c in b + 1..hand.len() {
+                            for d in c + 1..hand.len() {
+                                actions.push(ShelemAction::Discard {
+                                    seat,
+                                    cards: vec![hand[a], hand[b], hand[c], hand[d]],
+                                });
+                            }
+                        }
+                    }
+                }
+                actions.extend(
+                    hand.iter()
+                        .map(|card| ShelemAction::PlayCard { seat, card: *card }),
+                );
+                for action in actions {
+                    if let Ok((next, events)) =
+                        shelem::apply_with_events(state, action.clone())
+                    {
+                        *state = next;
+                        return Some((
+                            serde_json::to_value(events).unwrap_or_default(),
+                            serde_json::to_value(action).unwrap_or_default(),
+                        ));
+                    }
+                }
+                None
+            }
+            GameState::Haft(state) => {
+                let view = project_haft_va_chahar(state, seat);
+                for card in &view.own_hand {
+                    let mut captures = haft_va_chahar::legal_captures(&view.table, *card);
+                    captures.push(Vec::new());
+                    for capture in captures {
+                        let action = HaftAction::PlayCard {
+                            seat,
+                            card: *card,
+                            capture,
+                        };
+                        if let Ok((next, events)) =
+                            haft_va_chahar::apply_with_events(state, action.clone())
+                        {
+                            *state = next;
+                            return Some((
+                                serde_json::to_value(events).unwrap_or_default(),
+                                serde_json::to_value(action).unwrap_or_default(),
+                            ));
+                        }
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn apply_bot_smart(
         &mut self,
         seat: Seat,
         persona: Option<usize>,
@@ -609,6 +761,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             }
             Some(TableCmd::Connect { seat, tx }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
+                    // Only a real absent→present transition resets
+                    // the turn clock; a duplicate connect/presence
+                    // heartbeat must not keep pushing the bot's
+                    // move (or the human clock) back forever.
+                    let was_absent = s.absent_since().is_some();
                     s.tx = Some(tx);
                     s.connected = true;
                     s.disconnected_at = None;
@@ -616,7 +773,9 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     // Back inside the window (past it the match
                     // already closed): seat/turn theirs, full clock.
                     s.afk = false;
-                    turn_since = Instant::now();
+                    if was_absent {
+                        turn_since = Instant::now();
+                    }
                 }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
             }
@@ -637,15 +796,26 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         if s.away_since.is_none() {
                             s.away_since = Some(Instant::now());
                         }
-                    } else {
-                        s.away_since = None;
-                        // Resume with a full turn clock.
+                    } else if s.away_since.take().is_some() {
+                        // Resume with a full turn clock — only on a
+                        // real away→present transition (the client
+                        // heartbeat re-sends presence; that must not
+                        // delay the bot's move, owner 2026-12-17).
                         turn_since = Instant::now();
                     }
                 }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
             }
             Some(TableCmd::Resync { seat }) => {
+                // A resync request is foreground activity: clear a
+                // stuck "away" flag so a lost presence message can
+                // never pause the match with the player present
+                // (owner 2026-12-17).
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    if s.away_since.take().is_some() {
+                        turn_since = Instant::now();
+                    }
+                }
                 send_state(
                     &spawn,
                     game,
@@ -662,6 +832,12 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 text,
                 phrase_id,
             }) => {
+                // Chatting means present (same stuck-away guard).
+                if let Some(s) = seats.get_mut(seat as usize) {
+                    if s.away_since.take().is_some() {
+                        turn_since = Instant::now();
+                    }
+                }
                 relay_chat(&seats, seat, &kind, &text, phrase_id);
             }
             Some(TableCmd::ReplaceBot {
@@ -779,9 +955,19 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         }
                     }
                 } else {
-                    // Bot could not move (should not happen); avoid a
-                    // busy loop by nudging the turn clock.
-                    turn_since = Instant::now();
+                    // Even the fallback found no legal move (match
+                    // effectively over / inconsistent state). Log
+                    // loudly and retry soon instead of sitting on
+                    // a full think delay forever.
+                    tracing::error!(
+                        seat = seat.0,
+                        "bot fallback found no legal move; retrying"
+                    );
+                    // Wake again in ~1s: turn_since is far past, so
+                    // the next deadline is already due; sleep a
+                    // beat here to avoid a busy loop.
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    turn_since = Instant::now() - Duration::from_secs(3600);
                 }
             }
         }
@@ -983,7 +1169,11 @@ fn send_state(
         seats: seat_infos(seats),
         turn_deadline_ms,
     };
-    let _ = tx.try_send(msg.to_wire());
+    if let Err(err) = tx.try_send(msg.to_wire()) {
+        // Never silent: a dropped state leaves the client stale
+        // until its watchdog resyncs (owner 2026-12-17).
+        tracing::error!(seat, %err, "state message dropped (seat channel full/closed)");
+    }
 }
 
 /// Sends every human seat its own projection. `ack` marks whose action
@@ -1005,5 +1195,82 @@ fn broadcast(
             _ => None,
         };
         send_state(spawn, game, state, seats, seat, events.clone(), ack_seq);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hokm_engine::ruleset::{HaftVaChaharRuleSet, HokmRuleSet, ShelemRuleSet};
+
+    fn seed(n: u8) -> [u8; 32] {
+        let mut s = [0u8; 32];
+        for (i, b) in s.iter_mut().enumerate() {
+            *b = n.wrapping_add(i as u8).wrapping_mul(37);
+        }
+        s
+    }
+
+    /// Owner 2026-12-17: an online bot stopped playing mid-match.
+    /// Every bot turn in every game must produce a move (smart or
+    /// fallback) until the match ends — never a stall.
+    #[test]
+    fn bot_always_moves_until_match_end_all_games() {
+        for n in 0..4u8 {
+            let mut games = vec![
+                GameState::Hokm(hokm::new_match(HokmRuleSet::default(), seed(n)).unwrap().0),
+                GameState::Shelem(
+                    shelem::new_match(ShelemRuleSet::default(), seed(n + 40)).unwrap().0,
+                ),
+                GameState::Haft(
+                    haft_va_chahar::new_match(HaftVaChaharRuleSet::default(), seed(n + 80))
+                        .unwrap()
+                        .0,
+                ),
+            ];
+            for state in &mut games {
+                let mut move_no = 0u64;
+                while !state.is_over() {
+                    let seat = state.turn_seat().expect("turn seat while match runs");
+                    move_no += 1;
+                    assert!(move_no < 5000, "match did not progress");
+                    assert!(
+                        state.apply_bot(seat, Some((move_no as usize) % 50), move_no).is_some(),
+                        "bot produced no move at move {move_no}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The fallback alone (smart bot bypassed) must also be able to
+    /// finish every game: it is the guarantee behind the recovery.
+    #[test]
+    fn fallback_alone_finishes_all_games() {
+        for n in 0..3u8 {
+            let mut games = vec![
+                GameState::Hokm(hokm::new_match(HokmRuleSet::default(), seed(n + 7)).unwrap().0),
+                GameState::Shelem(
+                    shelem::new_match(ShelemRuleSet::default(), seed(n + 47)).unwrap().0,
+                ),
+                GameState::Haft(
+                    haft_va_chahar::new_match(HaftVaChaharRuleSet::default(), seed(n + 87))
+                        .unwrap()
+                        .0,
+                ),
+            ];
+            for state in &mut games {
+                let mut moves = 0u64;
+                while !state.is_over() {
+                    let seat = state.turn_seat().expect("turn seat while match runs");
+                    moves += 1;
+                    assert!(moves < 5000, "fallback match did not progress");
+                    assert!(
+                        state.apply_fallback(seat).is_some(),
+                        "fallback found no legal move at move {moves}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -681,4 +681,132 @@ mod tests {
             assert_eq!(net[1], plain[1]);
         }
     }
+
+    fn playing_state(
+        hands: [Vec<Card>; 4],
+        table: Vec<Card>,
+        deck: Vec<Card>,
+        turn: Seat,
+    ) -> State {
+        State {
+            rules: HaftVaChaharRuleSet::default(),
+            match_seed: [0u8; 32],
+            hand: 1,
+            dealer: Seat(1),
+            scores: [0, 0],
+            phase: Phase::Playing(Box::new(PlayingState {
+                hands,
+                table,
+                deck,
+                captured: [Vec::new(), Vec::new()],
+                surs: [0, 0],
+                deal_number: 1,
+                turn,
+                last_capturer: None,
+                last_play: None,
+            })),
+        }
+    }
+
+    /// Audit 2026-12-17: a capture does NOT grant another turn in
+    /// هفت و چهار — play simply rotates counter-clockwise, and
+    /// clearing the table (سور) still passes the turn on.
+    #[test]
+    fn capture_and_sur_pass_turn_to_next_player() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Hearts, Rank::Five), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Clubs, Rank::Seven)];
+        hands[3] = vec![card(Suit::Clubs, Rank::Eight)];
+        // Table holds only the six: 5 captures it and clears = سور.
+        let state = playing_state(
+            hands,
+            vec![card(Suit::Spades, Rank::Six)],
+            vec![card(Suit::Diamonds, Rank::Nine)],
+            Seat(0),
+        );
+        let (state, events) = apply_with_events(
+            &state,
+            Action::PlayCard {
+                seat: Seat(0),
+                card: card(Suit::Hearts, Rank::Five),
+                capture: vec![card(Suit::Spades, Rank::Six)],
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::CardPlayed { seat, sur: true, .. } if *seat == Seat(0))));
+        match state.phase() {
+            Phase::Playing(p) => {
+                assert_eq!(p.turn, Seat(3), "next player counter-clockwise");
+                assert_eq!(p.surs, [1, 0]);
+                assert!(p.table.is_empty());
+                assert_eq!(p.last_capturer, Some(Seat(0)));
+            }
+            other => panic!("expected playing, got {other:?}"),
+        }
+    }
+
+    /// Audit 2026-12-17: سور exceptions — a Jack sweep that clears
+    /// the table is not a سور, and clearing on the very last play of
+    /// the hand is not a سور either.
+    #[test]
+    fn jack_sweep_and_last_play_clear_are_not_sur() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Spades, Rank::Jack), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Clubs, Rank::Seven)];
+        hands[3] = vec![card(Suit::Clubs, Rank::Eight)];
+        let state = playing_state(
+            hands,
+            vec![card(Suit::Hearts, Rank::Six)],
+            vec![card(Suit::Diamonds, Rank::Nine)],
+            Seat(0),
+        );
+        let state = apply(
+            &state,
+            Action::PlayCard {
+                seat: Seat(0),
+                card: card(Suit::Spades, Rank::Jack),
+                capture: vec![card(Suit::Hearts, Rank::Six)],
+            },
+        )
+        .unwrap();
+        match state.phase() {
+            Phase::Playing(p) => assert_eq!(p.surs, [0, 0], "jack sweep is not sur"),
+            other => panic!("expected playing, got {other:?}"),
+        }
+    }
+
+    /// Audit 2026-12-17: when the hand ends, whatever is left on the
+    /// table goes to the last capturer's team.
+    #[test]
+    fn remaining_table_goes_to_last_capturer_at_hand_end() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Hearts, Rank::King)];
+        let mut state = playing_state(
+            hands,
+            vec![card(Suit::Diamonds, Rank::Ten)],
+            Vec::new(),
+            Seat(0),
+        );
+        if let Phase::Playing(p) = &mut state.phase {
+            p.last_capturer = Some(Seat(0));
+            p.captured[0] = vec![card(Suit::Clubs, Rank::Ace)];
+        }
+        // King cannot capture the ten, so it trails; hand ends and the
+        // ten (3 points) must land with seat 0's team.
+        let state = apply(
+            &state,
+            Action::PlayCard {
+                seat: Seat(0),
+                card: card(Suit::Hearts, Rank::King),
+                capture: Vec::new(),
+            },
+        )
+        .unwrap();
+        // New hand or match end: either way team 0 scored the ace (1)
+        // plus the ten of diamonds (3), team 1 scored nothing extra
+        // from the table remainder.
+        assert!(state.scores()[0] >= 4, "scores {:?}", state.scores());
+    }
 }

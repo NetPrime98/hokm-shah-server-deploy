@@ -817,4 +817,101 @@ mod scoring_tests {
             other => panic!("expected playing, got {other:?}"),
         }
     }
+
+    /// Owner report 2026-12-17 (offline): «من بریدم ولی حریف شروع کرد».
+    /// Regression: seat 0 cuts (بریدن) as the LAST card of the trick —
+    /// seat 0 must win the trick and lead the next one. Play order is
+    /// counter-clockwise 3 -> 2 -> 1 -> 0, trump is spades, hearts led.
+    #[test]
+    fn cut_as_last_card_wins_trick_and_leads_next() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Spades, Rank::Two), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Hearts, Rank::Queen), card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Hearts, Rank::Two), card(Suit::Clubs, Rank::Five)];
+        hands[3] = vec![card(Suit::Hearts, Rank::King), card(Suit::Clubs, Rank::Six)];
+        let mut state = State {
+            rules: HokmRuleSet::default(),
+            match_seed: [0u8; 32],
+            round: 1,
+            hakem: Seat(3),
+            scores: [0, 0],
+            phase: Phase::Playing(Box::new(PlayingState {
+                trump: Suit::Spades,
+                hands,
+                current_trick: Vec::new(),
+                leader: Seat(3),
+                turn: Seat(3),
+                tricks_won: [0, 0],
+                completed_tricks: Vec::new(),
+            })),
+        };
+        let mut last_events = Vec::new();
+        for seat in [Seat(3), Seat(2), Seat(1), Seat(0)] {
+            let card = match state.phase() {
+                Phase::Playing(p) => p.hands[seat.index()][0],
+                _ => unreachable!(),
+            };
+            let (next, events) =
+                apply_with_events(&state, Action::PlayCard { seat, card }).unwrap();
+            state = next;
+            last_events = events;
+        }
+        assert!(last_events.iter().any(|e| matches!(
+            e,
+            Event::TrickWon { seat, .. } if *seat == Seat(0)
+        )));
+        match state.phase() {
+            Phase::Playing(p) => {
+                assert_eq!(p.leader, Seat(0), "cutter leads the next trick");
+                assert_eq!(p.turn, Seat(0), "cutter plays first next trick");
+                assert_eq!(p.tricks_won, [1, 0]);
+            }
+            other => panic!("expected playing, got {other:?}"),
+        }
+    }
+
+    /// The mirror case: seat 0 cuts, but seat 3 (playing after seat 0
+    /// in counter-clockwise order 2 -> 1 -> 0 -> 3) overcuts with a
+    /// higher trump. Seat 3 legitimately wins and leads next — this is
+    /// the one situation where «بریدم ولی حریف شروع کرد» is correct
+    /// play, and the engine must keep distinguishing it.
+    #[test]
+    fn overcut_after_cut_wins_trick_and_leads_next() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Spades, Rank::Two), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Hearts, Rank::Two), card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Hearts, Rank::King), card(Suit::Clubs, Rank::Five)];
+        hands[3] = vec![card(Suit::Spades, Rank::Three), card(Suit::Clubs, Rank::Six)];
+        let mut state = State {
+            rules: HokmRuleSet::default(),
+            match_seed: [0u8; 32],
+            round: 1,
+            hakem: Seat(2),
+            scores: [0, 0],
+            phase: Phase::Playing(Box::new(PlayingState {
+                trump: Suit::Spades,
+                hands,
+                current_trick: Vec::new(),
+                leader: Seat(2),
+                turn: Seat(2),
+                tricks_won: [0, 0],
+                completed_tricks: Vec::new(),
+            })),
+        };
+        for seat in [Seat(2), Seat(1), Seat(0), Seat(3)] {
+            let card = match state.phase() {
+                Phase::Playing(p) => p.hands[seat.index()][0],
+                _ => unreachable!(),
+            };
+            state = apply(&state, Action::PlayCard { seat, card }).unwrap();
+        }
+        match state.phase() {
+            Phase::Playing(p) => {
+                assert_eq!(p.leader, Seat(3), "overcutter leads the next trick");
+                assert_eq!(p.turn, Seat(3));
+                assert_eq!(p.tricks_won, [0, 1]);
+            }
+            other => panic!("expected playing, got {other:?}"),
+        }
+    }
 }

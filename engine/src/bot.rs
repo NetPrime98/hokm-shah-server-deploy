@@ -2644,4 +2644,73 @@ mod two_player_tests {
             }
         }
     }
+
+    /// Audit 2026-12-17: full 4-player هفت و چهار bot matches —
+    /// turn always rotates counter-clockwise (capture or not), every
+    /// card is accounted for exactly once, each scored hand totals
+    /// 20 + net سور, and the match ends at the target with a leader.
+    #[test]
+    fn haft_four_player_full_matches_invariants() {
+        use crate::haft_va_chahar::Event as HaftEvent;
+        for seed_byte in 0..6u8 {
+            let (mut state, _) =
+                haft_new_match(HaftVaChaharRuleSet::default(), [seed_byte; 32]).unwrap();
+            let mut hands_scored = 0u32;
+            for _ in 0..20_000 {
+                if state.is_match_over() {
+                    break;
+                }
+                let turn_before = match state.phase() {
+                    HaftPhase::Playing(p) => {
+                        let mut cards: Vec<Card> =
+                            p.hands.iter().flatten().copied().collect();
+                        cards.extend(p.table.iter().copied());
+                        cards.extend(p.deck.iter().copied());
+                        cards.extend(p.captured.iter().flatten().copied());
+                        assert_unique(&cards, 52);
+                        p.turn
+                    }
+                    other => panic!("expected playing, got {other:?}"),
+                };
+                let view = project_haft_va_chahar(&state, turn_before);
+                let action = choose_haft_va_chahar_action(&view)
+                    .expect("seat to move always has a bot action");
+                assert_eq!(action.seat(), turn_before);
+                let (next, events) =
+                    haft_apply(&state, action).expect("bot move must be legal");
+                for event in &events {
+                    if let HaftEvent::HandScored {
+                        hand_points, surs, ..
+                    } = event
+                    {
+                        hands_scored += 1;
+                        let net_sur = surs[0].abs_diff(surs[1]) * 5;
+                        assert_eq!(
+                            hand_points[0] + hand_points[1],
+                            20 + net_sur,
+                            "hand totals 20 + net sur"
+                        );
+                    }
+                }
+                // Unless the hand just ended (new deal resets the
+                // turn to the player after the new dealer), the turn
+                // passes to the next seat counter-clockwise — a
+                // capture never grants another turn.
+                let hand_ended = events
+                    .iter()
+                    .any(|e| matches!(e, HaftEvent::HandScored { .. }));
+                if !hand_ended && !next.is_match_over() {
+                    if let HaftPhase::Playing(p) = next.phase() {
+                        assert_eq!(p.turn, turn_before.next_ccw());
+                    }
+                }
+                state = next;
+            }
+            let winner = state.winner().expect("4p haft match terminates");
+            let scores = state.scores();
+            assert!(scores[winner.index()] >= 62);
+            assert!(scores[winner.index()] > scores[winner.other().index()]);
+            assert!(hands_scored >= 2);
+        }
+    }
 }

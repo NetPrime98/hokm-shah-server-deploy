@@ -1430,6 +1430,41 @@ mod scoring_tests {
     }
 
     #[test]
+    fn exactly_the_bid_makes_it_and_five_short_fails() {
+        // Owner report 2026-12-16: «امتیاز رو گرفتیم ولی گفت اعلام رو
+        // نیاوردیم». The bar is reaching the bid itself, not beating
+        // the defenders: exactly the bid makes it, anything under
+        // fails even when the declarer team took more points.
+        // Exactly: A 105 + last trick 5 + discards 5 = 115 = bid.
+        let state = final_trick_state(
+            ShelemRuleSet::default(),
+            [0, 0],
+            115,
+            [6, 5],
+            [105, 50],
+            a_wins_last_trick(),
+        );
+        let (_state, events) = play_out(state);
+        assert_eq!(hand_scored(&events), (115, 50, [115, 50], false));
+
+        // Five short but ahead of the defenders: A 100 + 5 + 5 = 110
+        // against bid 115, defenders only 55 — still a failed bid.
+        let state = final_trick_state(
+            ShelemRuleSet::default(),
+            [0, 0],
+            115,
+            [6, 5],
+            [100, 55],
+            a_wins_last_trick(),
+        );
+        let (_state, events) = play_out(state);
+        assert_eq!(hand_scored(&events), (110, 55, [-115, 55], false));
+        // Whole hand still sums to 165 either way.
+        let (declarer_points, defender_points, _, _) = hand_scored(&events);
+        assert_eq!(declarer_points + defender_points, 165);
+    }
+
+    #[test]
     fn shelem_scores_330_regardless_of_bid() {
         // A took 11 tricks and wins the last with آس/۱۰/۵ of spades in it:
         // points 130 + trick 30 + discards 5 = 165, bid was 165.
@@ -1645,5 +1680,111 @@ mod scoring_tests {
                 suit: Suit::Hearts
             }
         );
+    }
+
+    /// Owner report 2026-12-17: cutting must win the trick and the
+    /// cutter must lead the next one, in Shelem exactly as in Hokm.
+    /// Trump is spades (already established), hearts led 3 -> 2 -> 1,
+    /// seat 0 cuts last with the two of spades.
+    #[test]
+    fn cut_as_last_card_wins_trick_and_leads_next() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Spades, Rank::Two), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Hearts, Rank::Queen), card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Hearts, Rank::Two), card(Suit::Clubs, Rank::Five)];
+        hands[3] = vec![card(Suit::Hearts, Rank::King), card(Suit::Clubs, Rank::Six)];
+        let mut state = State {
+            rules: ShelemRuleSet::default(),
+            match_seed: [0u8; 32],
+            hand: 1,
+            deal_attempt: 0,
+            dealer: Seat(1),
+            scores: [0, 0],
+            phase: Phase::Playing(Box::new(PlayingState {
+                hands,
+                discards: Vec::new(),
+                declarer: Seat(3),
+                bid: 100,
+                trump: Some(Suit::Spades),
+                leader: Seat(3),
+                turn: Seat(3),
+                current_trick: Vec::new(),
+                completed_tricks: Vec::new(),
+                tricks_won: [0, 0],
+                points_taken: [0, 0],
+                last_trick_winner: None,
+            })),
+        };
+        let mut last_events = Vec::new();
+        for seat in [Seat(3), Seat(2), Seat(1), Seat(0)] {
+            let card = match state.phase() {
+                Phase::Playing(p) => p.hands[seat.index()][0],
+                _ => unreachable!(),
+            };
+            let (next, events) =
+                apply_with_events(&state, Action::PlayCard { seat, card }).unwrap();
+            state = next;
+            last_events = events;
+        }
+        assert!(last_events.iter().any(|e| matches!(
+            e,
+            Event::TrickWon { seat, .. } if *seat == Seat(0)
+        )));
+        match state.phase() {
+            Phase::Playing(p) => {
+                assert_eq!(p.leader, Seat(0), "cutter leads the next trick");
+                assert_eq!(p.turn, Seat(0), "cutter plays first next trick");
+                assert_eq!(p.last_trick_winner, Some(Seat(0)));
+            }
+            other => panic!("expected playing, got {other:?}"),
+        }
+    }
+
+    /// Mirror case: seat 0 cuts, seat 3 overcuts with a higher trump
+    /// and legitimately leads the next trick.
+    #[test]
+    fn overcut_after_cut_wins_trick_and_leads_next() {
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Spades, Rank::Two), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Hearts, Rank::Two), card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Hearts, Rank::King), card(Suit::Clubs, Rank::Five)];
+        hands[3] = vec![card(Suit::Spades, Rank::Three), card(Suit::Clubs, Rank::Six)];
+        let mut state = State {
+            rules: ShelemRuleSet::default(),
+            match_seed: [0u8; 32],
+            hand: 1,
+            deal_attempt: 0,
+            dealer: Seat(1),
+            scores: [0, 0],
+            phase: Phase::Playing(Box::new(PlayingState {
+                hands,
+                discards: Vec::new(),
+                declarer: Seat(2),
+                bid: 100,
+                trump: Some(Suit::Spades),
+                leader: Seat(2),
+                turn: Seat(2),
+                current_trick: Vec::new(),
+                completed_tricks: Vec::new(),
+                tricks_won: [0, 0],
+                points_taken: [0, 0],
+                last_trick_winner: None,
+            })),
+        };
+        for seat in [Seat(2), Seat(1), Seat(0), Seat(3)] {
+            let card = match state.phase() {
+                Phase::Playing(p) => p.hands[seat.index()][0],
+                _ => unreachable!(),
+            };
+            state = apply(&state, Action::PlayCard { seat, card }).unwrap();
+        }
+        match state.phase() {
+            Phase::Playing(p) => {
+                assert_eq!(p.leader, Seat(3), "overcutter leads the next trick");
+                assert_eq!(p.turn, Seat(3));
+                assert_eq!(p.last_trick_winner, Some(Seat(3)));
+            }
+            other => panic!("expected playing, got {other:?}"),
+        }
     }
 }
