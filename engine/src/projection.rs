@@ -7,7 +7,7 @@
 use crate::card::{Card, Suit};
 use crate::haft_va_chahar::{LastPlay, Phase as HaftPhase, State as HaftState};
 use crate::hokm::{Phase, State};
-use crate::ruleset::{default_player_count, HaftVaChaharRuleSet, ShelemRuleSet};
+use crate::ruleset::{default_player_count, HaftVaChaharRuleSet, HokmRuleSet, ShelemRuleSet};
 use crate::seat::{Seat, Team};
 use crate::shelem::{BidRecord, Phase as ShelemPhase, State as ShelemState};
 use crate::trick::PlayedCard;
@@ -34,6 +34,12 @@ pub enum ViewPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerView {
     pub seat: Seat,
+    /// The room's rule set (match target included): public, and the
+    /// client must show/end at exactly the chosen target — it used
+    /// to fall back to the offline default 7 (owner 2026-12-18:
+    /// «۳ دسته انتخاب می‌کنم ولی می‌رود روی ۷ دسته»).
+    #[serde(default)]
+    pub rules: HokmRuleSet,
     /// 2 or 4. In 2-player games only seats 0/1 are active (hand_counts
     /// for seats 2/3 stay 0, tricks hold 2 cards, there is no یار).
     #[serde(default = "default_player_count")]
@@ -62,6 +68,7 @@ pub struct PlayerView {
 pub fn project(state: &State, seat: Seat) -> PlayerView {
     let base = |phase, own_hand, hand_counts, current_trick, last_trick, played_cards| PlayerView {
         seat,
+        rules: state.rules().clone(),
         player_count: state.rules().player_count,
         round: state.round(),
         hakem: state.hakem(),
@@ -126,6 +133,22 @@ mod tests {
     use super::*;
     use crate::hokm::{apply, new_match, Action};
     use crate::ruleset::HokmRuleSet;
+
+    /// Owner 2026-12-18: online target 3 must reach the client as 3,
+    /// never the offline default 7.
+    #[test]
+    fn view_carries_chosen_match_target() {
+        for target in [3u32, 5] {
+            let rules = HokmRuleSet {
+                match_target_points: target,
+                ..Default::default()
+            };
+            let (state, _) = new_match(rules, [9u8; 32]).unwrap();
+            for seat in Seat::ALL {
+                assert_eq!(project(&state, seat).rules.match_target_points, target);
+            }
+        }
+    }
 
     #[test]
     fn preview_visible_only_to_hakem() {

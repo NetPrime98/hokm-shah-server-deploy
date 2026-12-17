@@ -12,7 +12,10 @@ use crate::protocol::{
     GameKind, Intent, ProtocolError, RoomRules, RoomRulesKind, RoomSettings, SeatInfo, ServerMsg,
 };
 use crate::repo::{now_unix, MatchRecord};
-use hokm_engine::bot::{choose_action, choose_haft_va_chahar_action, choose_shelem_action};
+use hokm_engine::bot::{
+    casual_haft_va_chahar_actions, casual_hokm_cards, casual_shelem_cards, choose_action,
+    choose_haft_va_chahar_action, choose_shelem_action,
+};
 use hokm_engine::haft_va_chahar::{self, Action as HaftAction, State as HaftState};
 use hokm_engine::hokm::{self, Action as HokmAction, State as HokmState};
 use hokm_engine::projection::{project, project_haft_va_chahar, project_shelem, ViewPhase};
@@ -42,6 +45,10 @@ pub enum TableCmd {
     Disconnect { seat: u8 },
     /// App backgrounded/foregrounded. Away pauses the match.
     Presence { seat: u8, away: bool },
+    /// Voluntary exit mid-match (owner 2026-12-18): bot takes
+    /// the seat permanently, user cannot re-enter this match
+    /// and gets no reward; play continues for everyone else.
+    Leave { seat: u8 },
     /// Ask for a fresh full state for one seat.
     Resync { seat: u8 },
     /// Relay table chat from a seat (already sanitized/filtered).
@@ -409,13 +416,16 @@ impl GameState {
         persona: Option<usize>,
         move_no: u64,
     ) -> Option<(serde_json::Value, serde_json::Value)> {
-        // Human mistake (owner 2026-12-16): occasionally a
-        // persona plays a legal but not-best card from its OWN
-        // hand (projection only — hidden cards never seen).
-        // Rate depends on persona level; AFK/timeout seats
+        // Human mistake (owner 2026-12-16, tightened 2026-12-18):
+        // occasionally a persona plays a legal but not-best card
+        // from its OWN hand (projection only — hidden cards never
+        // seen), at half the old rate, and ONLY from the engine's
+        // sane set: never shed آس/شاه/بی‌بی, never pass up a
+        // winnable trick, never trump یار. AFK/timeout seats
         // (persona None) always play the engine's move.
         let mistake = persona.is_some_and(|idx| {
-            crate::personas::roll_permille(idx, move_no, 0xB07) < crate::personas::persona(idx).mistake_permille
+            crate::personas::roll_permille(idx, move_no, 0xB07)
+                < crate::personas::persona(idx).mistake_permille / 2
         });
         match self {
             GameState::Hokm(state) => {
@@ -423,10 +433,12 @@ impl GameState {
                 let best = choose_action(&view)?;
                 let action = if mistake {
                     if let HokmAction::PlayCard { card: best_card, .. } = best {
-                        let alternatives: Vec<_> = view
-                            .own_hand
-                            .iter()
-                            .copied()
+                        let trump = match &view.phase {
+                            hokm_engine::ViewPhase::Playing { trump, .. } => *trump,
+                            _ => hokm_engine::Suit::Spades,
+                        };
+                        let alternatives: Vec<_> = casual_hokm_cards(&view, trump)
+                            .into_iter()
                             .filter(|c| *c != best_card)
                             .map(|card| HokmAction::PlayCard { seat, card })
                             .filter(|a| hokm::apply_with_events(&state.clone(), *a).is_ok())
@@ -454,10 +466,14 @@ impl GameState {
                 let best = choose_shelem_action(&view)?;
                 let action = if mistake {
                     if let ShelemAction::PlayCard { card: best_card, .. } = best {
-                        let alternatives: Vec<_> = view
-                            .own_hand
-                            .iter()
-                            .copied()
+                        let trump = match &view.phase {
+                            hokm_engine::ShelemViewPhase::Playing {
+                                trump: Some(t), ..
+                            } => *t,
+                            _ => hokm_engine::Suit::Spades,
+                        };
+                        let alternatives: Vec<_> = casual_shelem_cards(&view, trump)
+                            .into_iter()
                             .filter(|c| *c != best_card)
                             .map(|card| ShelemAction::PlayCard { seat, card })
                             .filter(|a| {
@@ -487,15 +503,10 @@ impl GameState {
                 let best = choose_haft_va_chahar_action(&view)?;
                 let action = if mistake {
                     if let HaftAction::PlayCard { card: best_card, .. } = &best {
-                        let alternatives: Vec<_> = view
-                            .own_hand
-                            .iter()
-                            .copied()
-                            .filter(|c| c != best_card)
-                            .map(|card| HaftAction::PlayCard {
-                                seat,
-                                card,
-                                capture: Vec::new(),
+                        let alternatives: Vec<_> = casual_haft_va_chahar_actions(&view)
+                            .into_iter()
+                            .filter(|a| {
+                                !matches!(a, HaftAction::PlayCard { card, .. } if card == best_card)
                             })
                             .filter(|a| {
                                 haft_va_chahar::apply_with_events(&state.clone(), a.clone())
@@ -534,6 +545,9 @@ struct ActorSeat {
     tx: Option<mpsc::Sender<String>>,
     connected: bool,
     afk: bool,
+    /// Turn timer expired: a bot owns this seat for the rest of
+    /// the match and the human is a spectator (owner 2026-12-18).
+    spectator: bool,
     consecutive_timeouts: u32,
     disconnected_at: Option<Instant>,
     /// App in background since (socket may still be alive via
@@ -558,12 +572,14 @@ impl ActorSeat {
     /// timeouts). A disconnected/away human is NEVER bot-played:
     /// the match pauses instead (owner 2026-12-15).
     fn bot_controlled(&self) -> bool {
-        self.is_bot() || self.afk
+        self.is_bot() || self.afk || self.spectator
     }
     /// When this human went absent (disconnect or background),
     /// whichever came first.
     fn absent_since(&self) -> Option<Instant> {
-        if self.is_bot() {
+        // A spectator leaving never pauses the match: the bot
+        // owns the seat and play continues for everyone else.
+        if self.is_bot() || self.spectator {
             return None;
         }
         match (self.disconnected_at, self.away_since) {
@@ -574,11 +590,12 @@ impl ActorSeat {
     fn info(&self, seat: u8) -> SeatInfo {
         match &self.assignment {
             SeatAssignment::Bot(persona) => SeatInfo::bot(seat, *persona),
-            SeatAssignment::Human { display_name, .. } => SeatInfo::human(
+            SeatAssignment::Human { display_name, .. } => SeatInfo::human_warnings(
                 seat,
                 display_name,
                 self.connected && self.away_since.is_none(),
-                self.afk || self.absent_since().is_some(),
+                self.afk || self.spectator || self.absent_since().is_some(),
+                self.consecutive_timeouts.min(3) as u8,
             ),
         }
     }
@@ -675,6 +692,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 tx,
                 connected,
                 afk: false,
+                spectator: false,
                 consecutive_timeouts: 0,
                 disconnected_at: None,
                 away_since: None,
@@ -686,7 +704,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     let mut action_log: Vec<serde_json::Value> = Vec::new();
     let turn_timeout = Duration::from_millis(spawn.settings.turn_timeout_ms);
     // When the current turn began (for the human clock / bot delay).
-    let mut turn_since = Instant::now();
+    // Start grace: the client shows the start text + dealing
+    // animation first; bots must not move underneath it (owner
+    // 2026-12-18 Haft screenshot: two moves already done before
+    // he saw the table). First turn clock starts 2.5s late.
+    let mut turn_since = Instant::now() + Duration::from_millis(2500);
     let mut current_turn = state.turn_seat();
     let mut aborted = false;
     let mut move_no: u64 = 0;
@@ -772,7 +794,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     s.away_since = None;
                     // Back inside the window (past it the match
                     // already closed): seat/turn theirs, full clock.
-                    s.afk = false;
+                    // A spectator stays a spectator: reconnecting
+                    // never takes the seat back from the bot.
+                    if !s.spectator {
+                        s.afk = false;
+                    }
                     if was_absent {
                         turn_since = Instant::now();
                     }
@@ -806,16 +832,28 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
             }
-            Some(TableCmd::Resync { seat }) => {
-                // A resync request is foreground activity: clear a
-                // stuck "away" flag so a lost presence message can
-                // never pause the match with the player present
-                // (owner 2026-12-17).
+            Some(TableCmd::Leave { seat }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
-                    if s.away_since.take().is_some() {
-                        turn_since = Instant::now();
+                    if !s.is_bot() {
+                        s.spectator = true;
+                        s.afk = true;
+                        s.consecutive_timeouts = 3;
+                        s.tx = None;
+                        s.connected = false;
+                        s.disconnected_at = None;
+                        s.away_since = None;
                     }
                 }
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+            }
+            Some(TableCmd::Resync { seat }) => {
+                // Resync must NOT clear the away flag: the client
+                // watchdog kept resyncing while backgrounded, which
+                // unpaused the match and let the turn clock play
+                // for the absent user (owner 2026-12-18: «رفتم یه
+                // اپ دیگه، برگشتم دیدم بازی خودش داره بازی
+                // می‌کنه»). Only an explicit presence/connect
+                // (real foreground return) resumes the match.
                 send_state(
                     &spawn,
                     game,
@@ -832,6 +870,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 text,
                 phrase_id,
             }) => {
+                // Spectator: watch or leave only — no kri, no chat
+                // (owner 2026-12-18).
+                if seats.get(seat as usize).map_or(false, |s| s.spectator) {
+                    continue;
+                }
                 // Chatting means present (same stuck-away guard).
                 if let Some(s) = seats.get_mut(seat as usize) {
                     if s.away_since.take().is_some() {
@@ -855,6 +898,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.tx = Some(tx);
                         s.connected = true;
                         s.afk = false;
+                        s.spectator = false;
                         s.disconnected_at = None;
                         s.away_since = None;
                         s.last_seq = 0;
@@ -900,11 +944,43 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 };
                 let bot_controlled = seats.get(seat.index()).map_or(true, |s| s.bot_controlled());
                 if !bot_controlled {
-                    // Human turn clock expired: auto-play + timeout count.
+                    // Human turn timer expired (owner 2026-12-18,
+                    // final rule): before expiry the game never
+                    // plays for the user; at expiry a bot takes
+                    // the seat permanently, the user becomes a
+                    // spectator (watch/leave only, no kri, no
+                    // moves, no prize even if the bot wins), and
+                    // the match continues for everyone else.
                     let s = &mut seats[seat.index()];
                     s.consecutive_timeouts += 1;
-                    if s.consecutive_timeouts >= spawn.config.max_consecutive_timeouts {
+                    // 30s turn timer, three lights (owner
+                    // 2026-12-18): expiry 1 and 2 are warnings
+                    // (one light goes dark, a bot plays that one
+                    // move professionally so the game never
+                    // stalls); expiry 3 removes the user — bot
+                    // owns the seat, spectator only, no reward.
+                    if s.consecutive_timeouts >= 3 {
+                        s.spectator = true;
                         s.afk = true;
+                    }
+                    if let Some(tx) = &s.tx {
+                        let (code, text) = if s.spectator {
+                            (
+                                "spectator",
+                                "هر سه چراغت خاموش شد؛ ربات جات بازی می‌کنه و تو فقط تماشاچی هستی، پاداشی هم نمی‌گیری",
+                            )
+                        } else if s.consecutive_timeouts == 1 {
+                            (
+                                "turn_warning",
+                                "اخطار اول: وقتت تموم شد و یه چراغت خاموش شد؛ ربات این حرکت رو جات زد",
+                            )
+                        } else {
+                            (
+                                "turn_warning",
+                                "اخطار دوم: یه چراغ دیگه خاموش شد؛ دفعه بعد از بازی خارج می‌شی",
+                            )
+                        };
+                        let _ = tx.try_send(ServerMsg::error(code, text).to_wire());
                     }
                 }
                 let source = if bot_controlled { "bot" } else { "timeout" };
@@ -984,7 +1060,12 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             .iter()
             .map(|s| match &s.assignment {
                 SeatAssignment::Bot(_) => serde_json::json!("bot"),
-                SeatAssignment::Human { user_id, .. } => serde_json::json!(user_id),
+                SeatAssignment::Human { user_id, .. } if !s.spectator => {
+                    serde_json::json!(user_id)
+                }
+                // Spectator: recorded as a bot seat so no prize
+                // and no rating reward can reach them.
+                SeatAssignment::Human { .. } => serde_json::json!("bot"),
             })
             .collect();
         let _ = spawn
@@ -999,7 +1080,13 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             .iter()
             .map(|s| match &s.assignment {
                 SeatAssignment::Bot(_) => serde_json::json!("bot"),
-                SeatAssignment::Human { user_id, .. } => serde_json::json!(user_id),
+                SeatAssignment::Human { user_id, .. } if !s.spectator => {
+                    serde_json::json!(user_id)
+                }
+                // Spectator: recorded as a bot seat so no prize
+                // and no rating reward can reach them (owner
+                // 2026-12-18: «اگه ربات برد، کاربر پاداش نگیره»).
+                SeatAssignment::Human { .. } => serde_json::json!("bot"),
             })
             .collect();
         let record = MatchRecord {
@@ -1043,6 +1130,19 @@ fn handle_intent(
     if actor_seat.is_bot() {
         return;
     }
+    if actor_seat.spectator {
+        // Spectator: no moves, ever (owner 2026-12-18).
+        send_to(
+            seats,
+            seat,
+            &ProtocolError::new(
+                "spectator",
+                "وقتت تموم شده و تماشاچی هستی؛ دیگه نمی‌تونی ورق بزنی",
+            )
+            .to_server_msg(),
+        );
+        return;
+    }
     if seq <= actor_seat.last_seq {
         // Idempotent retry: re-ack, do not re-apply.
         send_to(
@@ -1070,8 +1170,11 @@ fn handle_intent(
         Ok((events, action_json)) => {
             let s = &mut seats[seat as usize];
             s.last_seq = seq;
-            s.consecutive_timeouts = 0;
-            s.afk = false;
+            // Warnings/lights are cumulative for the match: a
+            // later on-time move does not relight a dark light.
+            if !s.spectator {
+                s.afk = false;
+            }
             action_log.push(serde_json::json!({
                 "seat": seat, "source": "human", "action": action_json,
             }));
@@ -1168,6 +1271,7 @@ fn send_state(
         events,
         seats: seat_infos(seats),
         turn_deadline_ms,
+        spectator: s.spectator,
     };
     if let Err(err) = tx.try_send(msg.to_wire()) {
         // Never silent: a dropped state leaves the client stale

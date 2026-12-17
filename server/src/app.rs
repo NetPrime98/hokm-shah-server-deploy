@@ -132,6 +132,9 @@ struct Room {
     status: RoomStatus,
     seats: [Occupant; 4],
     table_tx: Option<mpsc::Sender<TableCmd>>,
+    /// Users who voluntarily left this match: they can never
+    /// re-enter it (owner 2026-12-18).
+    departed: Vec<Uuid>,
 }
 
 struct QueueEntry {
@@ -703,9 +706,10 @@ impl AppState {
             if exists {
                 continue;
             }
-            let Ok(rules) = RoomRules::parse(game, None) else {
-                continue;
-            };
+            // Seeded tables are online tables: short targets
+            // (Hokm 3, not the offline default 7 — owner
+            // 2026-12-18).
+            let rules = RoomRules::online_default(game);
             let seed = reg.persona_tick.wrapping_mul(0x9e3779b97f4a7c15)
                 ^ (game as u64 + 1).wrapping_mul(0x2545f4914f6cdd1d)
                 ^ reg.rooms.len() as u64;
@@ -750,6 +754,7 @@ impl AppState {
                     status: RoomStatus::Waiting,
                     seats,
                     table_tx: None,
+                    departed: Vec::new(),
                 },
             );
         }
@@ -3082,6 +3087,7 @@ impl AppState {
                     status: RoomStatus::Waiting,
                     seats,
                     table_tx: None,
+                    departed: Vec::new(),
                 },
             );
             room_id
@@ -3123,6 +3129,12 @@ impl AppState {
                 .rooms
                 .get_mut(&room_id)
                 .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
+            if room.departed.contains(&user_id) {
+                return Err(ProtocolError::new(
+                    "already_left",
+                    "از این بازی خارج شدی و دیگه نمی‌تونی برگردی توش",
+                ));
+            }
             let player_count = room.rules.player_count() as usize;
             if room.status == RoomStatus::Playing && room.seeded {
                 let seat = room.seats[..player_count]
@@ -3412,6 +3424,7 @@ impl AppState {
                     status: RoomStatus::Waiting,
                     seats,
                     table_tx: None,
+                    departed: Vec::new(),
                 },
             );
             room_id
@@ -3469,9 +3482,33 @@ impl AppState {
     }
 
     async fn leave_room(&self, user_id: Uuid) -> Result<(), ProtocolError> {
-        // Leaving a waiting room frees the seat (host leaving closes it,
-        // same as disconnect). Leaving mid-match = disconnect semantics:
-        // the bot plays the seat.
+        // Voluntary exit mid-match (owner 2026-12-18): a bot
+        // takes the seat permanently, the user cannot re-enter
+        // this match, gets no reward, and play continues for
+        // everyone else. (A dropped socket is different: pause +
+        // reconnect window, see handle_disconnect.) Leaving a
+        // waiting room frees the seat as before.
+        let playing = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            match reg.user_seat.get(&user_id).copied() {
+                Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
+                    Some(room) if room.status == RoomStatus::Playing => {
+                        let table_tx = room.table_tx.clone();
+                        room.departed.push(user_id);
+                        room.seats[seat as usize] = Occupant::Bot(0);
+                        reg.user_seat.remove(&user_id);
+                        table_tx.map(|tx| (tx, seat))
+                    }
+                    _ => None,
+                },
+                None => None,
+            }
+        };
+        if let Some((table_tx, seat)) = playing {
+            let _ = table_tx.send(TableCmd::Leave { seat }).await;
+            let _ = self.presence.clear_presence(user_id).await;
+            return Ok(());
+        }
         self.handle_disconnect(user_id).await;
         Ok(())
     }

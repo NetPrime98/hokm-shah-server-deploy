@@ -60,7 +60,7 @@ impl Default for ServerConfig {
             jwt_secret: "dev-only-secret-change-me".to_string(),
             jwt_ttl: Duration::from_secs(30 * 24 * 3600),
             default_turn_timeout: Duration::from_secs(30),
-            bot_delay: Duration::from_millis(850),
+            bot_delay: Duration::from_millis(1200),
             reconnect_window: Duration::from_secs(60),
             max_consecutive_timeouts: 3,
             fixed_seed: None,

@@ -181,19 +181,24 @@ fn suit_len(hand: &[Card], suit: Suit) -> usize {
 /// aces/kings are future tricks, low cards from short suits are free
 /// (discarding them creates a void we can trump later).
 fn hokm_discard_cost(card: Card, hand: &[Card], trump: Suit, mem: &Memory) -> i32 {
+    // Owner 2026-12-18: «برای رد دادن شاه و بی‌بی می‌ده» — honours are
+    // future tricks and must NEVER be shed while a plain low card
+    // exists. Tiers are wide enough that suit-length shaping can
+    // never make a queen cheaper than a low card.
     let mut cost = card.rank.strength() as i32;
     match card.rank {
-        Rank::Ace => cost += 90,
-        Rank::King => cost += if mem.is_master(card) { 70 } else { 45 },
-        Rank::Queen => cost += if mem.is_master(card) { 45 } else { 22 },
-        Rank::Jack => cost += 10,
+        Rank::Ace => cost += 400,
+        Rank::King => cost += if mem.is_master(card) { 340 } else { 300 },
+        Rank::Queen => cost += if mem.is_master(card) { 260 } else { 220 },
+        Rank::Jack => cost += 110,
         _ => {}
     }
     if card.suit == trump {
-        cost += 55;
+        cost += 90;
     } else {
-        // Prefer shedding from short suits (void creation).
-        cost += suit_len(hand, card.suit) as i32 * 4;
+        // Prefer shedding from short suits (void creation) — a small
+        // nudge only, never enough to jump a tier.
+        cost += suit_len(hand, card.suit) as i32 * 2;
     }
     cost
 }
@@ -394,16 +399,21 @@ fn choose_card_heuristic(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) ->
         // Following suit.
         if !non_trump_wins.is_empty() {
             let cheapest = lowest(&non_trump_wins);
-            // Second hand low: if the led card is small and یار plays
-            // last, duck with a low card and let یار handle it — unless
-            // covering is cheap (we win with a jack or lower) or the
-            // winner is an honour worth covering.
-            // Last to play (always the case in 2-player) covering is
-            // worth it: nobody after us can take the trick back.
-            let cover_worth = winning_card.rank.strength() >= Rank::Queen.strength()
-                || cheapest.rank.strength() <= Rank::Jack.strength()
+            // Owner 2026-12-18: «میتونه ببره ولی نمیبره» — cover
+            // whenever the covering card is a queen or lower, the
+            // winner is an honour, we are third/last, or the trick
+            // is decisive (we reach 7, or opponents would). Only
+            // duck a low lead second-hand when covering would spend
+            // our king/ace and یار still plays last.
+            let my_tricks = tricks_won[view.seat.team().index()];
+            let opp_tricks = tricks_won[view.seat.team().other().index()];
+            let decisive = my_tricks >= 6 || opp_tricks >= 6;
+            let cover_worth = winning_card.rank.strength() >= Rank::Ten.strength()
+                || cheapest.rank.strength() <= Rank::Queen.strength()
+                || mem.is_master(cheapest)
                 || position >= 2
-                || last;
+                || last
+                || decisive;
             if cover_worth {
                 return cheapest;
             }
@@ -414,10 +424,11 @@ fn choose_card_heuristic(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) ->
         return cheapest_discard(&legal, hand, trump, &mem);
     }
 
-    // Void in the led suit: CUT with the lowest sufficient trump rather
-    // than throwing a side ace away. Only duck when the trick is
-    // worthless (low led card, یار still to play) AND we hold a truly
-    // worthless discard.
+    // Void in the led suit: CUT with the lowest sufficient trump
+    // rather than throwing a side ace away. Owner 2026-12-18: a
+    // queen-or-lower trump always cuts — never watch a winnable
+    // trick go by. Only a king/ace trump is saved for a worthless
+    // trick while یار can still win it.
     if !trump_wins.is_empty() {
         let cut = lowest(&trump_wins);
         let worthless_discard = legal
@@ -427,15 +438,13 @@ fn choose_card_heuristic(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) ->
             .min_by_key(|c| hokm_discard_cost(*c, hand, trump, &mem));
         let trick_worthless =
             winning_card.suit != trump && winning_card.rank.strength() <= Rank::Ten.strength();
-        // Spending the trump ace on a worthless early trick is wasteful
-        // when a free discard exists; a low trump is not.
-        let cut_too_expensive = cut.rank == Rank::Ace && trick_worthless && !last;
-        // Only duck for یار in 4-player; in 2-player nobody else can win it.
-        if view.player_count == 4 && position == 1 && trick_worthless {
-            if let Some(discard) = worthless_discard {
-                return discard; // یار plays last; save the trump
-            }
-        }
+        let my_tricks = tricks_won[view.seat.team().index()];
+        let opp_tricks = tricks_won[view.seat.team().other().index()];
+        let decisive = my_tricks >= 6 || opp_tricks >= 6;
+        let cut_too_expensive = cut.rank.strength() >= Rank::King.strength()
+            && trick_worthless
+            && !last
+            && !decisive;
         if cut_too_expensive {
             if let Some(discard) = worthless_discard {
                 return discard;
@@ -796,17 +805,21 @@ fn shelem_discard_cost(
     rules: &crate::ruleset::ShelemRuleSet,
     mem: &Memory,
 ) -> i32 {
+    // Owner 2026-12-18: same hard rule as Hokm — آس/شاه/بی‌بی are
+    // never shed while a plain low card exists; ۱۰/۵ points too.
     let mut cost = card.rank.strength() as i32;
-    cost += rules.card_points(card.rank) as i32 * 6;
-    if card.rank == Rank::Ace {
-        cost += 60;
-    } else if card.rank == Rank::King && mem.is_master(card) {
-        cost += 35;
+    cost += rules.card_points(card.rank) as i32 * 8;
+    match card.rank {
+        Rank::Ace => cost += 400,
+        Rank::King => cost += if mem.is_master(card) { 340 } else { 300 },
+        Rank::Queen => cost += 220,
+        Rank::Jack => cost += 110,
+        _ => {}
     }
     if card.suit == trump {
-        cost += 45;
+        cost += 90;
     } else {
-        cost += suit_len(hand, card.suit) as i32 * 4;
+        cost += suit_len(hand, card.suit) as i32 * 2;
     }
     cost
 }
@@ -944,9 +957,13 @@ fn choose_shelem_card_heuristic(
             let cheapest = lowest(&non_trump_wins);
             // Cover a point card / honour; duck small leads second-hand
             // when یار plays last and covering would spend our ace.
+            // Owner 2026-12-18: cover with queen-or-lower always;
+            // only an ace cover of a worthless lead second-hand
+            // (یار last) is ducked.
             let cover = trick_points >= 10
-                || winning_card.rank.strength() >= Rank::Queen.strength()
-                || cheapest.rank != Rank::Ace
+                || winning_card.rank.strength() >= Rank::Ten.strength()
+                || cheapest.rank.strength() <= Rank::Queen.strength()
+                || mem.is_master(cheapest)
                 || position >= 2
                 || last
                 || bid_pressure;
@@ -974,18 +991,24 @@ fn choose_shelem_card_heuristic(
             .copied()
             .filter(|c| c.suit != trump && points(c) == 0)
             .min_by_key(|c| shelem_discard_cost(*c, hand, trump, rules, &mem));
+        // Owner 2026-12-18: a queen-or-lower trump always cuts;
+        // last to play always takes the trick (its ۵ points count);
+        // only a king/ace trump is saved on a worthless trick.
+        let reaches_bid = declarer.team() == view.seat.team()
+            && declarer_points + trick_points + rules.trick_points >= bid;
         let fight = trick_points >= 10
-            || last && trick_points > 0
+            || last
+            || cut.rank.strength() <= Rank::Queen.strength()
             || winning_card.rank.strength() >= Rank::King.strength()
             || (bid_pressure && trick_points > 0)
+            || reaches_bid
             || worthless_discard.is_none();
         if fight {
-            // Don't spend the trump ace on a tiny trick early if a free
-            // discard exists and یار can still win it.
-            if cut.rank == Rank::Ace
+            if cut.rank.strength() >= Rank::King.strength()
                 && trick_value <= rules.trick_points + 5
                 && !last
                 && !bid_pressure
+                && !reaches_bid
             {
                 if let Some(discard) = worthless_discard {
                     return discard;
@@ -1124,46 +1147,67 @@ fn lead_shelem_card(view: &ShelemPlayerView, trump: Suit, declarer: Seat, mem: &
 pub fn casual_hokm_cards(view: &PlayerView, trump: Suit) -> Vec<Card> {
     let legal = legal_cards(&view.own_hand, &view.current_trick);
     if view.current_trick.is_empty() {
-        // Casual lead: anything except leading the trump ace away early.
+        // Casual lead: cashing an ace is fine; leading king/queen
+        // into the ace or the trump ace away is not, while a plain
+        // low card exists (owner 2026-12-18).
+        let has_low = legal.iter().any(|c| c.rank.strength() < Rank::Queen.strength());
         let sane: Vec<Card> = legal
             .iter()
             .copied()
-            .filter(|c| !(c.suit == trump && c.rank == Rank::Ace))
+            .filter(|c| {
+                !(c.suit == trump && c.rank == Rank::Ace)
+                    && !(has_low && matches!(c.rank, Rank::King | Rank::Queen))
+            })
             .collect();
         return if sane.is_empty() { legal } else { sane };
     }
     let winner = trick_winner(&view.current_trick, trump).expect("trick not empty");
+    let last = view.current_trick.len() + 1 == view.player_count as usize;
+    let partner_winning = view.player_count == 4 && winner == view.seat.partner();
+    let wins_with = |card: Card| {
+        let mut trial = view.current_trick.clone();
+        trial.push(PlayedCard {
+            seat: view.seat,
+            card,
+        });
+        trick_winner(&trial, trump) == Some(view.seat)
+    };
+    let has_low_duck = legal
+        .iter()
+        .any(|c| c.suit != trump && c.rank.strength() < Rank::Queen.strength());
+    let can_win_cheap = legal
+        .iter()
+        .any(|c| wins_with(*c) && c.rank.strength() <= Rank::Queen.strength());
     let sane: Vec<Card> = legal
         .iter()
         .copied()
         .filter(|card| {
-            let mut trial = view.current_trick.clone();
-            trial.push(PlayedCard {
-                seat: view.seat,
-                card: *card,
-            });
-            let wins = trick_winner(&trial, trump) == Some(view.seat);
-            if view.player_count == 4 && winner == view.seat.partner() {
-                // Ducking under یار: only a low non-trump card is
-                // sane when one exists (easy/medium randomness must
-                // not throw شاه/بی‌بی/آس/حکم over یار either).
-                let has_low_duck = legal.iter().any(|c| {
-                    c.suit != trump && c.rank.strength() < Rank::Queen.strength()
-                });
+            let wins = wins_with(*card);
+            if partner_winning {
                 if has_low_duck
-                    && (card.suit == trump
-                        || card.rank.strength() >= Rank::Queen.strength())
+                    && (card.suit == trump || card.rank.strength() >= Rank::Queen.strength())
                 {
                     return false;
                 }
                 if card.suit == trump && view.current_trick[0].card.suit != trump {
                     return false;
                 }
-                if card.rank == Rank::Ace && !wins {
-                    return false;
-                }
-            } else if card.rank == Rank::Ace && card.suit != trump && !wins {
-                return false; // wasting a side ace into opponents' trick
+                return !(card.rank == Rank::Ace && !wins);
+            }
+            // Opponent winning: last to play must take the trick;
+            // a cheap (queen-or-lower) win must be taken; honours
+            // and trump are never shed while a low card exists.
+            if last && legal.iter().any(|c| wins_with(*c)) && !wins {
+                return false;
+            }
+            if can_win_cheap && !wins {
+                return false;
+            }
+            if !wins && has_low_duck && card.rank.strength() >= Rank::Queen.strength() {
+                return false;
+            }
+            if !wins && has_low_duck && card.suit == trump {
+                return false;
             }
             true
         })
@@ -1180,32 +1224,48 @@ pub fn casual_hokm_cards(view: &PlayerView, trump: Suit) -> Vec<Card> {
 pub fn casual_shelem_cards(view: &ShelemPlayerView, trump: Suit) -> Vec<Card> {
     let legal = legal_cards(&view.own_hand, &view.current_trick);
     if view.current_trick.is_empty() {
-        return legal;
+        let has_low = legal.iter().any(|c| {
+            c.rank.strength() < Rank::Queen.strength()
+                && view.rules.card_points(c.rank) == 0
+        });
+        let sane: Vec<Card> = legal
+            .iter()
+            .copied()
+            .filter(|c| {
+                !(has_low
+                    && (matches!(c.rank, Rank::King | Rank::Queen)
+                        || view.rules.card_points(c.rank) >= 10))
+            })
+            .collect();
+        return if sane.is_empty() { legal } else { sane };
     }
     let winner = trick_winner(&view.current_trick, trump).expect("trick not empty");
+    let last = view.current_trick.len() + 1 == view.player_count as usize;
+    let partner_winning = view.player_count == 4 && winner == view.seat.partner();
+    let wins_with = |card: Card| {
+        let mut trial = view.current_trick.clone();
+        trial.push(PlayedCard {
+            seat: view.seat,
+            card,
+        });
+        trick_winner(&trial, trump) == Some(view.seat)
+    };
+    let has_low_duck = legal.iter().any(|c| {
+        c.suit != trump
+            && view.rules.card_points(c.rank) == 0
+            && c.rank.strength() < Rank::Queen.strength()
+    });
+    let can_win_cheap = legal
+        .iter()
+        .any(|c| wins_with(*c) && c.rank.strength() <= Rank::Queen.strength());
     let sane: Vec<Card> = legal
         .iter()
         .copied()
         .filter(|card| {
-            let mut trial = view.current_trick.clone();
-            trial.push(PlayedCard {
-                seat: view.seat,
-                card: *card,
-            });
-            let wins = trick_winner(&trial, trump) == Some(view.seat);
-            let is_point = view.rules.card_points(card.rank) >= 10;
-            if view.player_count == 4 && winner == view.seat.partner() {
-                // Duck low under یار; feeding ۱۰/۵ is sane only
-                // when last to play (trick already safe). آس/شاه/
-                // حکم are never a casual duck when a low card exists.
-                let last = view.current_trick.len() + 1 == view.player_count as usize;
-                let has_low_duck = legal.iter().any(|c| {
-                    c.suit != trump
-                        && view.rules.card_points(c.rank) == 0
-                        && c.rank.strength() < Rank::Queen.strength()
-                });
-                let is_feed = matches!(card.rank, Rank::Ten | Rank::Five)
-                    && card.suit != trump;
+            let wins = wins_with(*card);
+            let is_feed =
+                matches!(card.rank, Rank::Ten | Rank::Five) && card.suit != trump;
+            if partner_winning {
                 if has_low_duck && !(last && is_feed) {
                     if card.suit == trump
                         || view.rules.card_points(card.rank) > 0
@@ -1217,11 +1277,21 @@ pub fn casual_shelem_cards(view: &ShelemPlayerView, trump: Suit) -> Vec<Card> {
                 if card.suit == trump && view.current_trick[0].card.suit != trump {
                     return false;
                 }
-                if card.rank == Rank::Ace && !wins {
+                return !(card.rank == Rank::Ace && !wins);
+            }
+            if last && legal.iter().any(|c| wins_with(*c)) && !wins {
+                return false;
+            }
+            if can_win_cheap && !wins {
+                return false;
+            }
+            if !wins && has_low_duck {
+                if card.rank.strength() >= Rank::Queen.strength()
+                    || view.rules.card_points(card.rank) > 0
+                    || card.suit == trump
+                {
                     return false;
                 }
-            } else if is_point && !wins {
-                return false;
             }
             true
         })
@@ -1379,6 +1449,34 @@ fn samples_for(hand_len: usize) -> usize {
     }
 }
 
+/// Owner 2026-12-18 hard rule: sampling noise must never talk the
+/// bot out of an obvious win. If the heuristic card currently wins
+/// the trick against an opponent and is queen-or-lower (or we are
+/// last to play, so the win is guaranteed), play it — no search.
+fn obvious_win(
+    trick: &[PlayedCard],
+    seat: Seat,
+    player_count: u8,
+    trump: Suit,
+    heuristic: Card,
+) -> bool {
+    if trick.is_empty() {
+        return false;
+    }
+    let winner = trick_winner(trick, trump);
+    if winner == Some(seat) || (player_count == 4 && winner == Some(seat.partner())) {
+        return false;
+    }
+    let mut trial = trick.to_vec();
+    trial.push(PlayedCard {
+        seat,
+        card: heuristic,
+    });
+    trick_winner(&trial, trump) == Some(seat)
+        && (heuristic.rank.strength() <= Rank::Queen.strength()
+            || trick.len() + 1 == player_count as usize)
+}
+
 fn choose_card(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) -> Card {
     let heuristic = choose_card_heuristic(view, trump, tricks_won);
     // یار already winning: the duck is a hard rule, not a search
@@ -1387,6 +1485,9 @@ fn choose_card(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) -> Card {
     if view.player_count == 4
         && trick_winner(&view.current_trick, trump) == Some(view.seat.partner())
     {
+        return heuristic;
+    }
+    if obvious_win(&view.current_trick, view.seat, view.player_count, trump, heuristic) {
         return heuristic;
     }
     let legal = legal_cards(&view.own_hand, &view.current_trick);
@@ -1538,6 +1639,7 @@ fn sim_hokm_view(
 ) -> PlayerView {
     PlayerView {
         seat,
+        rules: base.rules.clone(),
         player_count: base.player_count,
         round: base.round,
         hakem: base.hakem,
@@ -1574,6 +1676,9 @@ fn choose_shelem_card(
     if view.player_count == 4
         && trick_winner(&view.current_trick, trump) == Some(view.seat.partner())
     {
+        return heuristic;
+    }
+    if obvious_win(&view.current_trick, view.seat, view.player_count, trump, heuristic) {
         return heuristic;
     }
     let legal = legal_cards(&view.own_hand, &view.current_trick);
@@ -1775,6 +1880,7 @@ mod tests {
     fn hokm_view(hand: Vec<Card>, trick: Vec<PlayedCard>, played: Vec<PlayedCard>) -> PlayerView {
         PlayerView {
             seat: Seat(0),
+            rules: HokmRuleSet::default(),
             player_count: 4,
             round: 1,
             hakem: Seat(0),
@@ -1817,10 +1923,10 @@ mod tests {
         );
     }
 
-    /// Worthless low lead, یار last: discard the worthless card, keep
-    /// both the ace and the trump.
+    /// Owner 2026-12-18: «میتونه ببره ولی نمیبره» — even on a low
+    /// lead, a small trump cuts and takes the trick.
     #[test]
-    fn void_bot_discards_worthless_on_low_lead_hokm() {
+    fn void_bot_cuts_low_lead_with_small_trump_hokm() {
         let view = hokm_view(
             vec![
                 Card::new(Suit::Diamonds, Rank::Ace),
@@ -1835,7 +1941,7 @@ mod tests {
             action,
             Action::PlayCard {
                 seat: Seat(0),
-                card: Card::new(Suit::Clubs, Rank::Seven),
+                card: Card::new(Suit::Spades, Rank::Three),
             }
         );
     }
@@ -1976,9 +2082,10 @@ mod tests {
         );
     }
 
-    /// Shelem: worthless trick, shed a worthless card — never آس/۱۰.
+    /// Shelem owner 2026-12-18: small trump cuts even a low lead;
+    /// آس/۱۰ stay in hand.
     #[test]
-    fn shelem_never_discards_ace_or_ten_on_worthless_trick() {
+    fn shelem_cuts_low_lead_with_small_trump_keeps_ace_ten() {
         let view = shelem_view(
             vec![
                 Card::new(Suit::Diamonds, Rank::Ace),
@@ -1993,7 +2100,7 @@ mod tests {
             action,
             ShelemAction::PlayCard {
                 seat: Seat(0),
-                card: Card::new(Suit::Diamonds, Rank::Seven),
+                card: Card::new(Suit::Spades, Rank::Three),
             }
         );
     }
@@ -2152,6 +2259,228 @@ mod tests {
         assert!(casual.contains(&Card::new(Suit::Spades, Rank::Three)));
     }
 
+
+    /// Owner 2026-12-18: «برای رد دادن شاه و بی‌بی می‌ده» — when the
+    /// trick cannot be won, shed the smallest worthless card and
+    /// keep شاه/بی‌بی/آس, in both trick games.
+    #[test]
+    fn discard_never_sheds_king_queen_ace_while_low_card_exists() {
+        // Hokm, following suit under the ace: duck the 3, keep Q/K.
+        let view = hokm_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::King),
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Three),
+            ],
+            vec![pc(1, Suit::Hearts, Rank::Ace)],
+            vec![],
+        );
+        assert_eq!(
+            choose_action(&view).unwrap(),
+            Action::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Three),
+            }
+        );
+        // Hokm, void against trump ace: shed the 7, keep Q/K/A.
+        let view = hokm_view(
+            vec![
+                Card::new(Suit::Diamonds, Rank::Ace),
+                Card::new(Suit::Clubs, Rank::King),
+                Card::new(Suit::Clubs, Rank::Queen),
+                Card::new(Suit::Clubs, Rank::Seven),
+            ],
+            vec![
+                pc(1, Suit::Hearts, Rank::King),
+                pc(3, Suit::Spades, Rank::Ace),
+            ],
+            vec![],
+        );
+        assert_eq!(
+            choose_action(&view).unwrap(),
+            Action::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Clubs, Rank::Seven),
+            }
+        );
+        // Shelem, following suit under the ace: duck the 3.
+        let view = shelem_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::King),
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Three),
+            ],
+            vec![pc(1, Suit::Hearts, Rank::Ace)],
+        );
+        assert_eq!(
+            choose_shelem_action(&view).unwrap(),
+            ShelemAction::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Three),
+            }
+        );
+        // Casual sets (easy/medium + online mistakes) agree.
+        let view = hokm_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::King),
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Three),
+            ],
+            vec![pc(1, Suit::Hearts, Rank::Ace)],
+            vec![],
+        );
+        assert_eq!(
+            casual_hokm_cards(&view, Suit::Spades),
+            vec![Card::new(Suit::Hearts, Rank::Three)]
+        );
+    }
+
+    /// Owner 2026-12-18: last to play and able to win — always take
+    /// the trick with the cheapest winning card, both trick games,
+    /// and casual sets contain only winning cards then.
+    #[test]
+    fn last_to_play_always_takes_winnable_trick() {
+        let trick = vec![
+            pc(1, Suit::Hearts, Rank::King),
+            pc(2, Suit::Hearts, Rank::Five),
+            pc(3, Suit::Hearts, Rank::Nine),
+        ];
+        let hand = vec![
+            Card::new(Suit::Hearts, Rank::Ace),
+            Card::new(Suit::Hearts, Rank::Three),
+            Card::new(Suit::Clubs, Rank::Seven),
+        ];
+        let view = hokm_view(hand.clone(), trick.clone(), vec![]);
+        assert_eq!(
+            choose_action(&view).unwrap(),
+            Action::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Ace),
+            }
+        );
+        assert_eq!(
+            casual_hokm_cards(&view, Suit::Spades),
+            vec![Card::new(Suit::Hearts, Rank::Ace)]
+        );
+        let view = shelem_view(hand, trick);
+        assert_eq!(
+            choose_shelem_action(&view).unwrap(),
+            ShelemAction::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Ace),
+            }
+        );
+    }
+
+    /// Covering second-hand with the queen is always done — the bot
+    /// no longer ducks a low lead it can beat cheaply.
+    #[test]
+    fn covers_low_lead_with_queen_second_hand() {
+        let view = hokm_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Three),
+                Card::new(Suit::Clubs, Rank::Seven),
+            ],
+            vec![pc(1, Suit::Hearts, Rank::Ten)],
+            vec![],
+        );
+        assert_eq!(
+            choose_action(&view).unwrap(),
+            Action::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Queen),
+            }
+        );
+    }
+
+    fn haft_view(hand: Vec<Card>, table: Vec<Card>) -> HaftVaChaharPlayerView {
+        HaftVaChaharPlayerView {
+            seat: Seat(0),
+            player_count: 4,
+            hand: 1,
+            dealer: Seat(1),
+            scores: [0, 0],
+            rules: crate::ruleset::HaftVaChaharRuleSet::default(),
+            own_hand: hand,
+            hand_counts: [4, 4, 4, 4],
+            table,
+            deck_count: 32,
+            captured_counts: [0, 0],
+            captured_clubs: [0, 0],
+            surs: [0, 0],
+            hand_points: [0, 0],
+            deal_number: 1,
+            turn: Some(Seat(0)),
+            last_capturer: None,
+            last_play: None,
+            winner: None,
+        }
+    }
+
+    /// هفت‌وچهار owner 2026-12-18: trail the smallest worthless
+    /// card, keep شاه/بی‌بی/آس/سرباز; capture when able instead of
+    /// shedding an honour.
+    #[test]
+    fn haft_trails_low_card_keeps_honours_and_captures() {
+        // No capture available: trail the 3, never Q/K/A.
+        let view = haft_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::King),
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Diamonds, Rank::Ace),
+                Card::new(Suit::Hearts, Rank::Three),
+            ],
+            vec![Card::new(Suit::Clubs, Rank::Nine)],
+        );
+        assert_eq!(
+            choose_haft_va_chahar_action(&view).unwrap(),
+            HaftAction::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Three),
+                capture: Vec::new(),
+            }
+        );
+        // Capture available with a numeral: take it (6+5=11).
+        let view = haft_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Six),
+                Card::new(Suit::Diamonds, Rank::Ace),
+                Card::new(Suit::Hearts, Rank::Three),
+            ],
+            vec![
+                Card::new(Suit::Clubs, Rank::Five),
+                Card::new(Suit::Clubs, Rank::Nine),
+            ],
+        );
+        match choose_haft_va_chahar_action(&view).unwrap() {
+            HaftAction::PlayCard { card, capture, .. } => {
+                assert_eq!(card, Card::new(Suit::Hearts, Rank::Six));
+                assert_eq!(capture, vec![Card::new(Suit::Clubs, Rank::Five)]);
+            }
+            #[allow(unreachable_patterns)]
+            other => panic!("expected capture, got {other:?}"),
+        }
+        // Casual set: only the low trail, no honours.
+        let view = haft_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::King),
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Three),
+            ],
+            vec![Card::new(Suit::Clubs, Rank::Nine)],
+        );
+        assert_eq!(
+            casual_haft_va_chahar_actions(&view),
+            vec![HaftAction::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Three),
+                capture: Vec::new(),
+            }]
+        );
+    }
+
     /// Plays a full bot-vs-bot match; returns the final state.
     pub(crate) fn play_bot_match(seed: [u8; 32]) -> crate::hokm::State {
         let (mut state, _) = new_match(HokmRuleSet::default(), seed).unwrap();
@@ -2204,12 +2533,45 @@ fn haft_capture_value(view: &HaftVaChaharPlayerView, card: Card, set: &[Card]) -
     {
         value += rules.sur_points as i32 * 10;
     }
-    // Spending a سرباز on a poor table wastes its sweep.
-    if card.rank == Rank::Jack {
-        value -= 25;
-    }
-    if card.rank == Rank::Ace {
-        value -= 4;
+    // Spending a سرباز on a poor table wastes its sweep; آس/شاه/بی‌بی
+    // are kept for their own capture unless this capture is rich
+    // (owner 2026-12-18: never shed honours for nothing).
+    value -= match card.rank {
+        Rank::Jack => 45,
+        Rank::Ace => 18,
+        Rank::King | Rank::Queen => 14,
+        _ => 0,
+    };
+    // Leftover danger: cards left on the table that the next player
+    // can capture (pair to 11 / face match) are a gift — penalise
+    // leaving point cards capturable.
+    let leftover: Vec<Card> = view
+        .table
+        .iter()
+        .copied()
+        .filter(|c| !set.contains(c))
+        .collect();
+    if !leftover.is_empty() {
+        let capturable_points: u32 = leftover
+            .iter()
+            .filter(|c| {
+                crate::haft_va_chahar::capture_value(c.rank)
+                    .map(|v| 11u8.saturating_sub(v))
+                    .map(|need| {
+                        leftover.iter().any(|o| {
+                            o != *c
+                                && crate::haft_va_chahar::capture_value(o.rank)
+                                    == Some(need)
+                        })
+                    })
+                    .unwrap_or(false)
+                    || leftover
+                        .iter()
+                        .any(|o| o != *c && o.rank == c.rank && c.rank.strength() >= 11)
+            })
+            .map(|c| pile_points(rules, &[*c]))
+            .sum();
+        value -= capturable_points as i32 * 6;
     }
     value
 }
@@ -2247,20 +2609,54 @@ pub fn choose_haft_va_chahar_action(view: &HaftVaChaharPlayerView) -> Option<Haf
     // No capture: trail the safest card — avoid point cards, clubs, and
     // cards that let the next player capture richly (e.g. trailing a 10
     // or a card pairing to 11 with table points). Prefer low non-clubs.
+    // Owner 2026-12-18: trail the smallest worthless card; شاه/بی‌بی/
+    // آس/سرباز are shed only when no numeral exists. Also avoid
+    // trailing a card the next player can capture together with
+    // table points (pair to 11 / face match), and avoid giving سور
+    // setups away.
     let trail_score = |card: &Card| -> i32 {
         let mut score = 0;
         if card.suit == Suit::Clubs {
             score += 30;
         }
-        score += pile_points(&view.rules, &[*card]) as i32 * 20;
-        match card.rank {
-            Rank::Jack => score += 60,
-            Rank::Ace => score += 25,
-            Rank::King | Rank::Queen => score += 8,
-            _ => {}
-        }
+        score += pile_points(&view.rules, &[*card]) as i32 * 30;
+        score += match card.rank {
+            Rank::Jack => 600,
+            Rank::Ace => 500,
+            Rank::King => 420,
+            Rank::Queen => 400,
+            _ => 0,
+        };
         if let Some(v) = crate::haft_va_chahar::capture_value(card.rank) {
-            score += v as i32; // high numerals are easier to capture with
+            score += v as i32 * 2;
+            // Next player captures card + table subset summing to 11-v.
+            let need = 11u8.saturating_sub(v);
+            let table_values: Vec<u8> = view
+                .table
+                .iter()
+                .filter_map(|c| crate::haft_va_chahar::capture_value(c.rank))
+                .collect();
+            fn subset(target: u8, vals: &[u8]) -> bool {
+                // Bitset DP over sums 0..=10 — table can be large.
+                let mut reachable = [false; 11];
+                reachable[0] = true;
+                for v in vals {
+                    for sum in (0..=10usize).rev() {
+                        if reachable[sum] && sum + *v as usize <= 10 {
+                            reachable[sum + *v as usize] = true;
+                        }
+                    }
+                }
+                reachable[target as usize]
+            }
+            if need > 0 && subset(need, &table_values) {
+                score += 80 + pile_points(&view.rules, &view.table) as i32 * 10;
+            }
+        }
+        if card.rank.strength() >= 11
+            && view.table.iter().any(|c| c.rank == card.rank)
+        {
+            score += 80;
         }
         score
     };
@@ -2277,26 +2673,59 @@ pub fn casual_haft_va_chahar_actions(view: &HaftVaChaharPlayerView) -> Vec<HaftA
     if view.turn != Some(view.seat) {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    // Owner 2026-12-18: even casual/mistake moves never shed
+    // شاه/بی‌بی/آس/سرباز or pass up a capture. Captures: only
+    // near-best value. Trails: only the lowest tier present.
+    let mut captures: Vec<(i32, HaftAction)> = Vec::new();
+    let mut trails: Vec<Card> = Vec::new();
     for card in &view.own_hand {
         let caps = legal_captures(&view.table, *card);
         if caps.is_empty() {
-            out.push(HaftAction::PlayCard {
-                seat: view.seat,
-                card: *card,
-                capture: Vec::new(),
-            });
+            trails.push(*card);
         } else {
             for set in caps {
-                out.push(HaftAction::PlayCard {
-                    seat: view.seat,
-                    card: *card,
-                    capture: set,
-                });
+                let value = haft_capture_value(view, *card, &set);
+                captures.push((
+                    value,
+                    HaftAction::PlayCard {
+                        seat: view.seat,
+                        card: *card,
+                        capture: set,
+                    },
+                ));
             }
         }
     }
-    out
+    if !captures.is_empty() {
+        let best = captures.iter().map(|(v, _)| *v).max().unwrap();
+        return captures
+            .into_iter()
+            .filter(|(v, _)| *v >= best - 15)
+            .map(|(_, a)| a)
+            .collect();
+    }
+    let tier = |c: &Card| match c.rank {
+        Rank::Jack => 4,
+        Rank::Ace => 3,
+        Rank::King | Rank::Queen => 2,
+        _ => {
+            if c.suit == Suit::Clubs {
+                1
+            } else {
+                0
+            }
+        }
+    };
+    let min_tier = trails.iter().map(tier).min().unwrap_or(0);
+    trails
+        .into_iter()
+        .filter(|c| tier(c) == min_tier)
+        .map(|card| HaftAction::PlayCard {
+            seat: view.seat,
+            card,
+            capture: Vec::new(),
+        })
+        .collect()
 }
 
 #[cfg(test)]

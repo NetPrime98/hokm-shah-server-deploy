@@ -165,7 +165,11 @@ pub fn think_delay_ms(index: usize, move_no: u64) -> u64 {
     if h % 17 == 0 {
         delay += 1800 + (h % 2200); // rare long think
     }
-    delay.clamp(450, 6500)
+    // Floor 1.2s (owner 2026-12-18): faster bots moved before
+    // the user could follow what happened, especially right
+    // after the deal while the start text/dealing animation is
+    // still on screen.
+    delay.clamp(1200, 6500)
 }
 
 /// Deterministic per-move roll for mistakes / کری.
@@ -424,7 +428,7 @@ mod tests {
     fn think_delay_varies_and_stays_human() {
         let delays: HashSet<_> = (0..40).map(|m| think_delay_ms(3, m)).collect();
         assert!(delays.len() > 20, "delay must not be metronomic");
-        assert!(delays.iter().all(|d| (450..=6500).contains(d)));
+        assert!(delays.iter().all(|d| (1200..=6500).contains(d)));
     }
 }
 

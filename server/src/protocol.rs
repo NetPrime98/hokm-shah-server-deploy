@@ -110,6 +110,23 @@ impl RoomRules {
         value
     }
 
+    /// Short online defaults (owner 2026-12-16/18): online games
+    /// finish fast — Hokm 3, Shelem 330, Haft 62. Seeded persona
+    /// rooms and any server-created table use these, never the
+    /// long offline defaults (7 / 1165).
+    pub fn online_default(game: GameKind) -> Self {
+        let target = match game {
+            GameKind::Hokm => 3,
+            GameKind::Shelem => 330,
+            GameKind::Haft => 62,
+        };
+        let mut value = Self::parse(game, None)
+            .expect("default rules parse")
+            .to_json();
+        value["match_target_points"] = serde_json::json!(target);
+        Self::parse(game, Some(value)).expect("short online rules parse")
+    }
+
     /// Parses + validates client-supplied rules for `game`.
     /// `None` means the standard defaults (4 players).
     pub fn parse(game: GameKind, value: Option<serde_json::Value>) -> Result<Self, ProtocolError> {
@@ -378,6 +395,13 @@ pub struct SeatInfo {
     pub rating: Option<i64>,
     pub connected: bool,
     pub afk: bool,
+    /// Turn-timer warnings used (0..=3): the client shows three
+    /// lights above the avatar and one goes dark per expired
+    /// 30s turn timer; at 3 the seat passes to a bot and the
+    /// user is a spectator (owner 2026-12-18). Bots carry the
+    /// same lights and keep them lit by playing in time.
+    #[serde(default)]
+    pub warnings: u8,
 }
 
 impl SeatInfo {
@@ -391,6 +415,7 @@ impl SeatInfo {
             rating: None,
             connected: false,
             afk: false,
+            warnings: 0,
         }
     }
     /// A fixed online persona (owner 2026-12-16): stable
@@ -406,9 +431,19 @@ impl SeatInfo {
             rating: Some(crate::personas::rating_now(persona_index, crate::personas::now_unix())),
             connected: true,
             afk: false,
+            warnings: 0,
         }
     }
     pub fn human(seat: u8, display_name: &str, connected: bool, afk: bool) -> Self {
+        Self::human_warnings(seat, display_name, connected, afk, 0)
+    }
+    pub fn human_warnings(
+        seat: u8,
+        display_name: &str,
+        connected: bool,
+        afk: bool,
+        warnings: u8,
+    ) -> Self {
         Self {
             seat,
             kind: "human".into(),
@@ -418,6 +453,7 @@ impl SeatInfo {
             rating: None,
             connected,
             afk,
+            warnings,
         }
     }
 }
@@ -465,6 +501,11 @@ pub enum ServerMsg {
         seats: Vec<SeatInfo>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_deadline_ms: Option<i64>,
+        /// True when the receiving user's turn timer expired and a
+        /// bot took their seat (owner 2026-12-18): spectator only —
+        /// watch or leave, no kri, no moves, no reward.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        spectator: bool,
     },
     Ack {
         seq: u64,
@@ -740,6 +781,36 @@ mod tests {
         // Wrong game's rules shape.
         let shelem = serde_json::to_value(ShelemRuleSet::default()).unwrap();
         assert!(RoomRules::parse(GameKind::Hokm, Some(shelem)).is_err());
+    }
+
+    /// Owner 2026-12-18: the online target the user picks (quick
+    /// match or private room) must survive parsing exactly, in
+    /// all three games — 3 must never become 7.
+    #[test]
+    fn chosen_online_target_is_preserved_all_games() {
+        for (game, targets) in [
+            (GameKind::Hokm, vec![3u32, 5]),
+            (GameKind::Shelem, vec![330, 615]),
+            (GameKind::Haft, vec![62]),
+        ] {
+            for target in targets {
+                for player_count in [2u64, 4] {
+                    let mut value = RoomRules::parse(game, None).unwrap().to_json();
+                    value["match_target_points"] = serde_json::json!(target);
+                    value["player_count"] = serde_json::json!(player_count);
+                    let parsed = RoomRules::parse(game, Some(value)).unwrap();
+                    assert_eq!(parsed.target_points(), target);
+                    assert_eq!(parsed.to_json()["match_target_points"], target);
+                }
+            }
+        }
+        // Server-created online tables default to the short targets.
+        assert_eq!(RoomRules::online_default(GameKind::Hokm).target_points(), 3);
+        assert_eq!(
+            RoomRules::online_default(GameKind::Shelem).target_points(),
+            330
+        );
+        assert_eq!(RoomRules::online_default(GameKind::Haft).target_points(), 62);
     }
 
     #[test]
