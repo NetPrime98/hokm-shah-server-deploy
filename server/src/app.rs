@@ -276,14 +276,8 @@ struct Registry {
     /// kept only so an aborted match can refund each of them.
     /// Entry fees never fund the win prize (fixed system prize).
     entry_paid: HashMap<Uuid, (Vec<Uuid>, i64)>,
-    /// Last lobby advertisement per seeded room (anti-spam).
-    seeded_advertised: HashMap<Uuid, std::time::Instant>,
-    /// Persona lobby activity counter (rotates lines/personas).
+    /// Persona activity counter (rotates seeded tables).
     persona_tick: u64,
-    /// Next persona chat / invite time (unix secs); irregular
-    /// gaps so lobby life never ticks like a clock.
-    persona_next_chat_unix: i64,
-    persona_next_invite_unix: i64,
 }
 
 impl AppState {
@@ -502,11 +496,12 @@ impl AppState {
                 }
             }
         });
-        // Persona lobby life (owner 2026-12-16): half-filled
-        // seeded rooms + occasional natural lobby chat/invites,
-        // only while real users are in the lobby. Personas are
-        // never added to the online registry, so the online
-        // count stays the real human count.
+        // Seeded persona tables (owner 2026-12-16). Personas
+        // never speak or invite on their own in the public lobby
+        // (owner 2026-12-19); they only answer a real user's
+        // message, one or two at a time. They are never added to
+        // the online registry, so the online count stays the real
+        // human count.
         {
             let weak = Arc::downgrade(&state);
             tokio::spawn(async move {
@@ -569,121 +564,31 @@ impl AppState {
         }
     }
 
-    /// One persona-lobby beat; returns seconds until the next.
-    /// Chat and invites run on their own irregular clocks
-    /// (owner 2026-12-16): minutes of silence, then sometimes
-    /// two short messages back to back — never a fixed rhythm,
-    /// and invites are rare so they never feel like ads.
+    /// One seeded-table beat; returns seconds until the next.
+    /// No autonomous persona chat and no persona invites are
+    /// posted here (owner 2026-12-19: «ربات‌ها خودشان پیام ندهند»
+    /// and «ربات‌ها الکی هم دعوت نفرستند»); persona replies are
+    /// sent only from `lobby_chat`, answering a real user.
     async fn persona_lobby_tick(self: &Arc<Self>) -> u64 {
         self.ensure_seeded_rooms();
-        let now = crate::personas::now_unix();
-        let (members, tick, chat_due, invite_due, recent) = {
+        let tick = {
             let mut reg = self.registry.lock().expect("registry lock");
             reg.persona_tick += 1;
-            let tick = reg.persona_tick;
-            if reg.persona_next_chat_unix == 0 {
-                reg.persona_next_chat_unix =
-                    now + 35 + (tick % 50) as i64;
-            }
-            if reg.persona_next_invite_unix == 0 {
-                reg.persona_next_invite_unix =
-                    now + crate::personas::next_invite_wait_secs(tick) as i64;
-            }
-            let chat_due = now >= reg.persona_next_chat_unix;
-            if chat_due {
-                reg.persona_next_chat_unix = now
-                    + crate::personas::next_chat_wait_secs(
-                        tick.wrapping_mul(0x9e3779b97f4a7c15) ^ now as u64,
-                    ) as i64;
-            }
-            let invite_due = now >= reg.persona_next_invite_unix;
-            if invite_due {
-                reg.persona_next_invite_unix = now
-                    + crate::personas::next_invite_wait_secs(
-                        tick.wrapping_mul(0x2545f4914f6cdd1d) ^ now as u64,
-                    ) as i64;
-            }
-            let recent: Vec<String> = reg
-                .lobby_history
-                .iter()
-                .filter_map(|item| match item {
-                    LobbyHistoryItem::Chat { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-                .collect();
-            (reg.lobby_members.len(), tick, chat_due, invite_due, recent)
+            reg.persona_tick
         };
-        if members == 0 {
-            return 40;
-        }
-        if chat_due {
-            let present = crate::personas::online_personas(now);
-            if !present.is_empty() {
-                // Weighted by talkativeness: quiet personas
-                // rarely speak, friend-seekers speak most.
-                let seed = tick.wrapping_mul(0x9e3779b97f4a7c15) ^ now as u64;
-                let total: u64 = present
-                    .iter()
-                    .map(|&i| crate::personas::chat_weight(i))
-                    .sum();
-                let mut roll = seed % total.max(1);
-                let mut idx = present[0];
-                for &i in &present {
-                    let w = crate::personas::chat_weight(i);
-                    if roll < w {
-                        idx = i;
-                        break;
-                    }
-                    roll -= w;
-                }
-                // Never repeat a line still in recent history.
-                let mut line = crate::personas::pick_chat_line(idx, seed);
-                for attempt in 1..16u64 {
-                    if !recent.iter().any(|t| t == line) {
-                        break;
-                    }
-                    line = crate::personas::pick_chat_line(
-                        idx,
-                        seed.wrapping_add(attempt.wrapping_mul(0x2545f491)),
-                    );
-                }
-                self.post_persona_chat(idx, line);
-                // Sometimes a second persona chimes in shortly
-                // after, like a real chat burst.
-                if seed % 100 < 18 && present.len() > 1 {
-                    let other = present
-                        [(seed as usize / 7 + 1) % present.len()];
-                    if other != idx {
-                        let reaction =
-                            crate::personas::pick_reaction(seed ^ 0xbeef);
-                        let state = self.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(
-                                6 + seed % 11,
-                            ))
-                            .await;
-                            state.post_persona_chat(other, reaction);
-                        });
-                    }
-                }
-            }
-        }
-        if invite_due {
-            self.advertise_seeded_room();
-        }
         // Bot-vs-bot (owner 2026-12-16): seeded tables play
         // among themselves so games in progress look alive.
         // Light and bounded: at most the 3 seeded tables, no
         // شاهی/rating moves (no human seats), and a joining
-        // human replaces a persona mid-game.
+        // human replaces a persona mid-game. Nothing about
+        // these tables is advertised in the public lobby.
         let to_start: Vec<Uuid> = {
             let reg = self.registry.lock().expect("registry lock");
             reg.rooms
                 .iter()
-                .filter(|(id, r)| {
+                .filter(|(_, r)| {
                     r.seeded
                         && r.status == RoomStatus::Waiting
-                        && reg.seeded_advertised.contains_key(id)
                         && !r.seats
                             .iter()
                             .any(|o| matches!(o, Occupant::Human { .. }))
@@ -719,7 +624,6 @@ impl AppState {
                     reg.code_to_room.remove(&code);
                 }
             }
-            reg.seeded_advertised.remove(&room_id);
         }
         for (game, persona_count, level) in specs {
             let exists = reg
@@ -780,98 +684,6 @@ impl AppState {
                     departed: Vec::new(),
                 },
             );
-        }
-    }
-
-    /// Posts one seeded-room invite card to the lobby (each
-    /// room at most once per 3 minutes: anti-spam).
-    fn advertise_seeded_room(&self) {
-        let now = std::time::Instant::now();
-        let advertised = {
-            let mut reg = self.registry.lock().expect("registry lock");
-            let candidate = reg
-                .rooms
-                .iter()
-                .filter(|(id, r)| {
-                    r.seeded
-                        && r.status != RoomStatus::Finished
-                        && r.seats
-                            .iter()
-                            .any(|o| matches!(o, Occupant::Empty | Occupant::Bot(_)))
-                        && reg
-                            .seeded_advertised
-                            .get(id)
-                            .is_none_or(|t| now.duration_since(*t).as_secs() >= 180)
-                })
-                .map(|(id, r)| {
-                    let host_idx = r
-                        .seats
-                        .iter()
-                        .find_map(|o| match o {
-                            Occupant::Bot(idx) => Some(*idx),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    (
-                        *id,
-                        host_idx,
-                        r.code.clone(),
-                        r.rules.game(),
-                        r.rules.player_count(),
-                        r.rules.target_points(),
-                        r.rules.stake_entry(),
-                    )
-                })
-                .next();
-            let Some((room_id, host_idx, Some(code), game, player_count, target, stake)) =
-                candidate
-            else {
-                return;
-            };
-            reg.seeded_advertised.insert(room_id, now);
-            let persona = crate::personas::persona(host_idx);
-            let from = PublicUser {
-                user_id: crate::personas::persona_user_id(host_idx),
-                display_name: persona.username.to_string(),
-                online: true,
-            };
-            reg.lobby_next_id += 1;
-            let id = reg.lobby_next_id;
-            Self::push_lobby_history(
-                &mut reg,
-                LobbyHistoryItem::Invite {
-                    id,
-                    from: from.clone(),
-                    code: code.clone(),
-                    game,
-                    player_count,
-                    table_theme: None,
-                    target_points: target,
-                    stake_entry: stake,
-                },
-            );
-            let targets = reg
-                .lobby_members
-                .iter()
-                .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
-                .collect::<Vec<_>>();
-            (id, from, code, game, player_count, target, stake, targets)
-        };
-        let (id, from, code, game, player_count, target, stake, targets) = advertised;
-        let wire = ServerMsg::LobbyInvite {
-            id,
-            from,
-            code,
-            game,
-            player_count,
-            table_theme: None,
-            target_points: target,
-            stake_entry: stake,
-            stake_prize: stake * 2,
-        }
-        .to_wire();
-        for tx in targets {
-            let _ = tx.try_send(wire.clone());
         }
     }
 
@@ -2873,54 +2685,42 @@ impl AppState {
         for tx in targets {
             let _ = tx.try_send(wire.clone());
         }
-        // A present persona sometimes answers the real user,
-        // short and on-topic, a few seconds later (owner
-        // 2026-12-16). Not every message, never instantly.
+        // Personas answer only a real user's message (owner
+        // 2026-12-19): never on their own, never an invite, and
+        // only one or two of them, spaced naturally — never all
+        // together. The first answers after a few seconds; a
+        // second sometimes follows later with a short reaction.
         let present = crate::personas::online_personas(crate::personas::now_unix());
-        if !present.is_empty() && (id.wrapping_mul(2654435761) % 100) < 38 {
-            let idx = present[(id as usize * 3 + 1) % present.len()];
+        if !present.is_empty() {
+            let first = present[(id as usize * 3 + 1) % present.len()];
             let reply = crate::personas::reply_for(&text, id).to_string();
             let state = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(5 + (id.wrapping_mul(97) % 14))).await;
-                if let Some(text) = crate::chat::sanitize_chat(&reply) {
-                    let persona = crate::personas::persona(idx);
-                    let persona_id = crate::personas::persona_user_id(idx);
-                    let (rid, targets) = {
-                        let mut reg = state.registry.lock().expect("registry lock");
-                        if reg.lobby_members.is_empty() {
-                            return;
-                        }
-                        reg.lobby_next_id += 1;
-                        let rid = reg.lobby_next_id;
-                        Self::push_lobby_history(
-                            &mut reg,
-                            LobbyHistoryItem::Chat {
-                                id: rid,
-                                user_id: persona_id,
-                                display_name: persona.username.to_string(),
-                                text: text.clone(),
-                            },
-                        );
-                        let targets = reg
-                            .lobby_members
-                            .iter()
-                            .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
-                            .collect::<Vec<_>>();
-                        (rid, targets)
-                    };
-                    let wire = ServerMsg::LobbyChat {
-                        id: rid,
-                        user_id: persona_id,
-                        display_name: persona.username.to_string(),
-                        text,
-                    }
-                    .to_wire();
-                    for tx in targets {
-                        let _ = tx.try_send(wire.clone());
-                    }
-                }
+                tokio::time::sleep(Duration::from_secs(
+                    4 + (id.wrapping_mul(97) % 7),
+                ))
+                .await;
+                state.post_persona_chat(first, &reply);
             });
+            if present.len() > 1 && (id.wrapping_mul(2654435761) % 100) < 35 {
+                let mut second =
+                    present[(id as usize * 5 + 2) % present.len()];
+                if second == first {
+                    second = present[(id as usize * 5 + 3) % present.len()];
+                }
+                if second != first {
+                    let reaction =
+                        crate::personas::pick_reaction(id ^ 0xbeef).to_string();
+                    let state = self.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(
+                            13 + (id.wrapping_mul(57) % 10),
+                        ))
+                        .await;
+                        state.post_persona_chat(second, &reaction);
+                    });
+                }
+            }
         }
         Ok(())
     }
