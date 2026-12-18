@@ -32,14 +32,18 @@ th,td{padding:8px;border-bottom:1px solid #1f6a7a;text-align:right;font-size:13p
 let T=sessionStorage.getItem('admin_token')||'';
 const fa=n=>Number(n||0).toLocaleString('fa-IR');
 const dt=t=>t?new Date(t*1000).toLocaleDateString('fa-IR'):'—';
-async function api(path,opt={}){opt.headers={...(opt.headers||{}),'x-admin-token':T,'content-type':'application/json'};
+async function api(path,opt={}){opt.headers={...(opt.headers||{}),'x-admin-token':encodeURIComponent(T),'content-type':'application/json'};
  const r=await fetch(path,opt); if(!r.ok) throw new Error(r.status); return r.json();}
 async function enter(){T=document.getElementById('token').value.trim();
  try{await api('/admin/api/stats');sessionStorage.setItem('admin_token',T);show();}
- catch(e){document.getElementById('err').textContent='رمز درست نیست.';}}
+ catch(e){document.getElementById('err').textContent=
+  e.message==='401'?'رمز درست نیست.':'سرور جواب نداد؛ چند لحظه دیگر دوباره بزن.';}}
 function show(){document.getElementById('login').style.display='none';
  document.getElementById('panel').style.display='block';load();}
-async function load(){const s=await api('/admin/api/stats');
+async function load(){let s;try{s=await api('/admin/api/stats');}
+ catch(e){sessionStorage.removeItem('admin_token');T='';
+  document.getElementById('panel').style.display='none';
+  document.getElementById('login').style.display='block';return;}
  const items=[['نصب فعال (۳۰ روز)',s.active_30d],['فعال ۷ روز',s.active_7d],
  ['کل نصب‌ها',s.device_installs],['کل کاربران',s.total_users],
  ['کاربر ثبت‌نام‌شده',s.registered_users],['کاربر امروز',s.new_today],

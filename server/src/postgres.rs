@@ -830,7 +830,7 @@ impl AdminRepository for PostgresRepo {
              (SELECT COUNT(*) FROM matches WHERE game='hokm') AS matches_hokm, \
              (SELECT COUNT(*) FROM matches WHERE game='shelem') AS matches_shelem, \
              (SELECT COUNT(*) FROM matches WHERE game='haft') AS matches_haft, \
-             (SELECT COALESCE(SUM(balance_shahi),0) FROM wallets) AS total_shahi, \
+             (SELECT COALESCE(SUM(balance_shahi),0)::bigint FROM wallets) AS total_shahi, \
              (SELECT COUNT(*) FROM reports) AS reports",
         )
         .bind(now - 7 * 86_400).bind(now - 30 * 86_400).bind(day)

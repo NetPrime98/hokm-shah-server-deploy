@@ -938,14 +938,56 @@ pub fn build_app(state: Arc<AppState>) -> Router {
 
 
 // ---- Admin panel (owner 2026-12-18) ----
+/// The owner types the token by hand in two places (hosting console
+/// env var, then the panel login), often on a phone keyboard. Make
+/// the comparison forgiving of the differences that typing creates:
+/// surrounding whitespace, zero-width characters, and Persian/Arabic
+/// digits vs ASCII digits. The panel page percent-encodes the token
+/// so a non-ASCII (e.g. Persian) token survives the HTTP header.
+fn normalize_admin_token(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter_map(|c| match c {
+            '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' => None,
+            '۰'..='۹' => char::from_digit(c as u32 - '۰' as u32, 10),
+            '٠'..='٩' => char::from_digit(c as u32 - '٠' as u32, 10),
+            _ => Some(c),
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn admin_authorized(state: &AppState, headers: &HeaderMap)
     -> Result<Arc<dyn AdminRepository>, Response> {
     let (Some(token), Some(repo)) = (state.config.admin_token.as_deref(), state.admin_repo())
     else {
         return Err((StatusCode::NOT_FOUND, "not found").into_response());
     };
-    let given = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let ok = given.len() == token.len()
+    let given_raw = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let given = normalize_admin_token(&percent_decode(given_raw));
+    let token = normalize_admin_token(token);
+    let ok = !token.is_empty()
+        && given.len() == token.len()
         && given.bytes().zip(token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
     if ok { Ok(repo) } else { Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response()) }
 }
@@ -4345,5 +4387,16 @@ mod tests {
         assert_eq!(normalize_room_code("AB3K9"), "AB3K9");
         // Ambiguous chars (0/O/1/I/L) are dropped, never mapped.
         assert_eq!(normalize_room_code("AB0K9Q"), "ABK9Q");
+    }
+
+    #[test]
+    fn admin_token_normalization_forgives_phone_typing() {
+        assert_eq!(normalize_admin_token("  abc123 \n"), "abc123");
+        assert_eq!(normalize_admin_token("abc۱۲۳"), "abc123");
+        assert_eq!(normalize_admin_token("abc١٢٣"), "abc123");
+        assert_eq!(normalize_admin_token("ab\u{200c}c"), "abc");
+        // Panel page percent-encodes so Persian tokens fit a header.
+        assert_eq!(percent_decode("%D8%B1%D9%85%D8%B2"), "رمز");
+        assert_eq!(percent_decode("plain-token_1"), "plain-token_1");
     }
 }
