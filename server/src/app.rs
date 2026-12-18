@@ -71,6 +71,26 @@ fn fa_digits(n: i64) -> String {
         .collect()
 }
 
+/// Table themes a lobby invite may carry (زمین بازی). "wooden"
+/// is the only table the app ships since 2026-12-17; the older
+/// ids stay accepted so older app builds can still invite (the
+/// app falls back to the wooden table for them).
+fn valid_invite_table_theme(
+    table_theme: Option<String>,
+) -> Result<Option<String>, ProtocolError> {
+    match table_theme.as_deref() {
+        None => Ok(None),
+        Some(
+            t @ ("wooden" | "green" | "burgundy" | "safavid" | "palace" | "garden"
+            | "kilim"),
+        ) => Ok(Some(t.to_string())),
+        Some(_) => Err(ProtocolError::new(
+            "invalid_settings",
+            "زمین بازی معتبر نیست",
+        )),
+    }
+}
+
 /// Shared application state.
 pub struct AppState {
     pub config: ServerConfig,
@@ -2909,18 +2929,7 @@ impl AppState {
     ) -> Result<(), ProtocolError> {
         self.require_username(user_id).await?;
         // Only the shipped table themes may ride an invite.
-        let table_theme = match table_theme.as_deref() {
-            None => None,
-            Some(t @ ("green" | "burgundy" | "safavid" | "palace" | "garden" | "kilim")) => {
-                Some(t.to_string())
-            }
-            Some(_) => {
-                return Err(ProtocolError::new(
-                    "invalid_settings",
-                    "زمین بازی معتبر نیست",
-                ))
-            }
-        };
+        let table_theme = valid_invite_table_theme(table_theme)?;
         if let Some(wait) = self.lobby_invite_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
                 "rate_limited",
@@ -4368,6 +4377,27 @@ mod tests {
             );
         }
         assert_eq!(fa_digits(500), "۵۰۰");
+    }
+
+    /// Owner 2026-12-18: inviting from the public lobby failed
+    /// with «زمین بازی معتبر نیست» — the app sends the wooden
+    /// table (the only table since 2026-12-17) and the server
+    /// whitelist still held only the deleted table themes.
+    #[test]
+    fn invite_accepts_the_wooden_table() {
+        assert_eq!(
+            valid_invite_table_theme(Some("wooden".into())).unwrap(),
+            Some("wooden".to_string())
+        );
+        assert_eq!(valid_invite_table_theme(None).unwrap(), None);
+        // Older builds may still send a deleted theme id.
+        assert!(valid_invite_table_theme(Some("kilim".into())).is_ok());
+        assert_eq!(
+            valid_invite_table_theme(Some("bogus".into()))
+                .unwrap_err()
+                .code,
+            "invalid_settings"
+        );
     }
 
     #[test]

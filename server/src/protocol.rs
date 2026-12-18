@@ -110,16 +110,25 @@ impl RoomRules {
         value
     }
 
+    /// The only match targets an online room may use (owner
+    /// 2026-12-16/18): online games finish fast in all three
+    /// games — quick match, private rooms and public-lobby
+    /// invites alike. Long targets (Hokm 7/10/15, Shelem 1165,
+    /// Haft 104) stay offline/nearby only and are rejected here.
+    pub fn online_targets(game: GameKind) -> &'static [u32] {
+        match game {
+            GameKind::Hokm => &[3, 5],
+            GameKind::Shelem => &[330, 615],
+            GameKind::Haft => &[62],
+        }
+    }
+
     /// Short online defaults (owner 2026-12-16/18): online games
     /// finish fast — Hokm 3, Shelem 330, Haft 62. Seeded persona
     /// rooms and any server-created table use these, never the
     /// long offline defaults (7 / 1165).
     pub fn online_default(game: GameKind) -> Self {
-        let target = match game {
-            GameKind::Hokm => 3,
-            GameKind::Shelem => 330,
-            GameKind::Haft => 62,
-        };
+        let target = Self::online_targets(game)[0];
         let mut value = Self::parse(game, None)
             .expect("default rules parse")
             .to_json();
@@ -127,8 +136,9 @@ impl RoomRules {
         Self::parse(game, Some(value)).expect("short online rules parse")
     }
 
-    /// Parses + validates client-supplied rules for `game`.
-    /// `None` means the standard defaults (4 players).
+    /// Parses + validates client-supplied online rules for
+    /// `game`. `None` means the short online defaults (4 players,
+    /// Hokm 3 / Shelem 330 / Haft 62).
     pub fn parse(game: GameKind, value: Option<serde_json::Value>) -> Result<Self, ProtocolError> {
         let invalid = || ProtocolError::new("invalid_rules", "قوانین بازی معتبر نیست");
         // player_count: 2|4, default 4. Read it before handing the JSON
@@ -149,6 +159,54 @@ impl RoomRules {
                 Some(e) if STAKE_TIERS.contains(&e) => e,
                 _ => return Err(invalid()),
             },
+        };
+        // Online target: only the short targets, in every online
+        // path (quick match, private room, lobby invite). A
+        // missing target means the short default, never the long
+        // offline default; a long target is rejected, not
+        // silently shortened.
+        let value = {
+            // No rules at all: engine defaults, but with the
+            // short online target replacing the long offline one
+            // baked into those defaults (7 / 1165).
+            let (mut value, from_default) = match value {
+                Some(v) => (v, false),
+                None => (
+                    match game {
+                        GameKind::Hokm => serde_json::to_value(HokmRuleSet::default()),
+                        GameKind::Shelem => serde_json::to_value(ShelemRuleSet::default()),
+                        GameKind::Haft => serde_json::to_value(HaftVaChaharRuleSet::default()),
+                    }
+                    .map_err(|_| invalid())?,
+                    true,
+                ),
+            };
+            let obj = value.as_object_mut().ok_or_else(invalid)?;
+            match obj.get("match_target_points") {
+                None => {
+                    obj.insert(
+                        "match_target_points".into(),
+                        serde_json::json!(Self::online_targets(game)[0]),
+                    );
+                }
+                Some(_) if from_default => {
+                    obj.insert(
+                        "match_target_points".into(),
+                        serde_json::json!(Self::online_targets(game)[0]),
+                    );
+                }
+                Some(t) => {
+                    let ok = t
+                        .as_u64()
+                        .filter(|t| *t <= u32::MAX as u64)
+                        .map(|t| Self::online_targets(game).contains(&(t as u32)))
+                        .unwrap_or(false);
+                    if !ok {
+                        return Err(invalid());
+                    }
+                }
+            }
+            Some(value)
         };
         let kind = match game {
             GameKind::Hokm => {
@@ -811,6 +869,38 @@ mod tests {
             330
         );
         assert_eq!(RoomRules::online_default(GameKind::Haft).target_points(), 62);
+    }
+
+    /// Owner 2026-12-18: a public-lobby invite offered the long
+    /// offline targets. Online parsing must reject them in all
+    /// three games (invite, private room and quick match share
+    /// this path) and default a missing target to the short one.
+    #[test]
+    fn long_online_targets_are_rejected_all_games() {
+        for (game, long_targets, short_default) in [
+            (GameKind::Hokm, vec![7u32, 10, 15], 3u32),
+            (GameKind::Shelem, vec![1165], 330),
+            (GameKind::Haft, vec![31, 104], 62),
+        ] {
+            // No rules at all: short default, never 7 / 1165.
+            assert_eq!(
+                RoomRules::parse(game, None).unwrap().target_points(),
+                short_default
+            );
+            for target in long_targets {
+                for player_count in [2u64, 4] {
+                    let mut value =
+                        RoomRules::parse(game, None).unwrap().to_json();
+                    value["match_target_points"] = serde_json::json!(target);
+                    value["player_count"] = serde_json::json!(player_count);
+                    assert_eq!(
+                        RoomRules::parse(game, Some(value)).unwrap_err().code,
+                        "invalid_rules",
+                        "{game:?} target {target} must be rejected online"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
