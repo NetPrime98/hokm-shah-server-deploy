@@ -2426,18 +2426,36 @@ impl AppState {
             Waiting(Uuid),
             None,
         }
-        let attach = {
+        let queue_state = {
             let mut reg = self.registry.lock().expect("registry lock");
-            // Refresh queue socket if queued.
-            if let Some(key) = reg.queued_users.get(&user_id).copied() {
-                if let Some(queue) = reg.queues.get_mut(&key) {
-                    for entry in queue.iter_mut() {
-                        if entry.user_id == user_id {
-                            entry.tx = tx.clone();
-                        }
+            // Refresh queue socket if queued, and resend the
+            // queue state: a reconnected waiting-room client
+            // otherwise sits with no queue/room frame while the
+            // bot-fill timer runs (owner 2026-12-18).
+            reg.queued_users.get(&user_id).copied().and_then(|key| {
+                let queue = reg.queues.get_mut(&key)?;
+                let level = queue
+                    .iter()
+                    .find(|e| e.user_id == user_id)
+                    .map(|e| e.level)?;
+                for entry in queue.iter_mut() {
+                    if entry.user_id == user_id {
+                        entry.tx = tx.clone();
                     }
                 }
-            }
+                let waiting = queue.iter().filter(|e| e.level == level).count();
+                Some(ServerMsg::QueueState {
+                    game: key.0,
+                    waiting,
+                    player_count: key.1,
+                })
+            })
+        };
+        if let Some(msg) = queue_state {
+            let _ = tx.try_send(msg.to_wire());
+        }
+        let attach = {
+            let mut reg = self.registry.lock().expect("registry lock");
             match reg.user_seat.get(&user_id).copied() {
                 Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
                     Some(room) if room.status == RoomStatus::Playing => {
@@ -2612,7 +2630,7 @@ impl AppState {
             ClientMsg::LeaveRoom => self.leave_room(user_id).await,
             ClientMsg::Presence { away } => self.presence(user_id, away).await,
             ClientMsg::Action { seq, action } => self.forward_action(user_id, seq, action).await,
-            ClientMsg::Resync => self.resync(user_id).await,
+            ClientMsg::Resync => self.resync(user_id, tx).await,
             ClientMsg::Chat { text } => self.chat(user_id, display_name, "text", text, None).await,
             ClientMsg::QuickChat { phrase_id } => match crate::chat::quick_phrase(&phrase_id) {
                 Some(text) => {
@@ -3896,20 +3914,62 @@ impl AppState {
         Ok(())
     }
 
-    async fn resync(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+    async fn resync(
+        &self,
+        user_id: Uuid,
+        tx: &mpsc::Sender<String>,
+    ) -> Result<(), ProtocolError> {
+        // Queued (quick-match waiting room): resend queue state.
+        // Waiting room: rebroadcast room state. Playing: table
+        // resync. A reconnect must always answer with the frame
+        // the waiting screen needs (owner 2026-12-18).
+        enum Target {
+            Queue(ServerMsg),
+            Waiting(Uuid),
+            Playing(mpsc::Sender<TableCmd>, u8),
+            None,
+        }
         let target = {
             let reg = self.registry.lock().expect("registry lock");
-            reg.user_seat
-                .get(&user_id)
-                .copied()
-                .and_then(|(room_id, seat)| {
-                    reg.rooms
-                        .get(&room_id)
-                        .and_then(|room| room.table_tx.clone().map(|tx| (tx, seat)))
-                })
+            if let Some(key) = reg.queued_users.get(&user_id).copied() {
+                match reg.queues.get(&key).and_then(|queue| {
+                    queue
+                        .iter()
+                        .find(|e| e.user_id == user_id)
+                        .map(|e| (e.level, queue))
+                }) {
+                    Some((level, queue)) => Target::Queue(ServerMsg::QueueState {
+                        game: key.0,
+                        waiting: queue.iter().filter(|e| e.level == level).count(),
+                        player_count: key.1,
+                    }),
+                    None => Target::None,
+                }
+            } else {
+                match reg.user_seat.get(&user_id).copied() {
+                    Some((room_id, seat)) => match reg.rooms.get(&room_id) {
+                        Some(room) if room.status == RoomStatus::Playing => {
+                            match room.table_tx.clone() {
+                                Some(table_tx) => Target::Playing(table_tx, seat),
+                                None => Target::None,
+                            }
+                        }
+                        Some(_) => Target::Waiting(room_id),
+                        None => Target::None,
+                    },
+                    None => Target::None,
+                }
+            }
         };
-        if let Some((table_tx, seat)) = target {
-            let _ = table_tx.send(TableCmd::Resync { seat }).await;
+        match target {
+            Target::Queue(msg) => {
+                let _ = tx.try_send(msg.to_wire());
+            }
+            Target::Waiting(room_id) => self.broadcast_room_state(room_id),
+            Target::Playing(table_tx, seat) => {
+                let _ = table_tx.send(TableCmd::Resync { seat }).await;
+            }
+            Target::None => {}
         }
         Ok(())
     }
