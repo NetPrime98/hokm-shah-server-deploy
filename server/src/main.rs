@@ -10,8 +10,8 @@
 //! Both servers must share the same `JWT_SECRET`.
 
 use hokm_server::repo::{
-    InMemoryPresence, InMemoryRepo, MatchRepository, ModerationRepository, PresenceStore,
-    RatingRepository, UserRepository, WalletRepository,
+    AdminRepository, InMemoryPresence, InMemoryRepo, MatchRepository, ModerationRepository,
+    PresenceStore, RatingRepository, UserRepository, WalletRepository,
 };
 use hokm_server::sync::RemoteAccountRepo;
 use hokm_server::{build_app, AppState, ServerConfig};
@@ -33,18 +33,20 @@ async fn main() {
 
     // Local stores: matches/moderation always local; users/wallet/
     // rating local too unless this server forwards to a primary.
-    let (local_users, matches, moderation, local_wallets, local_ratings): (
+    let (local_users, matches, moderation, local_wallets, local_ratings, local_admin): (
         Arc<dyn UserRepository>,
         Arc<dyn MatchRepository>,
         Arc<dyn ModerationRepository>,
         Arc<dyn WalletRepository>,
         Arc<dyn RatingRepository>,
+        Arc<dyn AdminRepository>,
     ) = match std::env::var("DATABASE_URL") {
         Ok(url) => connect_postgres(&url).await,
         Err(_) => {
             tracing::warn!("DATABASE_URL not set; using in-memory store (dev only)");
             let repo = Arc::new(InMemoryRepo::new());
             (
+                repo.clone(),
                 repo.clone(),
                 repo.clone(),
                 repo.clone(),
@@ -88,6 +90,11 @@ async fn main() {
         wallets,
         ratings,
     );
+    // Admin panel only where account data lives (primary server).
+    if config.primary_server_url.is_none() && config.admin_token.is_some() {
+        state.enable_admin(local_admin);
+        tracing::info!("admin panel enabled at /admin");
+    }
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr)
         .await
@@ -110,6 +117,7 @@ async fn connect_postgres(
     Arc<dyn ModerationRepository>,
     Arc<dyn WalletRepository>,
     Arc<dyn RatingRepository>,
+    Arc<dyn AdminRepository>,
 ) {
     let repo = hokm_server::postgres::PostgresRepo::connect(url)
         .await
@@ -117,6 +125,7 @@ async fn connect_postgres(
     repo.run_migrations().await.expect("run migrations");
     let repo = Arc::new(repo);
     (
+        repo.clone(),
         repo.clone(),
         repo.clone(),
         repo.clone(),
@@ -134,6 +143,7 @@ async fn connect_postgres(
     Arc<dyn ModerationRepository>,
     Arc<dyn WalletRepository>,
     Arc<dyn RatingRepository>,
+    Arc<dyn AdminRepository>,
 ) {
     panic!("DATABASE_URL set but server built without --features postgres");
 }

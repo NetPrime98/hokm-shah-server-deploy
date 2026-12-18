@@ -13,8 +13,8 @@ use crate::protocol::{
 };
 use crate::ratelimit::RateLimiter;
 use crate::repo::{
-    InMemoryRepo, MatchRepository, ModerationRepository, PresenceStore, RatingRepository,
-    ReportRecord, UserRepository, WalletRepository,
+    AdminRepository, InMemoryRepo, MatchRepository, ModerationRepository, PresenceStore,
+    RatingRepository, ReportRecord, UserRepository, WalletRepository,
 };
 use crate::table::{spawn_table, ActorEvent, SeatAssignment, TableCmd, TableSpawn};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -96,6 +96,8 @@ pub struct AppState {
     /// chat for 30s (owner 2026-12-15).
     lobby_invite_limiter: RateLimiter,
     supervisor_tx: mpsc::Sender<ActorEvent>,
+    /// Admin panel store; set only on the primary server.
+    admin: Mutex<Option<Arc<dyn AdminRepository>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,14 @@ impl AppState {
         )
     }
 
+    /// Enables the /admin panel data store (primary server only).
+    pub fn enable_admin(&self, repo: Arc<dyn AdminRepository>) {
+        *self.admin.lock().expect("admin lock") = Some(repo);
+    }
+    fn admin_repo(&self) -> Option<Arc<dyn AdminRepository>> {
+        self.admin.lock().expect("admin lock").clone()
+    }
+
     /// Full constructor: `wallets`/`ratings` are the account-data
     /// stores — local Postgres on the primary server, or
     /// `sync::RemoteAccountRepo` forwarding to the primary on the
@@ -321,6 +331,7 @@ impl AppState {
             presence,
             registry: Mutex::new(Registry::default()),
             supervisor_tx,
+            admin: Mutex::new(None),
         });
         // Supervisor: persist finished matches, free their seats.
         let weak = Arc::downgrade(&state);
@@ -889,6 +900,13 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/wallet/referral", get(referral_info).post(referral_claim))
         .route("/wallet/rewarded-ad", post(rewarded_ad))
         .route("/ws", get(ws_upgrade))
+        // Admin panel (owner 2026-12-18): page + JSON API, guarded
+        // by ADMIN_TOKEN; 404 when the token or store is absent.
+        .route("/admin", get(admin_page))
+        .route("/admin/api/stats", get(admin_stats))
+        .route("/admin/api/users", get(admin_users))
+        .route("/admin/api/users/{id}/shahi", post(admin_shahi))
+        .route("/admin/api/users/{id}/ban", post(admin_ban))
         // Two-server account sync (docs/two-server-sync.md): the
         // secondary server forwards account data here. Every
         // handler requires the shared SYNC_SECRET; when it is not
@@ -916,6 +934,87 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/rating/leaderboard", get(internal_rating_leaderboard))
         .route("/internal/rating/{id}", get(internal_rating))
         .with_state(state)
+}
+
+
+// ---- Admin panel (owner 2026-12-18) ----
+fn admin_authorized(state: &AppState, headers: &HeaderMap)
+    -> Result<Arc<dyn AdminRepository>, Response> {
+    let (Some(token), Some(repo)) = (state.config.admin_token.as_deref(), state.admin_repo())
+    else {
+        return Err((StatusCode::NOT_FOUND, "not found").into_response());
+    };
+    let given = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let ok = given.len() == token.len()
+        && given.bytes().zip(token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if ok { Ok(repo) } else { Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response()) }
+}
+
+async fn admin_page(State(state): State<Arc<AppState>>) -> Response {
+    if state.config.admin_token.is_none() || state.admin_repo().is_none() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    axum::response::Html(include_str!("admin.html")).into_response()
+}
+
+async fn admin_stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_stats(crate::repo::now_unix()).await {
+        Ok(stats) => {
+            let online_now = state.registry.lock().expect("registry lock").online.len();
+            let mut value = serde_json::to_value(stats).unwrap_or_default();
+            value["online_now"] = serde_json::json!(online_now);
+            Json(value).into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "stats failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminUsersQuery { q: Option<String>, limit: Option<i64>, offset: Option<i64> }
+
+async fn admin_users(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Query(query): Query<AdminUsersQuery>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_list_users(query.q.as_deref().unwrap_or(""),
+        query.limit.unwrap_or(100), query.offset.unwrap_or(0)).await {
+        Ok(users) => Json(serde_json::json!({ "users": users })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "users failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminShahiRequest { delta: i64 }
+
+async fn admin_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(id): Path<Uuid>, Json(req): Json<AdminShahiRequest>) -> Response {
+    if let Err(r) = admin_authorized(&state, &headers) { return r; }
+    if req.delta == 0 || req.delta.abs() > 1_000_000 {
+        return (StatusCode::BAD_REQUEST, "bad delta").into_response();
+    }
+    let reference = format!("admin-{}", crate::repo::now_unix());
+    let result = if req.delta > 0 {
+        state.wallets.credit(id, req.delta, "admin_grant", Some(&reference)).await
+    } else {
+        state.wallets.debit(id, -req.delta, "admin_grant", Some(&reference)).await
+    };
+    match result {
+        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Err(_) => (StatusCode::BAD_REQUEST, "wallet failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminBanRequest { banned: bool }
+
+async fn admin_ban(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(id): Path<Uuid>, Json(req): Json<AdminBanRequest>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_set_banned(id, req.banned).await {
+        Ok(true) => Json(serde_json::json!({ "banned": req.banned })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown user").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ban failed").into_response(),
+    }
 }
 
 /// جدول جایگاه: top online players by شمار بازیکن.
@@ -1505,7 +1604,11 @@ async fn guest_login(
         None => state.guest_auth.login(&name).await,
     };
     match login {
-        Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
+        Ok(user) => {
+            if let Some(admin) = state.admin_repo() {
+                let _ = admin.admin_touch_last_seen(user.id, crate::repo::now_unix()).await;
+            }
+            match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
             Ok(token) => Json(serde_json::json!({
                 "user_id": user.id,
                 "display_name": user.display_name,
@@ -1519,7 +1622,8 @@ async fn guest_login(
                 tracing::error!(%err, "jwt issue failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
             }
-        },
+            }
+        }
         Err(err) => {
             tracing::error!(%err, "guest login failed");
             (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
@@ -2159,6 +2263,12 @@ async fn ws_upgrade(
     match state.users.get_user(claims.sub).await {
         Ok(Some(_)) => {}
         _ => return (StatusCode::UNAUTHORIZED, "unknown user").into_response(),
+    }
+    if let Some(admin) = state.admin_repo() {
+        if admin.admin_is_banned(claims.sub).await.unwrap_or(false) {
+            return (StatusCode::FORBIDDEN, "banned").into_response();
+        }
+        let _ = admin.admin_touch_last_seen(claims.sub, crate::repo::now_unix()).await;
     }
     let ip = addr.ip().to_string();
     ws.on_upgrade(move |socket| handle_socket(state, socket, claims.sub, claims.name, ip))

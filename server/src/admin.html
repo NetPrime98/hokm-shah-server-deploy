@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مدیریت حکم شاه</title>
+<style>
+body{font-family:Tahoma,system-ui,sans-serif;background:#0b2e35;color:#f5ecd7;margin:0;padding:16px}
+h1{color:#e8c15a;font-size:22px} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.card{background:#11424d;border:1px solid #1f6a7a;border-radius:12px;padding:14px}
+.card b{font-size:26px;color:#fff;display:block}.card span{color:#bcd8dd;font-size:13px}
+input,button{padding:9px;border-radius:8px;border:1px solid #1f6a7a;font-family:inherit}
+button{background:#e8c15a;color:#123;font-weight:bold;cursor:pointer}
+table{width:100%;border-collapse:collapse;margin-top:12px;background:#11424d}
+th,td{padding:8px;border-bottom:1px solid #1f6a7a;text-align:right;font-size:13px}
+.ban{background:#c0392b;color:#fff}.ok{background:#2e8b57;color:#fff}
+#login{max-width:360px;margin:60px auto}.muted{color:#9fc3ca;font-size:12px}
+</style></head><body>
+<div id="login" class="card"><h1>مدیریت حکم شاه 👑</h1>
+<p class="muted">رمز مدیریت را وارد کن.</p>
+<input id="token" type="password" placeholder="رمز مدیریت" style="width:92%">
+<p><button onclick="enter()">ورود</button></p><p id="err" style="color:#ff9c9c"></p></div>
+<div id="panel" style="display:none">
+<h1>مدیریت حکم شاه 👑 <button onclick="load()" style="float:left">تازه‌سازی</button></h1>
+<div class="grid" id="stats"></div>
+<p class="muted">نصب فعال = دستگاه‌هایی که در ۳۰ روز اخیر وارد بازی شده‌اند. آمار بازی‌های این سرور است؛ بازی‌های سرور دیگر جدا شمرده می‌شوند.</p>
+<h2>کاربران</h2>
+<input id="q" placeholder="جست‌وجو: نام کاربری، نام یا ایمیل" style="width:60%">
+<button onclick="users()">جست‌وجو</button>
+<table><thead><tr><th>نام کاربری</th><th>نام</th><th>شاهی</th><th>امتیاز</th><th>برد/باخت</th><th>عضویت</th><th>آخرین ورود</th><th>مدیریت</th></tr></thead>
+<tbody id="rows"></tbody></table>
+</div>
+<script>
+let T=sessionStorage.getItem('admin_token')||'';
+const fa=n=>Number(n||0).toLocaleString('fa-IR');
+const dt=t=>t?new Date(t*1000).toLocaleDateString('fa-IR'):'—';
+async function api(path,opt={}){opt.headers={...(opt.headers||{}),'x-admin-token':T,'content-type':'application/json'};
+ const r=await fetch(path,opt); if(!r.ok) throw new Error(r.status); return r.json();}
+async function enter(){T=document.getElementById('token').value.trim();
+ try{await api('/admin/api/stats');sessionStorage.setItem('admin_token',T);show();}
+ catch(e){document.getElementById('err').textContent='رمز درست نیست.';}}
+function show(){document.getElementById('login').style.display='none';
+ document.getElementById('panel').style.display='block';load();}
+async function load(){const s=await api('/admin/api/stats');
+ const items=[['نصب فعال (۳۰ روز)',s.active_30d],['فعال ۷ روز',s.active_7d],
+ ['کل نصب‌ها',s.device_installs],['کل کاربران',s.total_users],
+ ['کاربر ثبت‌نام‌شده',s.registered_users],['کاربر امروز',s.new_today],
+ ['آنلاین الان',s.online_now],['کل بازی‌ها',s.total_matches],
+ ['بازی امروز',s.matches_today],['حکم',s.matches_hokm],['شلم',s.matches_shelem],
+ ['هفت‌وچهار',s.matches_haft],['کل شاهی کاربران',s.total_shahi],
+ ['مسدودشده',s.banned_users],['گزارش‌ها',s.reports]];
+ document.getElementById('stats').innerHTML=items.map(([k,v])=>
+  `<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');users();}
+async function users(){const q=encodeURIComponent(document.getElementById('q').value);
+ const d=await api('/admin/api/users?q='+q+'&limit=100');
+ document.getElementById('rows').innerHTML=d.users.map(u=>`<tr>
+ <td>${u.username||'—'}${u.banned?' 🚫':''}</td><td>${u.display_name}</td>
+ <td>${fa(u.balance_shahi)}</td><td>${fa(u.points)}</td><td>${fa(u.wins)}/${fa(u.losses)}</td>
+ <td>${dt(u.created_at)}</td><td>${dt(u.last_seen_at)}</td>
+ <td><button onclick="shahi('${u.id}')">شاهی ±</button>
+ <button class="${u.banned?'ok':'ban'}" onclick="ban('${u.id}',${!u.banned})">${u.banned?'رفع مسدودی':'مسدود'}</button></td></tr>`).join('');}
+async function shahi(id){const v=prompt('چقدر شاهی؟ مثبت یعنی بده، منفی یعنی کم کن');if(!v)return;
+ await api('/admin/api/users/'+id+'/shahi',{method:'POST',body:JSON.stringify({delta:parseInt(v)})});load();}
+async function ban(id,b){if(!confirm(b?'این کاربر مسدود شود؟':'مسدودی برداشته شود؟'))return;
+ await api('/admin/api/users/'+id+'/ban',{method:'POST',body:JSON.stringify({banned:b})});users();}
+if(T)show();
+</script></body></html>

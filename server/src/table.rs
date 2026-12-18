@@ -713,7 +713,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     let mut aborted = false;
     let mut move_no: u64 = 0;
 
-    broadcast(&spawn, game, &state, &seats, initial_events, None);
+    broadcast(&spawn, game, &state, &seats, initial_events, None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
 
     loop {
         if state.is_over() {
@@ -803,7 +803,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         turn_since = Instant::now();
                     }
                 }
-                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
             Some(TableCmd::Disconnect { seat }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
@@ -814,7 +814,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     }
                 }
                 // Match pauses (see wake-up above).
-                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
             Some(TableCmd::Presence { seat, away }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
@@ -830,7 +830,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         turn_since = Instant::now();
                     }
                 }
-                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
             Some(TableCmd::Leave { seat }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
@@ -844,7 +844,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.away_since = None;
                     }
                 }
-                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
             Some(TableCmd::Resync { seat }) => {
                 // Resync must NOT clear the away flag: the client
@@ -862,6 +862,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     seat,
                     serde_json::json!([]),
                     None,
+                    turn_deadline_ms(&state, &seats, turn_since, turn_timeout),
                 );
             }
             Some(TableCmd::Chat {
@@ -905,7 +906,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         turn_since = Instant::now();
                     }
                 }
-                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None);
+                broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
             Some(TableCmd::Mute {
                 seat,
@@ -992,7 +993,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     action_log.push(serde_json::json!({
                         "seat": seat.0, "source": source, "action": action_json,
                     }));
-                    broadcast(&spawn, game, &state, &seats, events, None);
+                    broadcast(&spawn, game, &state, &seats, events, None, turn_deadline_ms(&state, &seats, Instant::now(), turn_timeout));
                     // کری‌خوانی: occasionally, only after its
                     // own move (never before the game starts).
                     if let Some(idx) = persona_idx {
@@ -1186,7 +1187,7 @@ fn handle_intent(
                     duplicate: false,
                 },
             );
-            broadcast(spawn, game, state, seats, events, Some((seat, seq)));
+            broadcast(spawn, game, state, seats, events, Some((seat, seq)), turn_deadline_ms(state, seats, Instant::now(), Duration::from_millis(spawn.settings.turn_timeout_ms)));
         }
         Err(err) => {
             // seq is not consumed: the client may retry with a legal move.
@@ -1242,6 +1243,33 @@ fn send_to(seats: &[ActorSeat], seat: u8, msg: &ServerMsg) {
     }
 }
 
+/// Absolute turn-timer deadline (unix ms) for the client countdown.
+/// Computed from when the turn actually began — never "now + 30s" on
+/// every broadcast, which reset the visible ring on each presence /
+/// resync heartbeat so the countdown never ran down (owner
+/// 2026-12-18: «چرا تایمر نذاشتی که چراغا بسوزه»). None while the
+/// match is paused (a human absent) or a bot owns the turn.
+fn turn_deadline_ms(
+    state: &GameState,
+    seats: &[ActorSeat],
+    turn_since: Instant,
+    turn_timeout: Duration,
+) -> Option<i64> {
+    if seats.iter().any(|s| s.absent_since().is_some()) {
+        return None;
+    }
+    let turn = state.turn_seat()?;
+    if seats.get(turn.index()).map_or(true, |s| s.bot_controlled()) {
+        return None;
+    }
+    let remaining = (turn_since + turn_timeout).saturating_duration_since(Instant::now());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    Some(now_ms + remaining.as_millis() as i64)
+}
+
 fn send_state(
     spawn: &SpawnMeta,
     game: GameKind,
@@ -1250,18 +1278,12 @@ fn send_state(
     seat: u8,
     events: serde_json::Value,
     ack_seq: Option<u64>,
+    turn_deadline_ms: Option<i64>,
 ) {
     let Some(s) = seats.get(seat as usize) else {
         return;
     };
     let Some(tx) = &s.tx else { return };
-    let turn_deadline_ms = state.turn_seat().and_then(|turn| {
-        if seats.get(turn.index()).map_or(true, |s| s.bot_controlled()) {
-            None
-        } else {
-            Some(now_unix() * 1000 + spawn.settings.turn_timeout_ms as i64)
-        }
-    });
     let msg = ServerMsg::State {
         room_id: spawn.room_id,
         game,
@@ -1289,6 +1311,7 @@ fn broadcast(
     seats: &[ActorSeat],
     events: serde_json::Value,
     ack: Option<(u8, u64)>,
+    turn_deadline_ms: Option<i64>,
 ) {
     for seat in 0..seats.len() as u8 {
         if seats[seat as usize].is_bot() {
@@ -1298,7 +1321,7 @@ fn broadcast(
             Some((s, seq)) if s == seat => Some(seq),
             _ => None,
         };
-        send_state(spawn, game, state, seats, seat, events.clone(), ack_seq);
+        send_state(spawn, game, state, seats, seat, events.clone(), ack_seq, turn_deadline_ms);
     }
 }
 
@@ -1375,6 +1398,75 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Owner 2026-12-18: online 30s turn timer + three lights in
+    /// every game. With a 50ms clock a silent human must collect
+    /// warning 1, then 2 (a bot plays each expired move), then 3 —
+    /// spectator, bot owns the seat. The broadcast deadline must
+    /// also be absolute (not reset to now+timeout per broadcast).
+    #[tokio::test]
+    async fn turn_timer_burns_three_lights_then_spectator_all_games() {
+        for game in [GameKind::Hokm, GameKind::Shelem, GameKind::Haft] {
+            let (tx, mut rx) = mpsc::channel::<String>(1024);
+            let (sup_tx, _sup_rx) = mpsc::channel::<ActorEvent>(16);
+            let mut config = ServerConfig::default();
+            config.bot_delay = Duration::from_millis(5);
+            config.fixed_seed = Some(seed(9));
+            let _cmd = spawn_table(TableSpawn {
+                room_id: Uuid::new_v4(),
+                room_code: None,
+                rules: RoomRules::online_default(game),
+                settings: RoomSettings {
+                    bot_fill: true,
+                    bot_fill_timeout_ms: 0,
+                    turn_timeout_ms: 50,
+                },
+                seats: vec![
+                    SeatAssignment::Human {
+                        user_id: Uuid::new_v4(),
+                        display_name: "مهران".into(),
+                    },
+                    SeatAssignment::Bot(1),
+                    SeatAssignment::Bot(2),
+                    SeatAssignment::Bot(3),
+                ],
+                initial_tx: vec![Some(tx), None, None, None],
+                config,
+                supervisor_tx: sup_tx,
+            });
+            let mut seen_warnings: Vec<u64> = Vec::new();
+            let mut spectator = false;
+            let mut first_deadline: Option<i64> = None;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while tokio::time::Instant::now() < deadline && !spectator {
+                let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("table keeps sending state")
+                    .expect("channel open");
+                let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                if v["type"] == "state" {
+                    if let Some(d) = v["turn_deadline_ms"].as_i64() {
+                        // Absolute deadline: never more than the
+                        // 50ms clock (+ start grace) ahead of now.
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as i64;
+                        assert!(d - now_ms <= 2_600, "{game:?} deadline reset: {d} vs {now_ms}");
+                        first_deadline.get_or_insert(d);
+                    }
+                    if let Some(w) = v["seats"][0]["warnings"].as_u64() {
+                        if w > 0 && seen_warnings.last() != Some(&w) {
+                            seen_warnings.push(w);
+                        }
+                    }
+                    spectator = v["spectator"].as_bool().unwrap_or(false);
+                }
+            }
+            assert_eq!(seen_warnings, vec![1, 2, 3], "{game:?} lights burn in order");
+            assert!(spectator, "{game:?} third expiry makes spectator");
         }
     }
 }

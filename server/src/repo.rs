@@ -214,6 +214,54 @@ pub struct ReportRecord {
     pub created_at: i64,
 }
 
+/// Admin panel data (owner 2026-12-18): aggregate stats + user
+/// management on the PRIMARY server only. Never expose device_id,
+/// google_sub or match seeds through this surface.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AdminStats {
+    pub total_users: i64,
+    pub registered_users: i64,
+    /// Distinct device identities = installs that ever opened the app.
+    pub device_installs: i64,
+    pub active_7d: i64,
+    pub active_30d: i64,
+    pub new_today: i64,
+    pub banned_users: i64,
+    pub total_matches: i64,
+    pub matches_today: i64,
+    pub matches_hokm: i64,
+    pub matches_shelem: i64,
+    pub matches_haft: i64,
+    pub total_shahi: i64,
+    pub reports: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUser {
+    pub id: Uuid,
+    pub username: Option<String>,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub avatar_id: i64,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+    pub banned: bool,
+    pub balance_shahi: i64,
+    pub points: i64,
+    pub wins: i64,
+    pub losses: i64,
+}
+
+#[async_trait]
+pub trait AdminRepository: Send + Sync {
+    async fn admin_stats(&self, now: i64) -> RepoResult<AdminStats>;
+    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64)
+        -> RepoResult<Vec<AdminUser>>;
+    async fn admin_set_banned(&self, id: Uuid, banned: bool) -> RepoResult<bool>;
+    async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool>;
+    async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()>;
+}
+
 #[async_trait]
 pub trait ModerationRepository: Send + Sync {
     async fn save_report(&self, record: &ReportRecord) -> RepoResult<()>;
@@ -237,6 +285,8 @@ pub struct InMemoryRepo {
     reports: Mutex<Vec<ReportRecord>>,
     ratings: Mutex<HashMap<Uuid, crate::rating::RatingRecord>>,
     rating_applied: Mutex<std::collections::HashSet<Uuid>>,
+    last_seen: Mutex<HashMap<Uuid, i64>>,
+    banned: Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl InMemoryRepo {
@@ -668,6 +718,78 @@ impl InMemoryRepo {
 impl ModerationRepository for InMemoryRepo {
     async fn save_report(&self, record: &ReportRecord) -> RepoResult<()> {
         self.reports.lock().expect("repo lock").push(record.clone());
+        Ok(())
+    }
+}
+
+
+#[async_trait]
+impl AdminRepository for InMemoryRepo {
+    async fn admin_stats(&self, now: i64) -> RepoResult<AdminStats> {
+        let users = self.users.lock().expect("repo lock");
+        let matches = self.matches.lock().expect("repo lock");
+        let last = self.last_seen.lock().expect("repo lock");
+        let day = now - now.rem_euclid(86_400);
+        let count_game = |g: &str| matches.values().filter(|m| m.game == g).count() as i64;
+        Ok(AdminStats {
+            total_users: users.len() as i64,
+            registered_users: users.values().filter(|u| u.username.is_some()).count() as i64,
+            device_installs: users.values().filter(|u| u.device_id.is_some()).count() as i64,
+            active_7d: last.values().filter(|&&t| t >= now - 7 * 86_400).count() as i64,
+            active_30d: last.values().filter(|&&t| t >= now - 30 * 86_400).count() as i64,
+            new_today: users.values().filter(|u| u.created_at >= day).count() as i64,
+            banned_users: self.banned.lock().expect("repo lock").len() as i64,
+            total_matches: matches.len() as i64,
+            matches_today: matches.values().filter(|m| m.finished_at >= day).count() as i64,
+            matches_hokm: count_game("hokm"),
+            matches_shelem: count_game("shelem"),
+            matches_haft: count_game("haft"),
+            total_shahi: self.wallets.lock().expect("repo lock").values().sum(),
+            reports: self.reports.lock().expect("repo lock").len() as i64,
+        })
+    }
+    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64)
+        -> RepoResult<Vec<AdminUser>> {
+        let q = query.to_lowercase();
+        let users = self.users.lock().expect("repo lock");
+        let wallets = self.wallets.lock().expect("repo lock");
+        let ratings = self.ratings.lock().expect("repo lock");
+        let last = self.last_seen.lock().expect("repo lock");
+        let banned = self.banned.lock().expect("repo lock");
+        let mut rows: Vec<AdminUser> = users.values()
+            .filter(|u| q.is_empty()
+                || u.username.as_deref().unwrap_or("").to_lowercase().contains(&q)
+                || u.display_name.to_lowercase().contains(&q)
+                || u.email.as_deref().unwrap_or("").to_lowercase().contains(&q))
+            .map(|u| {
+                let r = ratings.get(&u.id);
+                AdminUser {
+                    id: u.id, username: u.username.clone(),
+                    display_name: u.display_name.clone(), email: u.email.clone(),
+                    avatar_id: u.avatar_id, created_at: u.created_at,
+                    last_seen_at: last.get(&u.id).copied(),
+                    banned: banned.contains(&u.id),
+                    balance_shahi: wallets.get(&u.id).copied().unwrap_or(0),
+                    points: r.map(|r| r.points).unwrap_or(1000),
+                    wins: r.map(|r| r.wins).unwrap_or(0),
+                    losses: r.map(|r| r.losses).unwrap_or(0),
+                }
+            }).collect();
+        rows.sort_by_key(|r| -r.created_at);
+        Ok(rows.into_iter().skip(offset.max(0) as usize)
+            .take(limit.clamp(1, 200) as usize).collect())
+    }
+    async fn admin_set_banned(&self, id: Uuid, banned: bool) -> RepoResult<bool> {
+        if !self.users.lock().expect("repo lock").contains_key(&id) { return Ok(false); }
+        let mut set = self.banned.lock().expect("repo lock");
+        if banned { set.insert(id); } else { set.remove(&id); }
+        Ok(true)
+    }
+    async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool> {
+        Ok(self.banned.lock().expect("repo lock").contains(&id))
+    }
+    async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()> {
+        self.last_seen.lock().expect("repo lock").insert(id, now);
         Ok(())
     }
 }

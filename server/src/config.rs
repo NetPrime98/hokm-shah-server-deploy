@@ -51,6 +51,8 @@ pub struct ServerConfig {
     /// Shared secret for the `/internal/*` sync API. Required on
     /// BOTH servers when sync is on; never sent to clients.
     pub sync_secret: Option<String>,
+    /// Admin panel token (ADMIN_TOKEN). None = /admin closed (404).
+    pub admin_token: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -75,6 +77,7 @@ impl Default for ServerConfig {
             smtp_from: None,
             primary_server_url: None,
             sync_secret: None,
+            admin_token: None,
         }
     }
 }
@@ -128,6 +131,9 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("SYNC_SECRET") {
             if !v.trim().is_empty() { cfg.sync_secret = Some(v); }
+        }
+        if let Ok(v) = std::env::var("ADMIN_TOKEN") {
+            if !v.trim().is_empty() { cfg.admin_token = Some(v.trim().to_string()); }
         }
         if let Ok(v) = std::env::var("RECONNECT_WINDOW_MS") {
             if let Ok(ms) = v.parse::<u64>() {
