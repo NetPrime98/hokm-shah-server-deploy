@@ -71,24 +71,16 @@ fn fa_digits(n: i64) -> String {
         .collect()
 }
 
-/// Table themes a lobby invite may carry (زمین بازی). "wooden"
-/// is the only table the app ships since 2026-12-17; the older
-/// ids stay accepted so older app builds can still invite (the
-/// app falls back to the wooden table for them).
+/// Table theme a lobby invite carries (زمین بازی). "wooden" is
+/// the only table the app ships since 2026-12-17, so a cosmetic
+/// theme must never reject an invite (owner 2026-12-18: the
+/// invite still failed with «زمین بازی معتبر نیست» when a server
+/// ran an older whitelist). Any value an older/newer build sends
+/// is normalized to the wooden table; no value stays no value.
 fn valid_invite_table_theme(
     table_theme: Option<String>,
 ) -> Result<Option<String>, ProtocolError> {
-    match table_theme.as_deref() {
-        None => Ok(None),
-        Some(
-            t @ ("wooden" | "green" | "burgundy" | "safavid" | "palace" | "garden"
-            | "kilim"),
-        ) => Ok(Some(t.to_string())),
-        Some(_) => Err(ProtocolError::new(
-            "invalid_settings",
-            "زمین بازی معتبر نیست",
-        )),
-    }
+    Ok(table_theme.map(|_| "wooden".to_string()))
 }
 
 /// Shared application state.
@@ -4450,14 +4442,16 @@ mod tests {
             Some("wooden".to_string())
         );
         assert_eq!(valid_invite_table_theme(None).unwrap(), None);
-        // Older builds may still send a deleted theme id.
-        assert!(valid_invite_table_theme(Some("kilim".into())).is_ok());
-        assert_eq!(
-            valid_invite_table_theme(Some("bogus".into()))
-                .unwrap_err()
-                .code,
-            "invalid_settings"
-        );
+        // Older builds may still send a deleted theme id, and a
+        // cosmetic theme must never reject the invite: every
+        // value normalizes to the wooden table.
+        for sent in ["kilim", "green", "bogus", ""] {
+            assert_eq!(
+                valid_invite_table_theme(Some(sent.into())).unwrap(),
+                Some("wooden".to_string()),
+                "table_theme {sent:?} must not reject the invite"
+            );
+        }
     }
 
     #[test]
