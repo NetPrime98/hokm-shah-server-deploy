@@ -660,12 +660,12 @@ mod tests {
         assert_eq!(score_hand(&rules, &captured, [0, 1]), [13, 7]);
     }
 
-    /// Scoring audit 2026-12-13: a whole deck split between the
-    /// teams always sums to the 20 hand points (4 aces + 4 jacks
-    /// + 2♣ + 10♦ + clubs majority) plus NET sur points only —
-    /// opponent surs cancel each other, never double-count.
+    /// Scoring audit: a whole deck split between the teams always
+    /// sums to the 20 hand points (4 aces + 4 jacks + 2♣ + 10♦ +
+    /// clubs majority) plus 5 per سور — سورs never cancel each
+    /// other (owner rule 2026-12-19).
     #[test]
-    fn scoring_audit_full_deck_sums_to_twenty_plus_net_sur() {
+    fn scoring_audit_full_deck_sums_to_twenty_plus_sur_points() {
         let rules = HaftVaChaharRuleSet::default();
         let deck = crate::card::full_deck();
         for split in [0usize, 7, 13, 26, 39, 52] {
@@ -674,11 +674,11 @@ mod tests {
             // majority always lands somewhere with a full deck.
             let plain = score_hand(&rules, &captured, [0, 0]);
             assert_eq!(plain[0] + plain[1], 20, "split {split}");
-            let cancelled = score_hand(&rules, &captured, [2, 2]);
-            assert_eq!(cancelled, plain, "equal surs cancel, split {split}");
+            let both = score_hand(&rules, &captured, [2, 2]);
+            assert_eq!(both, [plain[0] + 10, plain[1] + 10], "surs never cancel, split {split}");
             let net = score_hand(&rules, &captured, [3, 1]);
-            assert_eq!(net[0], plain[0] + 10, "net 2 surs = +10, split {split}");
-            assert_eq!(net[1], plain[1]);
+            assert_eq!(net[0], plain[0] + 15, "3 surs = +15, split {split}");
+            assert_eq!(net[1], plain[1] + 5, "1 sur = +5, split {split}");
         }
     }
 
@@ -746,11 +746,12 @@ mod tests {
         }
     }
 
-    /// Audit 2026-12-17: سور exceptions — a Jack sweep that clears
-    /// the table is not a سور, and clearing on the very last play of
-    /// the hand is not a سور either.
+    /// Owner rule 2026-12-19: EVERY capture that clears the table
+    /// is سور (+5) — a Jack sweep, the last deal, and a high match
+    /// score included. Regression for his report: «۵ روی زمین بود
+    /// با ورق ۶ برش داشتم ولی سور نشد».
     #[test]
-    fn jack_sweep_and_last_play_clear_are_not_sur() {
+    fn every_table_clear_is_sur() {
         let mut hands: [Vec<Card>; 4] = Default::default();
         hands[0] = vec![card(Suit::Spades, Rank::Jack), card(Suit::Clubs, Rank::Three)];
         hands[1] = vec![card(Suit::Clubs, Rank::Four)];
@@ -772,7 +773,39 @@ mod tests {
         )
         .unwrap();
         match state.phase() {
-            Phase::Playing(p) => assert_eq!(p.surs, [0, 0], "jack sweep is not sur"),
+            Phase::Playing(p) => assert_eq!(p.surs, [1, 0], "jack sweep clearing the table is sur"),
+            other => panic!("expected playing, got {other:?}"),
+        }
+
+        // Exact owner case on the LAST deal with a high match
+        // score: only a 5 on the table, captured with a 6 — سور.
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Hearts, Rank::Six), card(Suit::Clubs, Rank::Three)];
+        hands[1] = vec![card(Suit::Clubs, Rank::Four)];
+        hands[2] = vec![card(Suit::Clubs, Rank::Seven)];
+        hands[3] = vec![card(Suit::Clubs, Rank::Eight)];
+        let mut state = playing_state(
+            hands,
+            vec![card(Suit::Spades, Rank::Five)],
+            Vec::new(),
+            Seat(0),
+        );
+        state.scores = [55, 40];
+        if let Phase::Playing(p) = &mut state.phase {
+            p.deal_number = total_deals(&state.rules);
+        }
+        let (state, events) = apply_with_events(
+            &state,
+            Action::PlayCard {
+                seat: Seat(0),
+                card: card(Suit::Hearts, Rank::Six),
+                capture: vec![card(Suit::Spades, Rank::Five)],
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| matches!(e, Event::CardPlayed { seat, sur: true, .. } if *seat == Seat(0))));
+        match state.phase() {
+            Phase::Playing(p) => assert_eq!(p.surs, [1, 0], "5 captured by 6 on last deal is sur"),
             other => panic!("expected playing, got {other:?}"),
         }
     }

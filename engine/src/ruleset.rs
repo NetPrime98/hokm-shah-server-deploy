@@ -372,14 +372,15 @@ pub struct HaftVaChaharRuleSet {
     pub must_capture: bool,
     /// Points for سور (clearing the table by capture). Default 5.
     pub sur_points: u32,
-    /// A سرباز (Jack) capture never scores سور. Default true (standard).
+    /// A سرباز (Jack) capture never scores سور. Default false (owner 2026-12-19:
+    /// every capture that clears the table is سور).
     pub sur_not_with_jack: bool,
-    /// No سور on the last deal of the hand. Default true (standard).
+    /// No سور on the last deal of the hand. Default false (owner 2026-12-19).
     pub sur_not_on_last_deal: bool,
     /// سور cancels an opponent سور: only the net سور difference scores.
-    /// Default true (standard).
+    /// Default false (owner 2026-12-19: each سور scores its 5 points).
     pub sur_cancels_opponent: bool,
-    /// A team at/above this match score cannot score سور. Default 50.
+    /// A team at/above this match score cannot score سور. Default None.
     pub sur_max_match_score: Option<u32>,
     /// Points per آس (ace) captured. Default 1.
     pub ace_points: u32,
@@ -406,10 +407,10 @@ impl Default for HaftVaChaharRuleSet {
             cards_per_deal: 4,
             must_capture: true,
             sur_points: 5,
-            sur_not_with_jack: true,
-            sur_not_on_last_deal: true,
-            sur_cancels_opponent: true,
-            sur_max_match_score: Some(50),
+            sur_not_with_jack: false,
+            sur_not_on_last_deal: false,
+            sur_cancels_opponent: false,
+            sur_max_match_score: None,
             ace_points: 1,
             jack_points: 1,
             two_of_clubs_points: 2,
@@ -679,8 +680,8 @@ mod two_player_tests {
         assert_eq!(shelem, ShelemRuleSet::default());
         let haft: HaftVaChaharRuleSet = serde_json::from_str(
             r#"{"cards_per_deal":4,"must_capture":true,"sur_points":5,
-                "sur_not_with_jack":true,"sur_not_on_last_deal":true,
-                "sur_cancels_opponent":true,"sur_max_match_score":50,"ace_points":1,
+                "sur_not_with_jack":false,"sur_not_on_last_deal":false,
+                "sur_cancels_opponent":false,"sur_max_match_score":null,"ace_points":1,
                 "jack_points":1,"two_of_clubs_points":2,"ten_of_diamonds_points":3,
                 "clubs_majority_points":7,"match_target_points":62}"#,
         )

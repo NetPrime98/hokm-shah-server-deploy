@@ -3077,7 +3077,7 @@ mod two_player_tests {
     /// Audit 2026-12-17: full 4-player هفت و چهار bot matches —
     /// turn always rotates counter-clockwise (capture or not), every
     /// card is accounted for exactly once, each scored hand totals
-    /// 20 + net سور, and the match ends at the target with a leader.
+    /// 20 + 5 per سور, and the match ends at the target with a leader.
     #[test]
     fn haft_four_player_full_matches_invariants() {
         use crate::haft_va_chahar::Event as HaftEvent;
@@ -3113,11 +3113,11 @@ mod two_player_tests {
                     } = event
                     {
                         hands_scored += 1;
-                        let net_sur = surs[0].abs_diff(surs[1]) * 5;
+                        let net_sur = (surs[0] + surs[1]) * 5;
                         assert_eq!(
                             hand_points[0] + hand_points[1],
                             20 + net_sur,
-                            "hand totals 20 + net sur"
+                            "hand totals 20 + 5 per sur"
                         );
                     }
                 }
