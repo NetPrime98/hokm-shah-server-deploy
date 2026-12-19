@@ -700,8 +700,13 @@ impl AppState {
             // app builds that ask for 15s. Bots have no account and
             // never take Shahi (entry/prize logic is human-only).
             bot_fill_timeout_ms: bot_fill_timeout_ms.unwrap_or(8_000).min(8_000),
-            turn_timeout_ms: turn_timeout_ms
-                .unwrap_or(self.config.default_turn_timeout.as_millis() as u64),
+            // Online turn clock is standard for everyone; a
+            // modified client must not impose 50ms/300s on
+            // quick-match strangers (audit 2026-12-19).
+            turn_timeout_ms: {
+                let _ = turn_timeout_ms;
+                self.config.default_turn_timeout.as_millis() as u64
+            },
         };
         settings.validate()?;
         Ok(settings)

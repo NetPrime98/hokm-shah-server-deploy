@@ -770,6 +770,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 if let Some(s) = seats.get_mut(seat as usize) {
                     s.away_since = None;
                 }
+                let log_len = action_log.len();
                 handle_intent(
                     &spawn,
                     game,
@@ -780,6 +781,14 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     seq,
                     intent,
                 );
+                if action_log.len() != log_len {
+                    // Fresh clock for the next decision even when
+                    // the same seat keeps the turn (hakem leads
+                    // after choosing trump; trick winner leads
+                    // again) — audit 2026-12-19.
+                    turn_since = Instant::now();
+                    current_turn = state.turn_seat();
+                }
             }
             Some(TableCmd::Connect { seat, tx }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
@@ -994,6 +1003,10 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         "seat": seat.0, "source": source, "action": action_json,
                     }));
                     broadcast(&spawn, game, &state, &seats, events, None, turn_deadline_ms(&state, &seats, Instant::now(), turn_timeout));
+                    // Fresh clock even if the same seat leads again
+                    // (timeout cascade guard, audit 2026-12-19).
+                    turn_since = Instant::now();
+                    current_turn = state.turn_seat();
                     // کری‌خوانی: occasionally, only after its
                     // own move (never before the game starts).
                     if let Some(idx) = persona_idx {

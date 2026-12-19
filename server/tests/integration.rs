@@ -372,7 +372,7 @@ async fn health_login_and_bad_token() {
 async fn full_hokm_match_two_humans_two_bots() {
     let (addr, repo) = spawn_server().await;
     let rules = serde_json::to_value(HokmRuleSet {
-        match_target_points: 1,
+        match_target_points: 3,
         ..Default::default()
     })
     .unwrap();
@@ -393,7 +393,7 @@ async fn full_hokm_match_two_humans_two_bots() {
     // The hakem's preview must not appear in a non-hakem's first state.
     let (state, _) = hokm_engine::hokm::new_match(
         HokmRuleSet {
-            match_target_points: 1,
+            match_target_points: 3,
             ..Default::default()
         },
         FIXED_SEED,
@@ -435,7 +435,7 @@ async fn full_hokm_match_two_humans_two_bots() {
 async fn full_shelem_match_two_humans_two_bots() {
     let (addr, repo) = spawn_server().await;
     let rules = serde_json::to_value(ShelemRuleSet {
-        match_target_points: 1,
+        match_target_points: 330,
         ..Default::default()
     })
     .unwrap();
@@ -485,7 +485,7 @@ async fn full_shelem_match_two_humans_two_bots() {
 async fn full_haft_match_two_humans_two_bots() {
     let (addr, repo) = spawn_server().await;
     let rules = serde_json::to_value(HaftVaChaharRuleSet {
-        match_target_points: 1,
+        match_target_points: 62,
         ..Default::default()
     })
     .unwrap();
@@ -510,7 +510,7 @@ async fn full_haft_match_two_humans_two_bots() {
     // Other hands + undealt deck must not appear in anyone's first state.
     let (state, _) = hokm_engine::haft_va_chahar::new_match(
         HaftVaChaharRuleSet {
-            match_target_points: 1,
+            match_target_points: 62,
             ..Default::default()
         },
         FIXED_SEED,
@@ -557,7 +557,7 @@ async fn full_haft_match_two_humans_two_bots() {
 async fn haft_two_player_quick_match_seats_two_and_completes() {
     let (addr, repo) = spawn_server().await;
     let mut rules = serde_json::to_value(HaftVaChaharRuleSet {
-        match_target_points: 1,
+        match_target_points: 62,
         ..Default::default()
     })
     .unwrap();
@@ -610,7 +610,7 @@ async fn haft_two_player_quick_match_seats_two_and_completes() {
 fn shelem_new_match() -> (hokm_engine::shelem::State, Vec<hokm_engine::shelem::Event>) {
     hokm_engine::shelem::new_match(
         ShelemRuleSet {
-            match_target_points: 1,
+            match_target_points: 330,
             ..Default::default()
         },
         FIXED_SEED,
@@ -668,6 +668,39 @@ async fn quick_match_single_human_fills_with_three_bots() {
         .collect();
     assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 1);
     assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 3);
+}
+
+#[tokio::test]
+async fn queued_resync_and_reconnect_resend_queue_state() {
+    // Waiting-room reconnect (owner 2026-12-18): resync while
+    // queued must answer queue_state, and a fresh socket for the
+    // same user must get it on attach, before bot fill starts.
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut c = Client::connect(&addr, &token).await;
+    c.send(json!({
+        "v":1,"type":"quick_match","game":"shelem",
+        "bot_fill_timeout_ms":8000,"turn_timeout_ms":30000,
+    }))
+    .await;
+    let q = c.recv_until(|m| m["type"] == "queue_state").await;
+    assert_eq!(q["game"], "shelem");
+    c.send(json!({"v":1,"type":"resync"})).await;
+    let q = c.recv_until(|m| m["type"] == "queue_state").await;
+    assert_eq!(q["game"], "shelem");
+    drop(c);
+    let mut c2 = Client::connect(&addr, &token).await;
+    let q = c2.recv_until(|m| m["type"] == "queue_state").await;
+    assert_eq!(q["game"], "shelem");
+    // Resent intent on the same server: already_in_room, and the
+    // queue (with its bot-fill timer) is untouched.
+    c2.send(json!({
+        "v":1,"type":"quick_match","game":"shelem",
+        "bot_fill_timeout_ms":300,"turn_timeout_ms":30000,
+    }))
+    .await;
+    let err = c2.recv_until(|m| m["type"] == "error").await;
+    assert_eq!(err["code"], "already_in_room");
 }
 
 #[tokio::test]
@@ -759,7 +792,7 @@ async fn illegal_action_duplicate_seq_and_reconnect_resync() {
     let (_, token) = guest_login(&addr, "مهران").await;
     let mut client = Client::connect(&addr, &token).await;
     let rules = serde_json::to_value(HokmRuleSet {
-        match_target_points: 1,
+        match_target_points: 3,
         ..Default::default()
     })
     .unwrap();
@@ -889,7 +922,7 @@ async fn turn_timeout_auto_plays() {
 async fn chat_relay_filter_quick_phrase_mute_report_and_rate_limit() {
     let (addr, repo) = spawn_server().await;
     let rules = serde_json::to_value(HokmRuleSet {
-        match_target_points: 1,
+        match_target_points: 3,
         ..Default::default()
     })
     .unwrap();
@@ -1084,4 +1117,240 @@ let mut c1 = Client::connect(&addr, &tok1).await;
     let replay = c3.recv_until(|m| m["type"] == "lobby_chat").await;
     assert_eq!(replay["id"].as_u64().unwrap(), live_id);
     assert_eq!(replay["text"], "سلام");
+}
+
+/// Owner 2026-12-18 final timer rule, all three online games:
+/// 30s turn timer (300ms here), expiry 1 = warning/light off,
+/// expiry 2 = warning/light off, expiry 3 = out: bot owns the
+/// seat, user is spectator only (no kri, no moves). Also the
+/// chosen online target reaches the client in the state view.
+#[tokio::test]
+async fn turn_timer_three_lights_then_spectator_all_games() {
+    for (game, rules, target) in [
+        (
+            "hokm",
+            serde_json::to_value(HokmRuleSet {
+                match_target_points: 3,
+                ..Default::default()
+            })
+            .unwrap(),
+            3u64,
+        ),
+        (
+            "shelem",
+            serde_json::to_value(ShelemRuleSet {
+                match_target_points: 330,
+                ..Default::default()
+            })
+            .unwrap(),
+            330,
+        ),
+        (
+            "haft",
+            serde_json::to_value(HaftVaChaharRuleSet {
+                match_target_points: 62,
+                ..Default::default()
+            })
+            .unwrap(),
+            62,
+        ),
+    ] {
+        let (addr, _) = spawn_server().await;
+        let (_, token) = guest_login(&addr, "مهران").await;
+        let mut client = Client::connect(&addr, &token).await;
+        client
+            .send(json!({
+                "v":1,"type":"create_room","game":game,"rules":rules,
+                "bot_fill":true,"turn_timeout_ms":300,
+            }))
+            .await;
+        client.recv_until(|m| m["type"] == "room_state").await;
+        client.send(json!({"v":1,"type":"start_room"})).await;
+
+        // Never act. Watch warnings climb 1 -> 2 -> 3/spectator,
+        // and confirm the chosen target is in every state view.
+        let mut saw_warnings: Vec<u64> = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{game}: never became spectator; warnings seen {saw_warnings:?}"
+            );
+            let msg = client.recv().await;
+            if msg["type"] != "state" {
+                continue;
+            }
+            assert_eq!(
+                msg["view"]["rules"]["match_target_points"].as_u64(),
+                Some(target),
+                "{game}: chosen target must reach the client"
+            );
+            let my_seat = msg["your_seat"].as_u64().unwrap() as usize;
+            let warnings = msg["seats"][my_seat]["warnings"].as_u64().unwrap_or(0);
+            if saw_warnings.last() != Some(&warnings) && warnings > 0 {
+                saw_warnings.push(warnings);
+            }
+            // Bots keep all three lights: warnings stay 0.
+            for seat in msg["seats"].as_array().unwrap() {
+                if seat["kind"] == "bot" {
+                    assert_eq!(seat["warnings"].as_u64().unwrap_or(0), 0);
+                }
+            }
+            if msg["spectator"].as_bool() == Some(true) {
+                assert_eq!(warnings, 3, "{game}: spectator only at 3 lights off");
+                break;
+            }
+        }
+        assert_eq!(saw_warnings, vec![1, 2, 3], "{game}: light sequence");
+
+        // Spectator: kri/chat is dropped and moves are rejected.
+        client
+            .send(json!({"v":1,"type":"chat","text":"کری تماشاچی"}))
+            .await;
+        client
+            .send(json!({"v":1,"type":"quick_chat","phrase_id":"kot"}))
+            .await;
+        let seq = client
+            .act(json!({"kind":"play_card","card":{"suit":"Spades","rank":"Ace"}}))
+            .await;
+        let _ = seq;
+        let mut saw_spectator_error = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !saw_spectator_error {
+            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv()).await;
+            let Ok(msg) = msg else { break };
+            assert_ne!(
+                msg["type"], "chat",
+                "{game}: spectator kri/chat must not relay"
+            );
+            if msg["type"] == "error" && msg["code"] == "spectator" {
+                saw_spectator_error = true;
+            }
+        }
+        assert!(saw_spectator_error, "{game}: spectator move rejected");
+    }
+}
+
+/// Owner 2026-12-18: leaving to another app pauses the match —
+/// no bot moves, no turn advance, no timer expiry while away,
+/// and a background resync must not unpause it.
+#[tokio::test]
+async fn away_pauses_match_and_resync_does_not_unpause() {
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut client = Client::connect(&addr, &token).await;
+    client
+        .send(json!({
+            "v":1,"type":"create_room","game":"hokm",
+            "bot_fill":true,"turn_timeout_ms":300,
+        }))
+        .await;
+    client.recv_until(|m| m["type"] == "room_state").await;
+    client.send(json!({"v":1,"type":"start_room"})).await;
+    client.recv_until(|m| m["type"] == "state").await;
+    // Go to another app, then (buggy old client) resync in the
+    // background: the match must stay paused either way.
+    client
+        .send(json!({"v":1,"type":"presence","away":true}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    client.send(json!({"v":1,"type":"resync"})).await;
+    let mut states = 0;
+    let until = tokio::time::Instant::now() + Duration::from_millis(1600);
+    while tokio::time::Instant::now() < until {
+        let msg = tokio::time::timeout(Duration::from_millis(400), client.recv()).await;
+        let Ok(msg) = msg else { continue };
+        if msg["type"] == "state" {
+            states += 1;
+            let events = msg["events"].as_array().cloned().unwrap_or_default();
+            assert!(
+                events.is_empty(),
+                "no move may happen while the user is away: {events:?}"
+            );
+            assert_ne!(msg["spectator"].as_bool(), Some(true));
+            let my_seat = msg["your_seat"].as_u64().unwrap() as usize;
+            assert_eq!(
+                msg["seats"][my_seat]["warnings"].as_u64().unwrap_or(0),
+                0,
+                "timer must not expire while away"
+            );
+        }
+    }
+    assert!(states >= 1, "resync still answers with state");
+    // Return: presence false resumes (state flows again).
+    client
+        .send(json!({"v":1,"type":"presence","away":false}))
+        .await;
+    client.recv_until(|m| m["type"] == "state").await;
+}
+
+/// Owner 2026-12-18: voluntary exit mid-match, all three
+/// games — bot takes the seat, the leaver cannot re-enter the
+/// same match, and play continues for the rest.
+#[tokio::test]
+async fn voluntary_leave_bot_takes_seat_no_reentry_all_games() {
+    for game in ["hokm", "shelem", "haft"] {
+        let (addr, _) = spawn_server().await;
+        // Short online targets only (long defaults are rejected).
+        let rules = match game {
+            "hokm" => serde_json::to_value(HokmRuleSet {
+                match_target_points: 3,
+                ..Default::default()
+            })
+            .unwrap(),
+            "shelem" => serde_json::to_value(ShelemRuleSet {
+                match_target_points: 330,
+                ..Default::default()
+            })
+            .unwrap(),
+            _ => serde_json::to_value(HaftVaChaharRuleSet {
+                match_target_points: 62,
+                ..Default::default()
+            })
+            .unwrap(),
+        };
+        let (mut c1, mut c2) = create_and_join(&addr, game, rules, 1_500).await;
+        c1.send(json!({"v":1,"type":"start_room"})).await;
+        let state = c1.recv_until(|m| m["type"] == "state").await;
+        let my_seat = state["your_seat"].as_u64().unwrap() as usize;
+        c2.recv_until(|m| m["type"] == "state").await;
+
+        // c1 leaves voluntarily mid-match.
+        c1.send(json!({"v":1,"type":"leave_room"})).await;
+
+        // The rest see the seat bot-controlled (all lights dark)
+        // and the match keeps moving without c1.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+        let mut saw_departed_seat = false;
+        let mut saw_progress = false;
+        while tokio::time::Instant::now() < deadline && !(saw_departed_seat && saw_progress) {
+            let msg = c2.recv().await;
+            if msg["type"] != "state" {
+                continue;
+            }
+            if msg["seats"][my_seat]["warnings"].as_u64() == Some(3)
+                && msg["seats"][my_seat]["afk"].as_bool() == Some(true)
+            {
+                saw_departed_seat = true;
+            }
+            if !msg["events"].as_array().map(|e| e.is_empty()).unwrap_or(true) {
+                saw_progress = true;
+            }
+        }
+        assert!(saw_departed_seat, "{game}: departed seat bot-controlled");
+        assert!(saw_progress, "{game}: match continues after leave");
+
+        // Re-entering the same match is refused.
+        // (Room code was in c1's room_state; fetch via a fresh
+        // join attempt is impossible without it, so assert the
+        // seat is gone: actions now fail as not-in-room.)
+        c1.act(json!({"kind":"pass"})).await;
+        let err = c1
+            .recv_until(|m| m["type"] == "error")
+            .await;
+        assert!(
+            err["code"] == "not_in_room" || err["code"] == "already_left",
+            "{game}: leaver has no seat anymore: {err}"
+        );
+    }
 }

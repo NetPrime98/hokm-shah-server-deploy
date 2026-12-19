@@ -252,12 +252,17 @@ pub struct ShelemPlayerView {
     /// are NOT included (they stay hidden until hand end).
     #[serde(default)]
     pub played_cards: Vec<PlayedCard>,
+    /// Declarer's own discards, projected ONLY to the declarer
+    /// (audit 2026-12-19): they know what they buried; everyone
+    /// else gets an empty list.
+    #[serde(default)]
+    pub own_discards: Vec<Card>,
 }
 
 /// Projects the authoritative Shelem state down to what `seat` may see.
 pub fn project_shelem(state: &ShelemState, seat: Seat) -> ShelemPlayerView {
     let base =
-        |phase, own_hand, hand_counts, widow_count, current_trick, last_trick, played_cards| {
+        |phase, own_hand, hand_counts, widow_count, current_trick, last_trick, played_cards, own_discards| {
             ShelemPlayerView {
                 seat,
                 player_count: state.rules().player_count,
@@ -272,6 +277,7 @@ pub fn project_shelem(state: &ShelemState, seat: Seat) -> ShelemPlayerView {
                 current_trick,
                 last_trick,
                 played_cards,
+                own_discards,
             }
         };
     let counts = |hands: &[Vec<Card>; 4]| {
@@ -295,6 +301,7 @@ pub fn project_shelem(state: &ShelemState, seat: Seat) -> ShelemPlayerView {
             Vec::new(),
             None,
             Vec::new(),
+            Vec::new(),
         ),
         ShelemPhase::Discard(d) => base(
             ShelemViewPhase::Discard {
@@ -306,6 +313,7 @@ pub fn project_shelem(state: &ShelemState, seat: Seat) -> ShelemPlayerView {
             0,
             Vec::new(),
             None,
+            Vec::new(),
             Vec::new(),
         ),
         ShelemPhase::Playing(p) => base(
@@ -324,6 +332,11 @@ pub fn project_shelem(state: &ShelemState, seat: Seat) -> ShelemPlayerView {
             p.current_trick.clone(),
             p.completed_tricks.last().cloned(),
             p.completed_tricks.iter().flatten().copied().collect(),
+            if seat == p.declarer {
+                p.discards.clone()
+            } else {
+                Vec::new()
+            },
         ),
         ShelemPhase::MatchEnd { winner } => base(
             ShelemViewPhase::MatchEnd { winner: *winner },
@@ -332,6 +345,7 @@ pub fn project_shelem(state: &ShelemState, seat: Seat) -> ShelemPlayerView {
             0,
             Vec::new(),
             None,
+            Vec::new(),
             Vec::new(),
         ),
     }

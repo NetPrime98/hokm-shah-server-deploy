@@ -110,52 +110,7 @@
         "seat": 3,
         "card": {
           "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
+          "rank": "Ace"
         }
       }
     },
@@ -170,10 +125,19 @@
     },
     {
       "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Spades",
-          "rank": "Five"
+          "suit": "Diamonds",
+          "rank": "Three"
         }
       }
     },
@@ -190,8 +154,17 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Spades",
-          "rank": "King"
+          "suit": "Diamonds",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
         }
       }
     },
@@ -201,15 +174,6 @@
         "card": {
           "suit": "Spades",
           "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Six"
         }
       }
     },
@@ -242,24 +206,6 @@
     },
     {
       "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 0,
         "card": {
           "suit": "Hearts",
@@ -271,17 +217,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
           "suit": "Hearts",
-          "rank": "Six"
+          "rank": "Ten"
         }
       }
     },
@@ -299,7 +236,16 @@
         "seat": 1,
         "card": {
           "suit": "Hearts",
-          "rank": "Jack"
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
         }
       }
     },
@@ -307,17 +253,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Hearts",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
+          "suit": "Spades",
+          "rank": "Six"
         }
       }
     },
@@ -325,8 +262,44 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
+          "suit": "Spades",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
           "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
         }
       }
     },
@@ -343,8 +316,17 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Ten"
+          "suit": "Hearts",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ace"
         }
       }
     },
@@ -353,7 +335,7 @@
         "seat": 3,
         "card": {
           "suit": "Hearts",
-          "rank": "Nine"
+          "rank": "Six"
         }
       }
     },
@@ -368,82 +350,19 @@
     },
     {
       "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
           "rank": "King"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
+          "suit": "Diamonds",
+          "rank": "Eight"
         }
       }
     },
@@ -460,8 +379,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
+          "suit": "Hearts",
+          "rank": "Four"
         }
       }
     },
@@ -471,33 +390,6 @@
         "card": {
           "suit": "Diamonds",
           "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
         }
       }
     },
@@ -525,6 +417,114 @@
         "card": {
           "suit": "Hearts",
           "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
         }
       }
     },
@@ -624,8 +624,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Eight"
+          "suit": "Hearts",
+          "rank": "King"
         }
       }
     },
@@ -633,62 +633,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Eight"
+          "suit": "Hearts",
+          "rank": "Jack"
         }
       }
     },
@@ -714,6 +660,51 @@
       "PlayCard": {
         "seat": 1,
         "card": {
+          "suit": "Clubs",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
           "suit": "Hearts",
           "rank": "Five"
         }
@@ -723,8 +714,98 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Hearts",
+          "suit": "Spades",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
           "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
         }
       }
     },
@@ -757,19 +838,10 @@
     },
     {
       "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "King"
+          "suit": "Clubs",
+          "rank": "Eight"
         }
       }
     },
@@ -777,8 +849,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
+          "suit": "Clubs",
+          "rank": "Queen"
         }
       }
     },
@@ -787,6 +859,60 @@
         "seat": 3,
         "card": {
           "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
           "rank": "Ace"
         }
       }
@@ -795,8 +921,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Hearts",
-          "rank": "Eight"
+          "suit": "Spades",
+          "rank": "Four"
         }
       }
     },
@@ -813,125 +939,17 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
           "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
           "rank": "Nine"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Spades",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
+          "suit": "Clubs",
           "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Seven"
         }
       }
     },
@@ -948,8 +966,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Two"
+          "suit": "Diamonds",
+          "rank": "Ace"
         }
       }
     },
@@ -957,44 +975,35 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
+          "suit": "Hearts",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
           "rank": "Seven"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 2,
         "card": {
           "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
+          "rank": "Nine"
         }
       }
     },
@@ -1002,17 +1011,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
+          "suit": "Hearts",
+          "rank": "Nine"
         }
       }
     },
@@ -1092,7 +1092,7 @@
         "seat": 1,
         "card": {
           "suit": "Clubs",
-          "rank": "King"
+          "rank": "Three"
         }
       }
     },
@@ -1119,7 +1119,7 @@
         "seat": 0,
         "card": {
           "suit": "Hearts",
-          "rank": "Two"
+          "rank": "Queen"
         }
       }
     },
@@ -1128,7 +1128,7 @@
         "seat": 3,
         "card": {
           "suit": "Hearts",
-          "rank": "Six"
+          "rank": "King"
         }
       }
     },
@@ -1137,7 +1137,7 @@
         "seat": 2,
         "card": {
           "suit": "Hearts",
-          "rank": "Seven"
+          "rank": "Ace"
         }
       }
     },
@@ -1147,78 +1147,6 @@
         "card": {
           "suit": "Hearts",
           "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
         }
       }
     },
@@ -1236,7 +1164,7 @@
         "seat": 1,
         "card": {
           "suit": "Clubs",
-          "rank": "Eight"
+          "rank": "Six"
         }
       }
     },
@@ -1245,7 +1173,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Three"
+          "rank": "King"
         }
       }
     },
@@ -1262,8 +1190,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Hearts",
-          "rank": "King"
+          "suit": "Diamonds",
+          "rank": "Six"
         }
       }
     },
@@ -1271,8 +1199,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Clubs",
-          "rank": "Five"
+          "suit": "Diamonds",
+          "rank": "Seven"
         }
       }
     },
@@ -1280,8 +1208,17 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Six"
+          "suit": "Diamonds",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Nine"
         }
       }
     },
@@ -1290,7 +1227,106 @@
         "seat": 0,
         "card": {
           "suit": "Hearts",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
           "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ten"
         }
       }
     },
@@ -1326,7 +1362,43 @@
         "seat": 2,
         "card": {
           "suit": "Clubs",
-          "rank": "Seven"
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Two"
         }
       }
     },
@@ -1344,78 +1416,6 @@
         "seat": 1,
         "card": {
           "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
           "rank": "Five"
         }
       }
@@ -1425,7 +1425,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Jack"
+          "rank": "Three"
         }
       }
     },
@@ -1433,8 +1433,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
+          "suit": "Spades",
+          "rank": "Two"
         }
       }
     },
@@ -1443,7 +1443,7 @@
         "seat": 2,
         "card": {
           "suit": "Diamonds",
-          "rank": "Seven"
+          "rank": "Queen"
         }
       }
     },
@@ -1460,8 +1460,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Diamonds",
-          "rank": "King"
+          "suit": "Hearts",
+          "rank": "Nine"
         }
       }
     },
@@ -1476,28 +1476,10 @@
     },
     {
       "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 2,
         "card": {
           "suit": "Clubs",
-          "rank": "Nine"
+          "rank": "Seven"
         }
       }
     },
@@ -1507,6 +1489,24 @@
         "card": {
           "suit": "Spades",
           "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Eight"
         }
       }
     },
@@ -1601,7 +1601,7 @@
         "seat": 3,
         "card": {
           "suit": "Spades",
-          "rank": "Queen"
+          "rank": "Three"
         }
       }
     },
@@ -1634,10 +1634,28 @@
     },
     {
       "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Spades",
-          "rank": "Jack"
+          "suit": "Diamonds",
+          "rank": "Ten"
         }
       }
     },
@@ -1654,17 +1672,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
+          "suit": "Clubs",
+          "rank": "Eight"
         }
       }
     },
@@ -1673,7 +1682,7 @@
         "seat": 0,
         "card": {
           "suit": "Clubs",
-          "rank": "Four"
+          "rank": "Nine"
         }
       }
     },
@@ -1682,7 +1691,7 @@
         "seat": 3,
         "card": {
           "suit": "Clubs",
-          "rank": "King"
+          "rank": "Ace"
         }
       }
     },
@@ -1697,19 +1706,10 @@
     },
     {
       "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "King"
+          "suit": "Spades",
+          "rank": "Queen"
         }
       }
     },
@@ -1726,8 +1726,116 @@
       "PlayCard": {
         "seat": 1,
         "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
           "suit": "Diamonds",
           "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
         }
       }
     },
@@ -1744,98 +1852,26 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Spades",
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
           "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
         }
       }
     },
@@ -1852,8 +1888,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Clubs",
-          "rank": "Ace"
+          "suit": "Spades",
+          "rank": "Nine"
         }
       }
     },
@@ -1861,8 +1897,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
+          "suit": "Hearts",
+          "rank": "Jack"
         }
       }
     },
@@ -1870,7 +1906,43 @@
       "PlayCard": {
         "seat": 1,
         "card": {
+          "suit": "Hearts",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
           "suit": "Clubs",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
           "rank": "Six"
         }
       }
@@ -1888,85 +1960,13 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
+          "suit": "Spades",
           "rank": "Jack"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 2,
         "card": {
           "suit": "Clubs",
@@ -1978,8 +1978,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Ace"
+          "suit": "Clubs",
+          "rank": "Six"
         }
       }
     },
@@ -2050,7 +2050,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Ten"
+          "rank": "Three"
         }
       }
     },
@@ -2076,8 +2076,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Clubs",
-          "rank": "Four"
+          "suit": "Spades",
+          "rank": "Queen"
         }
       }
     },
@@ -2085,8 +2085,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Clubs",
-          "rank": "Ten"
+          "suit": "Spades",
+          "rank": "King"
         }
       }
     },
@@ -2094,8 +2094,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "King"
+          "suit": "Spades",
+          "rank": "Ace"
         }
       }
     },
@@ -2103,8 +2103,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
-          "rank": "Two"
+          "suit": "Spades",
+          "rank": "Three"
         }
       }
     },
@@ -2122,7 +2122,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Three"
+          "rank": "Eight"
         }
       }
     },
@@ -2148,8 +2148,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Hearts",
-          "rank": "Three"
+          "suit": "Clubs",
+          "rank": "Six"
         }
       }
     },
@@ -2157,8 +2157,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Hearts",
-          "rank": "Two"
+          "suit": "Clubs",
+          "rank": "Nine"
         }
       }
     },
@@ -2166,7 +2166,7 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
+          "suit": "Clubs",
           "rank": "Ace"
         }
       }
@@ -2175,8 +2175,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Hearts",
-          "rank": "Jack"
+          "suit": "Clubs",
+          "rank": "Two"
         }
       }
     },
@@ -2194,7 +2194,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Eight"
+          "rank": "Ten"
         }
       }
     },
@@ -2203,7 +2203,115 @@
         "seat": 3,
         "card": {
           "suit": "Clubs",
-          "rank": "Six"
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Five"
         }
       }
     },
@@ -2213,6 +2321,114 @@
         "card": {
           "suit": "Spades",
           "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Nine"
         }
       }
     },
@@ -2229,188 +2445,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
           "suit": "Clubs",
           "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Five"
         }
       }
     },
@@ -2429,42 +2465,6 @@
         "card": {
           "suit": "Spades",
           "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
         }
       }
     },
@@ -2541,7 +2541,7 @@
         "seat": 1,
         "card": {
           "suit": "Hearts",
-          "rank": "Queen"
+          "rank": "Two"
         }
       }
     },
@@ -2556,10 +2556,64 @@
     },
     {
       "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
         "seat": 1,
         "card": {
           "suit": "Hearts",
-          "rank": "Ace"
+          "rank": "Seven"
         }
       }
     },
@@ -2585,8 +2639,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Hearts",
-          "rank": "Four"
+          "suit": "Spades",
+          "rank": "Five"
         }
       }
     },
@@ -2595,7 +2649,223 @@
         "seat": 1,
         "card": {
           "suit": "Hearts",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
           "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Six"
         }
       }
     },
@@ -2621,26 +2891,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Spades",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
           "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Five"
+          "rank": "Nine"
         }
       }
     },
@@ -2648,17 +2900,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
+          "suit": "Diamonds",
+          "rank": "Seven"
         }
       }
     },
@@ -2675,251 +2918,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
           "suit": "Hearts",
           "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
         }
       }
     },
@@ -2936,8 +2936,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Spades",
-          "rank": "Seven"
+          "suit": "Diamonds",
+          "rank": "Nine"
         }
       }
     },
@@ -2946,7 +2946,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Jack"
+          "rank": "Eight"
         }
       }
     },
@@ -3044,7 +3044,7 @@
         "seat": 3,
         "card": {
           "suit": "Hearts",
-          "rank": "Four"
+          "rank": "Eight"
         }
       }
     },
@@ -3071,7 +3071,7 @@
         "seat": 0,
         "card": {
           "suit": "Hearts",
-          "rank": "Queen"
+          "rank": "Six"
         }
       }
     },
@@ -3080,7 +3080,7 @@
         "seat": 3,
         "card": {
           "suit": "Hearts",
-          "rank": "Eight"
+          "rank": "Four"
         }
       }
     },
@@ -3090,6 +3090,78 @@
         "card": {
           "suit": "Spades",
           "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Five"
         }
       }
     },
@@ -3124,143 +3196,8 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Spades",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
           "suit": "Clubs",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
           "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Two"
         }
       }
     },
@@ -3270,150 +3207,6 @@
         "card": {
           "suit": "Clubs",
           "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
         }
       }
     },
@@ -3430,8 +3223,179 @@
       "PlayCard": {
         "seat": 0,
         "card": {
+          "suit": "Clubs",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
           "suit": "Diamonds",
           "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
         }
       }
     },
@@ -3441,6 +3405,42 @@
         "card": {
           "suit": "Clubs",
           "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
         }
       }
     },
@@ -3553,7 +3553,34 @@
         "seat": 2,
         "card": {
           "suit": "Clubs",
-          "rank": "Jack"
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Four"
         }
       }
     },
@@ -3570,26 +3597,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
           "suit": "Diamonds",
-          "rank": "Two"
+          "rank": "Eight"
         }
       }
     },
@@ -3613,64 +3622,10 @@
     },
     {
       "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 2,
         "card": {
           "suit": "Hearts",
-          "rank": "Four"
+          "rank": "King"
         }
       }
     },
@@ -3679,7 +3634,7 @@
         "seat": 1,
         "card": {
           "suit": "Hearts",
-          "rank": "Six"
+          "rank": "Nine"
         }
       }
     },
@@ -3696,8 +3651,44 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Clubs",
-          "rank": "King"
+          "suit": "Hearts",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Five"
         }
       }
     },
@@ -3706,7 +3697,52 @@
         "seat": 2,
         "card": {
           "suit": "Clubs",
-          "rank": "Nine"
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
         }
       }
     },
@@ -3723,143 +3759,17 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
           "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
           "rank": "Queen"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 3,
         "card": {
           "suit": "Spades",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
           "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Six"
         }
       }
     },
@@ -3876,35 +3786,17 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
+          "suit": "Spades",
           "rank": "Five"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 2,
+        "seat": 0,
         "card": {
-          "suit": "Hearts",
-          "rank": "King"
+          "suit": "Diamonds",
+          "rank": "Two"
         }
       }
     },
@@ -3912,8 +3804,44 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Hearts",
+          "suit": "Spades",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
           "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
         }
       }
     },
@@ -3939,8 +3867,80 @@
       "PlayCard": {
         "seat": 3,
         "card": {
+          "suit": "Clubs",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
           "suit": "Spades",
           "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "King"
         }
       }
     },
@@ -4040,44 +4040,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
           "suit": "Clubs",
-          "rank": "King"
+          "rank": "Six"
         }
       }
     },
@@ -4095,7 +4059,187 @@
         "seat": 3,
         "card": {
           "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
           "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Five"
         }
       }
     },
@@ -4122,7 +4266,7 @@
         "seat": 0,
         "card": {
           "suit": "Spades",
-          "rank": "Five"
+          "rank": "Ten"
         }
       }
     },
@@ -4140,52 +4284,7 @@
         "seat": 2,
         "card": {
           "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
           "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Seven"
         }
       }
     },
@@ -4194,7 +4293,7 @@
         "seat": 2,
         "card": {
           "suit": "Spades",
-          "rank": "Ace"
+          "rank": "Six"
         }
       }
     },
@@ -4211,35 +4310,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Spades",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
+          "suit": "Diamonds",
           "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
         }
       }
     },
@@ -4256,8 +4328,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Ten"
+          "suit": "Clubs",
+          "rank": "Seven"
         }
       }
     },
@@ -4266,7 +4338,43 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Three"
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
         }
       }
     },
@@ -4283,8 +4391,26 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Hearts",
-          "rank": "Jack"
+          "suit": "Diamonds",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
         }
       }
     },
@@ -4302,133 +4428,7 @@
         "seat": 2,
         "card": {
           "suit": "Diamonds",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
           "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Queen"
         }
       }
     },
@@ -4535,115 +4535,16 @@
         "seat": 0,
         "card": {
           "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
           "rank": "Ace"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 3,
         "card": {
           "suit": "Spades",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
           "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
         }
       }
     },
@@ -4660,8 +4561,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Two"
+          "suit": "Spades",
+          "rank": "Jack"
         }
       }
     },
@@ -4670,16 +4571,7 @@
         "seat": 0,
         "card": {
           "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
+          "rank": "Four"
         }
       }
     },
@@ -4687,7 +4579,7 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Clubs",
+          "suit": "Spades",
           "rank": "Eight"
         }
       }
@@ -4705,44 +4597,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ten"
+          "suit": "Diamonds",
+          "rank": "Two"
         }
       }
     },
@@ -4759,6 +4615,78 @@
       "PlayCard": {
         "seat": 2,
         "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
           "suit": "Diamonds",
           "rank": "Four"
         }
@@ -4768,8 +4696,44 @@
       "PlayCard": {
         "seat": 1,
         "card": {
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
           "suit": "Clubs",
-          "rank": "Seven"
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Six"
         }
       }
     },
@@ -4779,6 +4743,15 @@
         "card": {
           "suit": "Clubs",
           "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Seven"
         }
       }
     },
@@ -4804,17 +4777,26 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Diamonds",
-          "rank": "King"
+          "suit": "Hearts",
+          "rank": "Three"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 0,
+        "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
+          "suit": "Spades",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
         }
       }
     },
@@ -4822,8 +4804,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
+          "suit": "Clubs",
+          "rank": "Seven"
         }
       }
     },
@@ -4832,7 +4814,7 @@
         "seat": 0,
         "card": {
           "suit": "Diamonds",
-          "rank": "Seven"
+          "rank": "Jack"
         }
       }
     },
@@ -4856,9 +4838,27 @@
     },
     {
       "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
+          "suit": "Clubs",
           "rank": "Ace"
         }
       }
@@ -4877,7 +4877,7 @@
         "seat": 1,
         "card": {
           "suit": "Clubs",
-          "rank": "Jack"
+          "rank": "Queen"
         }
       }
     },
@@ -4885,8 +4885,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Jack"
+          "suit": "Clubs",
+          "rank": "Four"
         }
       }
     },
@@ -4903,8 +4903,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Clubs",
-          "rank": "King"
+          "suit": "Hearts",
+          "rank": "Jack"
         }
       }
     },
@@ -4912,8 +4912,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Clubs",
-          "rank": "Queen"
+          "suit": "Hearts",
+          "rank": "Ace"
         }
       }
     },
@@ -4921,8 +4921,8 @@
       "PlayCard": {
         "seat": 0,
         "card": {
-          "suit": "Clubs",
-          "rank": "Five"
+          "suit": "Hearts",
+          "rank": "Nine"
         }
       }
     },
@@ -5022,8 +5022,35 @@
       "PlayCard": {
         "seat": 3,
         "card": {
+          "suit": "Clubs",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
           "suit": "Spades",
-          "rank": "Ace"
+          "rank": "Two"
         }
       }
     },
@@ -5041,6 +5068,78 @@
         "seat": 1,
         "card": {
           "suit": "Spades",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
           "rank": "Five"
         }
       }
@@ -5050,7 +5149,7 @@
         "seat": 0,
         "card": {
           "suit": "Spades",
-          "rank": "Two"
+          "rank": "Three"
         }
       }
     },
@@ -5058,53 +5157,125 @@
       "PlayCard": {
         "seat": 3,
         "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
           "suit": "Hearts",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
           "rank": "Queen"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 2,
+        "seat": 0,
         "card": {
-          "suit": "Hearts",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
+          "suit": "Diamonds",
           "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Jack"
         }
       }
     },
@@ -5112,7 +5283,43 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Clubs",
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
           "rank": "Ten"
         }
       }
@@ -5121,26 +5328,8 @@
       "PlayCard": {
         "seat": 2,
         "card": {
-          "suit": "Spades",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
           "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "King"
+          "rank": "Five"
         }
       }
     },
@@ -5148,17 +5337,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Hearts",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Four"
+          "suit": "Diamonds",
+          "rank": "Jack"
         }
       }
     },
@@ -5175,61 +5355,7 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Spades",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
           "suit": "Hearts",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
           "rank": "Nine"
         }
       }
@@ -5247,169 +5373,43 @@
       "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Clubs",
-          "rank": "Two"
+          "suit": "Hearts",
+          "rank": "Three"
         }
       }
     },
     {
       "PlayCard": {
         "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
         "card": {
           "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Clubs",
           "rank": "Eight"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 3,
+        "seat": 1,
         "card": {
-          "suit": "Diamonds",
+          "suit": "Hearts",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
           "rank": "King"
         }
       }
     },
     {
       "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
         "seat": 3,
         "card": {
-          "suit": "Diamonds",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
+          "suit": "Hearts",
           "rank": "Queen"
         }
       }
@@ -5532,267 +5532,6 @@
         "seat": 2,
         "card": {
           "suit": "Clubs",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Four"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Eight"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Six"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Hearts",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ace"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Queen"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Nine"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Two"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Spades",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Spades",
-          "rank": "Ten"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Jack"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Spades",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 0,
-        "card": {
-          "suit": "Clubs",
-          "rank": "King"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
-          "suit": "Clubs",
           "rank": "Five"
         }
       }
@@ -5801,35 +5540,8 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Spades",
-          "rank": "Three"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 3,
-        "card": {
-          "suit": "Diamonds",
-          "rank": "Five"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 2,
-        "card": {
           "suit": "Clubs",
-          "rank": "Seven"
-        }
-      }
-    },
-    {
-      "PlayCard": {
-        "seat": 1,
-        "card": {
-          "suit": "Spades",
-          "rank": "Four"
+          "rank": "Two"
         }
       }
     },
@@ -5838,7 +5550,16 @@
         "seat": 0,
         "card": {
           "suit": "Clubs",
-          "rank": "Eight"
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ten"
         }
       }
     },
@@ -5846,7 +5567,70 @@
       "PlayCard": {
         "seat": 3,
         "card": {
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
           "suit": "Spades",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
           "rank": "Eight"
         }
       }
@@ -5864,7 +5648,7 @@
       "PlayCard": {
         "seat": 1,
         "card": {
-          "suit": "Spades",
+          "suit": "Hearts",
           "rank": "Six"
         }
       }
@@ -5880,9 +5664,126 @@
     },
     {
       "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
         "seat": 3,
         "card": {
           "suit": "Spades",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
           "rank": "Five"
         }
       }
@@ -5907,18 +5808,593 @@
     },
     {
       "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Spades",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
         "seat": 0,
         "card": {
           "suit": "Hearts",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "Bid": {
+        "seat": 1,
+        "amount": 100
+      }
+    },
+    {
+      "Pass": {
+        "seat": 0
+      }
+    },
+    {
+      "Pass": {
+        "seat": 3
+      }
+    },
+    {
+      "Pass": {
+        "seat": 2
+      }
+    },
+    {
+      "Discard": {
+        "seat": 1,
+        "cards": [
+          {
+            "suit": "Spades",
+            "rank": "Two"
+          },
+          {
+            "suit": "Spades",
+            "rank": "King"
+          },
+          {
+            "suit": "Diamonds",
+            "rank": "Two"
+          },
+          {
+            "suit": "Clubs",
+            "rank": "Two"
+          }
+        ]
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Two"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
           "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Nine"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Hearts",
+          "rank": "Seven"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Eight"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Spades",
+          "rank": "Three"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Queen"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Ace"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Spades",
+          "rank": "Five"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Six"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Clubs",
+          "rank": "Four"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 1,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Jack"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 0,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "Ten"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 3,
+        "card": {
+          "suit": "Diamonds",
+          "rank": "King"
+        }
+      }
+    },
+    {
+      "PlayCard": {
+        "seat": 2,
+        "card": {
+          "suit": "Spades",
+          "rank": "Eight"
         }
       }
     }
   ],
   "final_scores": [
-    290,
-    1215
+    535,
+    1175
   ],
   "winner": "B",
-  "hands": 12
+  "hands": 13
 }

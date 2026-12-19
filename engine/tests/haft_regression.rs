@@ -1,7 +1,7 @@
 //! E2E audit regressions (part 1, 2026-12-11): Haft va Chahar edge cases
 //! — capture enumeration past 20 table numerals, initial-pool invariants,
 //! bot-match invariants (no illegal/stuck moves, 52-card accounting,
-//! hand points sum to 20 + 5 per net sur).
+//! hand points sum to 20 + 5 per sur).
 
 use hokm_engine::bot::choose_haft_va_chahar_action;
 use hokm_engine::card::{Card, Rank, Suit};
@@ -113,9 +113,9 @@ fn haft_bot_matches_hold_invariants() {
                             } = e
                             {
                                 // Pile points (13) + clubs majority (7) = 20;
-                                // surs add 5 per net sur (cancel rule).
-                                let net =
-                                    (surs[0].saturating_sub(surs[1]) + surs[1].saturating_sub(surs[0])) as u32;
+                                // surs add 5 each and never cancel
+                                // (owner rule 2026-12-19).
+                                let net = (surs[0] + surs[1]) as u32;
                                 assert_eq!(
                                     hand_points[0] + hand_points[1],
                                     20 + 5 * net,
@@ -176,19 +176,18 @@ fn haft_initial_pool_invariants_many_seeds() {
     }
 }
 
-/// Sur on the last deal must not score; sur with a Jack must not score.
+/// Every سور scores 5 (owner 2026-12-19); سورs never cancel.
 #[test]
 fn haft_sur_rules() {
-    // score_hand is the pure scorer: surs cancel, last-deal/jack
-    // exclusion lives in apply(); here check the scorer arithmetic.
+    // score_hand is the pure scorer; here check the scorer arithmetic.
     let rules = HaftVaChaharRuleSet::default();
     let captured = [
         vec![card(Suit::Clubs, Rank::Two), card(Suit::Diamonds, Rank::Ten)],
         vec![card(Suit::Spades, Rank::Jack)],
     ];
     // A: 2+3=5 pile, B: 1 pile; clubs 1 vs 0 -> A majority +7.
-    // Surs [1,0] net [1,0] -> A +5.
+    // Surs [1,0] -> A +5.
     assert_eq!(score_hand(&rules, &captured, [1, 0]), [17, 1]);
-    // Cancelling surs: [2,1] nets to [1,0].
-    assert_eq!(score_hand(&rules, &captured, [2, 1]), [17, 1]);
+    // Surs never cancel: [2,1] -> A +10, B +5.
+    assert_eq!(score_hand(&rules, &captured, [2, 1]), [22, 6]);
 }

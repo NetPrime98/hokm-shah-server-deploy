@@ -208,31 +208,38 @@ impl RoomRules {
             }
             Some(value)
         };
+        // Online rules are always the standard preset for the
+        // seat count (audit 2026-12-19): only player_count, the
+        // short target and stake_entry come from the client. A
+        // modified client must not impose non-standard scoring or
+        // bidding on quick-match strangers, and 2-player Shelem
+        // must use its preset (اعلام 65, شلم 240), not the
+        // 4-player defaults with player_count flipped.
+        let target = value
+            .as_ref()
+            .and_then(|v| v.get("match_target_points"))
+            .and_then(|t| t.as_u64())
+            .map(|t| t as u32)
+            .unwrap_or(Self::online_targets(game)[0]);
         let kind = match game {
-            GameKind::Hokm => {
-                let rules: HokmRuleSet = match value {
-                    Some(v) => serde_json::from_value(v).map_err(|_| invalid())?,
-                    None => HokmRuleSet::default(),
-                };
-                rules.validate().map_err(|_| invalid())?;
-                RoomRulesKind::Hokm(rules)
-            }
-            GameKind::Shelem => {
-                let rules: ShelemRuleSet = match value {
-                    Some(v) => serde_json::from_value(v).map_err(|_| invalid())?,
-                    None => ShelemRuleSet::default(),
-                };
-                rules.validate().map_err(|_| invalid())?;
-                RoomRulesKind::Shelem(rules)
-            }
-            GameKind::Haft => {
-                let rules: HaftVaChaharRuleSet = match value {
-                    Some(v) => serde_json::from_value(v).map_err(|_| invalid())?,
-                    None => HaftVaChaharRuleSet::default(),
-                };
-                rules.validate().map_err(|_| invalid())?;
-                RoomRulesKind::Haft(rules)
-            }
+            GameKind::Hokm => RoomRulesKind::Hokm(HokmRuleSet {
+                match_target_points: target,
+                player_count,
+                ..HokmRuleSet::default()
+            }),
+            GameKind::Shelem => RoomRulesKind::Shelem(ShelemRuleSet {
+                match_target_points: target,
+                ..if player_count == 2 {
+                    ShelemRuleSet::two_player()
+                } else {
+                    ShelemRuleSet::default()
+                }
+            }),
+            GameKind::Haft => RoomRulesKind::Haft(HaftVaChaharRuleSet {
+                match_target_points: target,
+                player_count,
+                ..HaftVaChaharRuleSet::default()
+            }),
         };
         Ok(RoomRules { kind, player_count, stake_entry })
     }
@@ -810,13 +817,20 @@ mod tests {
                 .code,
             "invalid_rules"
         );
-        // Invalid haft rules (cards_per_deal cannot tile the deck).
+        // Client rule fields are ignored online (standard preset,
+        // audit 2026-12-19): crafted sur exceptions / scoring
+        // cannot reach strangers.
         let bad = serde_json::to_value(HaftVaChaharRuleSet {
             cards_per_deal: 5,
+            sur_points: 999,
+            sur_cancels_opponent: true,
             ..Default::default()
         })
         .unwrap();
-        assert!(RoomRules::parse(GameKind::Haft, Some(bad)).is_err());
+        let parsed = RoomRules::parse(GameKind::Haft, Some(bad)).unwrap();
+        assert_eq!(parsed.to_json()["sur_points"], 5);
+        assert_eq!(parsed.to_json()["sur_cancels_opponent"], false);
+        assert_eq!(parsed.to_json()["cards_per_deal"], 4);
         // Custom valid rules.
         let custom = serde_json::to_value(HokmRuleSet {
             match_target_points: 3,
@@ -824,18 +838,22 @@ mod tests {
         })
         .unwrap();
         assert!(RoomRules::parse(GameKind::Hokm, Some(custom)).is_ok());
-        // Invalid: kot below normal win.
+        // Crafted kot values are standardized too.
         let bad = serde_json::to_value(HokmRuleSet {
             kot_points: 0,
+            match_target_points: 3,
             ..Default::default()
         })
         .unwrap();
-        assert_eq!(
-            RoomRules::parse(GameKind::Hokm, Some(bad))
-                .unwrap_err()
-                .code,
-            "invalid_rules"
-        );
+        let parsed = RoomRules::parse(GameKind::Hokm, Some(bad)).unwrap();
+        assert_eq!(parsed.to_json()["kot_points"], 2);
+        // 2-player Shelem preset: اعلام 65, شلم 240.
+        let mut value = RoomRules::parse(GameKind::Shelem, None).unwrap().to_json();
+        value["player_count"] = serde_json::json!(2);
+        value["match_target_points"] = serde_json::json!(330);
+        let parsed = RoomRules::parse(GameKind::Shelem, Some(value)).unwrap();
+        assert_eq!(parsed.to_json()["min_bid"], 65);
+        assert_eq!(parsed.to_json()["shelem_points"], 240);
         // Wrong game's rules shape.
         let shelem = serde_json::to_value(ShelemRuleSet::default()).unwrap();
         assert!(RoomRules::parse(GameKind::Hokm, Some(shelem)).is_err());

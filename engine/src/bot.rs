@@ -137,6 +137,12 @@ impl Memory {
         }
     }
 
+    fn mark_seen(&mut self, cards: &[Card]) {
+        for c in cards {
+            self.seen[suit_idx(c.suit)][c.rank as usize] = true;
+        }
+    }
+
     /// Cards of `suit` still unseen (in other hands / widow / discards).
     fn unseen_in_suit(&self, suit: Suit) -> usize {
         self.seen[suit_idx(suit)].iter().filter(|s| !**s).count()
@@ -407,7 +413,7 @@ fn choose_card_heuristic(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) ->
             // our king/ace and یار still plays last.
             let my_tricks = tricks_won[view.seat.team().index()];
             let opp_tricks = tricks_won[view.seat.team().other().index()];
-            let decisive = my_tricks >= 6 || opp_tricks >= 6;
+            let decisive = my_tricks + 1 >= view.rules.tricks_to_win_round || opp_tricks + 1 >= view.rules.tricks_to_win_round;
             let cover_worth = winning_card.rank.strength() >= Rank::Ten.strength()
                 || cheapest.rank.strength() <= Rank::Queen.strength()
                 || mem.is_master(cheapest)
@@ -440,7 +446,7 @@ fn choose_card_heuristic(view: &PlayerView, trump: Suit, tricks_won: [u8; 2]) ->
             winning_card.suit != trump && winning_card.rank.strength() <= Rank::Ten.strength();
         let my_tricks = tricks_won[view.seat.team().index()];
         let opp_tricks = tricks_won[view.seat.team().other().index()];
-        let decisive = my_tricks >= 6 || opp_tricks >= 6;
+        let decisive = my_tricks + 1 >= view.rules.tricks_to_win_round || opp_tricks + 1 >= view.rules.tricks_to_win_round;
         let cut_too_expensive = cut.rank.strength() >= Rank::King.strength()
             && trick_worthless
             && !last
@@ -463,14 +469,30 @@ fn lead_card(view: &PlayerView, trump: Suit, tricks_won: [u8; 2], mem: &Memory) 
     let me = view.seat;
     let my_tricks = tricks_won[me.team().index()] as i32;
     let opp_tricks = tricks_won[me.team().other().index()] as i32;
-    let unseen_trumps = mem.unseen_in_suit(trump);
+    let opp_cards: usize = Seat::active(view.player_count)
+        .iter()
+        .filter(|s| s.team() != me.team())
+        .map(|s| view.hand_counts[s.index()] as usize)
+        .sum();
+    let all_opp_void_trump = Seat::active(view.player_count)
+        .iter()
+        .filter(|s| s.team() != me.team())
+        .all(|s| mem.is_void(*s, trump));
+    let unseen_trumps = if all_opp_void_trump {
+        0
+    } else if view.player_count == 2 {
+        // 26 undealt cards are not opponent-held.
+        mem.unseen_in_suit(trump).min(opp_cards)
+    } else {
+        mem.unseen_in_suit(trump)
+    };
     let my_trumps: Vec<Card> = hand.iter().copied().filter(|c| c.suit == trump).collect();
 
     // Endgame: if we need one trick and hold a master, cash it. If the
     // opponents need one and we hold the trump ace, lead it to stop a
     // run (and protect against کوت when we have none yet).
     let masters: Vec<Card> = hand.iter().copied().filter(|c| mem.is_master(*c)).collect();
-    if my_tricks >= 6 || opp_tricks >= 6 {
+    if my_tricks + 1 >= view.rules.tricks_to_win_round as i32 || opp_tricks + 1 >= view.rules.tricks_to_win_round as i32 {
         if let Some(card) = masters
             .iter()
             .copied()
@@ -874,7 +896,7 @@ fn choose_shelem_card_heuristic(
     let rules = &view.rules;
     let hand = &view.own_hand;
     let legal = legal_cards(hand, &view.current_trick);
-    let mem = Memory::new(
+    let mut mem = Memory::new(
         &view.played_cards,
         &view.current_trick,
         hand,
@@ -882,6 +904,7 @@ fn choose_shelem_card_heuristic(
         trump,
         view.player_count,
     );
+    mem.mark_seen(&view.own_discards);
     let points = |card: &Card| rules.card_points(card.rank);
     // Points still needed: declarer team chasing the bid fights harder;
     // defenders fight hardest when declarer is close to making it.
@@ -1184,6 +1207,12 @@ pub fn casual_hokm_cards(view: &PlayerView, trump: Suit) -> Vec<Card> {
         .filter(|card| {
             let wins = wins_with(*card);
             if partner_winning {
+                // Never overtake یار when a non-winning card exists,
+                // even trump-led where every legal card is trump
+                // (audit 2026-12-19).
+                if wins && legal.iter().any(|c| !wins_with(*c)) {
+                    return false;
+                }
                 if has_low_duck
                     && (card.suit == trump || card.rank.strength() >= Rank::Queen.strength())
                 {
@@ -1566,7 +1595,7 @@ fn simulate_hokm(
             let winner = trick_winner(&trick, trump).unwrap();
             tricks[winner.team().index()] += 1;
             played.append(&mut trick);
-            if tricks[0] >= 7 || tricks[1] >= 7 || hands.iter().all(|h| h.is_empty()) {
+            if tricks[0] >= view.rules.tricks_to_win_round || tricks[1] >= view.rules.tricks_to_win_round || hands.iter().all(|h| h.is_empty()) {
                 break;
             }
             turn = winner;
@@ -1593,25 +1622,24 @@ fn simulate_hokm(
     let my = tricks[me.team().index()] as f64;
     let opp = tricks[me.team().other().index()] as f64;
     let hakem_team = view.hakem.team();
+    let need = view.rules.tricks_to_win_round as f64;
     let round_points = |team_tricks: f64, other: f64, is_hakem: bool| -> f64 {
-        if team_tricks >= 7.0 {
+        if team_tricks >= need {
             if other == 0.0 {
-                // 7-0: kot (2) — or hakem-kot (3) when the shut-out team
-                // is the hakem's team, i.e. we are NOT the hakem team.
                 if is_hakem {
-                    2.0
+                    view.rules.kot_points as f64
                 } else {
-                    3.0
+                    view.rules.hakem_kot_points as f64
                 }
             } else {
-                1.0
+                view.rules.normal_win_points as f64
             }
-        } else if other >= 7.0 && team_tricks == 0.0 && is_hakem {
-            -3.0 // hakem-kot: opponents score 3
-        } else if other >= 7.0 && team_tricks == 0.0 {
-            -2.0 // opponents' kot (hakem team won 7-0) scores 2
-        } else if other >= 7.0 {
-            -1.0
+        } else if other >= need && team_tricks == 0.0 && is_hakem {
+            -(view.rules.hakem_kot_points as f64)
+        } else if other >= need && team_tricks == 0.0 {
+            -(view.rules.kot_points as f64)
+        } else if other >= need {
+            -(view.rules.normal_win_points as f64)
         } else {
             0.0
         }
@@ -1625,6 +1653,18 @@ fn simulate_hokm(
     } else {
         0.0
     };
+    // Match score matters (audit 2026-12-19): at match point a
+    // safe normal win beats a risky kot line, and conceding the
+    // round loses the match.
+    let target = view.rules.match_target_points as f64;
+    let my_score = view.scores[me.team().index()] as f64;
+    let opp_score = view.scores[me.team().other().index()] as f64;
+    if pts > 0.0 && my_score + pts >= target {
+        return 100.0 + (my - opp) * 0.1;
+    }
+    if pts < 0.0 && opp_score - pts >= target {
+        return -100.0 + (my - opp) * 0.1;
+    }
     pts * 4.0 + (my - opp) + kot_pressure
 }
 
@@ -1685,7 +1725,7 @@ fn choose_shelem_card(
     if legal.len() <= 1 {
         return heuristic;
     }
-    let mem = Memory::new(
+    let mut mem = Memory::new(
         &view.played_cards,
         &view.current_trick,
         &view.own_hand,
@@ -1693,6 +1733,7 @@ fn choose_shelem_card(
         trump,
         view.player_count,
     );
+    mem.mark_seen(&view.own_discards);
     let cands = candidates(&legal, heuristic);
     let mut rng = XorShift(view_seed(
         &view.own_hand,
@@ -1756,6 +1797,16 @@ fn simulate_shelem(
     let me = view.seat;
     let rules = &view.rules;
     let mut points = points_taken;
+    // Declarer knows their buried discards (own_discards): count
+    // their value toward the bid margin instead of guessing.
+    if me == declarer && rules.discards_to_declarer && !view.own_discards.is_empty() {
+        points[declarer.team().index()] += rules.trick_points
+            + view
+                .own_discards
+                .iter()
+                .map(|c| rules.card_points(c.rank))
+                .sum::<u32>();
+    }
     let mut tricks = [0u8; 2];
     if let ShelemViewPhase::Playing { tricks_won, .. } = &view.phase {
         tricks = *tricks_won;
@@ -1859,6 +1910,11 @@ fn sim_shelem_view(
         current_trick: trick.to_vec(),
         last_trick: None,
         played_cards: played.to_vec(),
+        own_discards: if seat == declarer {
+            base.own_discards.clone()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -2054,6 +2110,7 @@ mod tests {
             current_trick: trick,
             last_trick: None,
             played_cards: vec![],
+            own_discards: vec![],
         }
     }
 
@@ -2552,19 +2609,14 @@ fn haft_capture_value(view: &HaftVaChaharPlayerView, card: Card, set: &[Card]) -
         .filter(|c| !set.contains(c))
         .collect();
     if !leftover.is_empty() {
+        // Any leftover point numeral is capturable (subset to 11
+        // or a Jack sweep); face points by matching face/Jack.
+        // The old pair-to-11 test was inverted (audit 2026-12-19).
         let capturable_points: u32 = leftover
             .iter()
             .filter(|c| {
-                crate::haft_va_chahar::capture_value(c.rank)
-                    .map(|v| 11u8.saturating_sub(v))
-                    .map(|need| {
-                        leftover.iter().any(|o| {
-                            o != *c
-                                && crate::haft_va_chahar::capture_value(o.rank)
-                                    == Some(need)
-                        })
-                    })
-                    .unwrap_or(false)
+                crate::haft_va_chahar::capture_value(c.rank).is_some()
+                    || c.rank == Rank::Jack
                     || leftover
                         .iter()
                         .any(|o| o != *c && o.rank == c.rank && c.rank.strength() >= 11)
@@ -2592,19 +2644,21 @@ pub fn choose_haft_va_chahar_action(view: &HaftVaChaharPlayerView) -> Option<Haf
         }
     }
     if let Some((value, card, set)) = best {
-        // A سرباز sweep of a near-empty, pointless table is wasteful when
-        // another card can trail safely and capture is not forced by a
-        // better option; must-capture rules still bind when it is the
-        // only capture. Keep it simple: take captures worth >= 0, and
-        // always take when must_capture and no alternative trail exists
-        // that avoids capture... standard rules: capture is mandatory
-        // when able, so any capture must be taken.
-        let _ = value;
-        return Some(HaftAction::PlayCard {
-            seat: view.seat,
-            card,
-            capture: set,
-        });
+        // Capture binds only the chosen card: trailing another
+        // card is legal, so a poor capture (Jack sweep of a
+        // pointless 3) must not waste honours when a safe trail
+        // exists (audit 2026-12-19).
+        let has_trail = view
+            .own_hand
+            .iter()
+            .any(|c| legal_captures(&view.table, *c).is_empty());
+        if value >= 25 || !has_trail || view.rules.must_capture {
+            return Some(HaftAction::PlayCard {
+                seat: view.seat,
+                card,
+                capture: set,
+            });
+        }
     }
     // No capture: trail the safest card — avoid point cards, clubs, and
     // cards that let the next player capture richly (e.g. trailing a 10
@@ -2651,6 +2705,21 @@ pub fn choose_haft_va_chahar_action(view: &HaftVaChaharPlayerView) -> Option<Haf
             }
             if need > 0 && subset(need, &table_values) {
                 score += 80 + pile_points(&view.rules, &view.table) as i32 * 10;
+            }
+            // Trailed card + a table subset summing <=10 is taken
+            // together by the complement card (trail 5 onto 5 ->
+            // Ace takes both; audit 2026-12-19).
+            let mut subset_sums = [false; 11];
+            subset_sums[0] = true;
+            for tv in &table_values {
+                for sum in (0..=10usize).rev() {
+                    if subset_sums[sum] && sum + *tv as usize <= 10 {
+                        subset_sums[sum + *tv as usize] = true;
+                    }
+                }
+            }
+            if (1..=(10u8.saturating_sub(v))).any(|s| subset_sums[s as usize]) {
+                score += 60 + pile_points(&view.rules, &view.table) as i32 * 8;
             }
         }
         if card.rank.strength() >= 11

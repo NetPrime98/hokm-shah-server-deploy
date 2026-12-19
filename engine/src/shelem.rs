@@ -452,6 +452,14 @@ fn bid(state: &State, seat: Seat, amount: u32) -> Result<(State, Vec<Event>), Ru
         Phase::Bidding(b) => b,
         _ => return Err(RuleError::WrongPhase),
     };
+    // Out-of-range seat must error, never panic indexing
+    // `passed` (audit 2026-12-19).
+    if seat.index() >= state.rules.player_count as usize {
+        return Err(RuleError::NotYourTurn {
+            expected: bidding.turn,
+            got: seat,
+        });
+    }
     if bidding.passed[seat.index()] {
         return Err(RuleError::AlreadyPassed { seat });
     }
@@ -514,6 +522,14 @@ fn pass(state: &State, seat: Seat) -> Result<(State, Vec<Event>), RuleError> {
         Phase::Bidding(b) => b,
         _ => return Err(RuleError::WrongPhase),
     };
+    // Out-of-range seat must error, never panic indexing
+    // `passed` (audit 2026-12-19).
+    if seat.index() >= state.rules.player_count as usize {
+        return Err(RuleError::NotYourTurn {
+            expected: bidding.turn,
+            got: seat,
+        });
+    }
     if bidding.passed[seat.index()] {
         return Err(RuleError::AlreadyPassed { seat });
     }
