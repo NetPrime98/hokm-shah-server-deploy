@@ -1295,6 +1295,14 @@ pub fn casual_shelem_cards(view: &ShelemPlayerView, trump: Suit) -> Vec<Card> {
             let is_feed =
                 matches!(card.rank, Rank::Ten | Rank::Five) && card.suit != trump;
             if partner_winning {
+                // Persona mistakes must never overtake یار's winning
+                // card when any non-winning legal card exists. This
+                // includes trump-led tricks (where every legal card
+                // is trump) and a point card that would feed points
+                // only by taking the trick away from یار.
+                if wins && legal.iter().any(|c| !wins_with(*c)) {
+                    return false;
+                }
                 if has_low_duck && !(last && is_feed) {
                     if card.suit == trump
                         || view.rules.card_points(card.rank) > 0
@@ -2299,6 +2307,42 @@ mod tests {
         );
     }
 
+    /// Persona mistakes in Shelem must not come over یار's winner:
+    /// neither with a higher trump on a trump lead, nor with the ace
+    /// when a non-winning honour/point card can be ducked instead.
+    #[test]
+    fn casual_shelem_never_overtakes_partner_winner() {
+        let trump_led = shelem_view(
+            vec![
+                Card::new(Suit::Spades, Rank::King),
+                Card::new(Suit::Spades, Rank::Three),
+            ],
+            vec![
+                pc(2, Suit::Spades, Rank::Queen),
+                pc(3, Suit::Spades, Rank::Five),
+            ],
+        );
+        assert_eq!(
+            casual_shelem_cards(&trump_led, Suit::Spades),
+            vec![Card::new(Suit::Spades, Rank::Three)]
+        );
+
+        let ace_over_partner = shelem_view(
+            vec![
+                Card::new(Suit::Hearts, Rank::Ace),
+                Card::new(Suit::Hearts, Rank::Queen),
+                Card::new(Suit::Hearts, Rank::Ten),
+            ],
+            vec![
+                pc(2, Suit::Hearts, Rank::King),
+                pc(3, Suit::Hearts, Rank::Five),
+            ],
+        );
+        let casual = casual_shelem_cards(&ace_over_partner, Suit::Spades);
+        assert!(!casual.contains(&Card::new(Suit::Hearts, Rank::Ace)));
+        assert!(casual.contains(&Card::new(Suit::Hearts, Rank::Queen)));
+    }
+
     /// Casual (easy) set never contains the ace-wasting play.
     #[test]
     fn casual_set_excludes_ace_waste() {
@@ -2519,6 +2563,51 @@ mod tests {
             #[allow(unreachable_patterns)]
             other => panic!("expected capture, got {other:?}"),
         }
+        // must_capture binds the chosen card, not the whole hand:
+        // a Jack sweep of a lone pointless 3 is a poor capture, so
+        // the professional bot trails another card instead.
+        let view = haft_view(
+            vec![
+                Card::new(Suit::Diamonds, Rank::Jack),
+                Card::new(Suit::Hearts, Rank::Three),
+                Card::new(Suit::Hearts, Rank::Queen),
+            ],
+            vec![Card::new(Suit::Clubs, Rank::Three)],
+        );
+        assert!(view.rules.must_capture);
+        assert_eq!(
+            choose_haft_va_chahar_action(&view).unwrap(),
+            HaftAction::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Hearts, Rank::Three),
+                capture: Vec::new(),
+            }
+        );
+        // Regression: when trailing past a poor Jack sweep, the
+        // trail card itself must have no capture. Here the 8 could
+        // capture the 3 and scores cheaper as a trail than the 7 of
+        // clubs, but playing it without capturing is MustCapture;
+        // the only legal trail is the 7.
+        let view = haft_view(
+            vec![
+                Card::new(Suit::Diamonds, Rank::Jack),
+                Card::new(Suit::Hearts, Rank::Eight),
+                Card::new(Suit::Clubs, Rank::Seven),
+            ],
+            vec![
+                Card::new(Suit::Clubs, Rank::Three),
+                Card::new(Suit::Diamonds, Rank::Ten),
+                Card::new(Suit::Hearts, Rank::King),
+            ],
+        );
+        assert_eq!(
+            choose_haft_va_chahar_action(&view).unwrap(),
+            HaftAction::PlayCard {
+                seat: Seat(0),
+                card: Card::new(Suit::Clubs, Rank::Seven),
+                capture: Vec::new(),
+            }
+        );
         // Casual set: only the low trail, no honours.
         let view = haft_view(
             vec![
@@ -2645,14 +2734,15 @@ pub fn choose_haft_va_chahar_action(view: &HaftVaChaharPlayerView) -> Option<Haf
     }
     if let Some((value, card, set)) = best {
         // Capture binds only the chosen card: trailing another
-        // card is legal, so a poor capture (Jack sweep of a
-        // pointless 3) must not waste honours when a safe trail
+        // card is legal even when must_capture is on. Ordinary
+        // captures are still taken, but a poor Jack sweep (a lone
+        // pointless 3) must not waste the سرباز when a safe trail
         // exists (audit 2026-12-19).
         let has_trail = view
             .own_hand
             .iter()
             .any(|c| legal_captures(&view.table, *c).is_empty());
-        if value >= 25 || !has_trail || view.rules.must_capture {
+        if value >= 25 || !has_trail || card.rank != Rank::Jack {
             return Some(HaftAction::PlayCard {
                 seat: view.seat,
                 card,
@@ -2729,7 +2819,25 @@ pub fn choose_haft_va_chahar_action(view: &HaftVaChaharPlayerView) -> Option<Haf
         }
         score
     };
-    let card = view.own_hand.iter().min_by_key(|c| trail_score(c))?;
+    // must_capture binds the played card: a trail may only use a
+    // card that itself has no capture. Choosing the cheapest card
+    // from the whole hand could pick a capturing card and play it
+    // with an empty capture, which the engine rejects.
+    let trail_candidates: Vec<Card> = if view.rules.must_capture {
+        view.own_hand
+            .iter()
+            .copied()
+            .filter(|c| legal_captures(&view.table, *c).is_empty())
+            .collect()
+    } else {
+        view.own_hand.clone()
+    };
+    let trail_candidates: &[Card] = if trail_candidates.is_empty() {
+        &view.own_hand
+    } else {
+        &trail_candidates
+    };
+    let card = trail_candidates.iter().min_by_key(|c| trail_score(c))?;
     Some(HaftAction::PlayCard {
         seat: view.seat,
         card: *card,

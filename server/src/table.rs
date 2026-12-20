@@ -37,26 +37,43 @@ pub enum SeatAssignment {
 #[derive(Debug)]
 pub enum TableCmd {
     /// A client intent with its per-seat sequence number.
-    Intent { seat: u8, seq: u64, intent: Intent },
+    /// `tx` identifies the sending socket: an intent queued on
+    /// a socket that has since dropped / been replaced by a
+    /// reconnect is stale and must be rejected, never applied
+    /// to the healthy new seat.
+    Intent {
+        seat: u8,
+        seq: u64,
+        intent: Intent,
+        tx: mpsc::Sender<String>,
+    },
     /// (Re)attach a socket to a seat; actor replies with full resync.
     Connect { seat: u8, tx: mpsc::Sender<String> },
     /// Socket dropped; the match pauses for the reconnect
-    /// window, then closes (no bot takeover).
-    Disconnect { seat: u8 },
+    /// window, then closes (no bot takeover). Only honoured
+    /// when `tx` is still the seat's current socket — a late
+    /// disconnect from an old socket must not cut the healthy
+    /// seat a reconnect already reattached.
+    Disconnect { seat: u8, tx: mpsc::Sender<String> },
     /// App backgrounded/foregrounded. Away pauses the match.
-    Presence { seat: u8, away: bool },
+    Presence {
+        seat: u8,
+        away: bool,
+        tx: mpsc::Sender<String>,
+    },
     /// Voluntary exit mid-match (owner 2026-12-18): bot takes
     /// the seat permanently, user cannot re-enter this match
     /// and gets no reward; play continues for everyone else.
-    Leave { seat: u8 },
+    Leave { seat: u8, tx: mpsc::Sender<String> },
     /// Ask for a fresh full state for one seat.
-    Resync { seat: u8 },
+    Resync { seat: u8, tx: mpsc::Sender<String> },
     /// Relay table chat from a seat (already sanitized/filtered).
     Chat {
         seat: u8,
         kind: String,
         text: String,
         phrase_id: Option<String>,
+        tx: mpsc::Sender<String>,
     },
     /// A real human takes over a persona seat mid-game
     /// (owner 2026-12-16): same hand, same score, play goes on.
@@ -71,6 +88,7 @@ pub enum TableCmd {
         seat: u8,
         muted_seat: u8,
         muted: bool,
+        tx: mpsc::Sender<String>,
     },
 }
 
@@ -559,6 +577,11 @@ struct ActorSeat {
 }
 
 impl ActorSeat {
+    /// Is `tx` this seat's current socket? Commands arriving
+    /// on any other (dropped/replaced) socket are stale.
+    fn is_current(&self, tx: &mpsc::Sender<String>) -> bool {
+        self.tx.as_ref().is_some_and(|t| t.same_channel(tx))
+    }
     fn persona(&self) -> Option<usize> {
         match self.assignment {
             SeatAssignment::Bot(idx) => Some(idx),
@@ -686,7 +709,8 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         .into_iter()
         .zip(initial_tx)
         .map(|(assignment, tx)| {
-            let connected = matches!(assignment, SeatAssignment::Bot(_)) || tx.is_some();
+            let is_bot = matches!(assignment, SeatAssignment::Bot(_));
+            let connected = is_bot || tx.is_some();
             ActorSeat {
                 assignment,
                 tx,
@@ -694,7 +718,16 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 afk: false,
                 spectator: false,
                 consecutive_timeouts: 0,
-                disconnected_at: None,
+                // A human seat spawned without a live socket
+                // (dropped in the queue / at the start moment)
+                // is absent from birth: the match pauses and
+                // the reconnect window runs — it must never sit
+                // "connected" burning turn lights as a dead seat.
+                disconnected_at: if connected {
+                    None
+                } else {
+                    Some(Instant::now())
+                },
                 away_since: None,
                 last_seq: 0,
                 muted: std::collections::HashSet::new(),
@@ -712,6 +745,20 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     let mut current_turn = state.turn_seat();
     let mut aborted = false;
     let mut move_no: u64 = 0;
+    // Remaining turn-clock time frozen while any human is
+    // absent. Reconnect/presence resume from the frozen
+    // remainder — never a fresh full clock — so repeated
+    // disconnect/reconnect cannot stretch the turn forever.
+    let mut paused_remaining: Option<Duration> = None;
+    freeze_clock(
+        &mut paused_remaining,
+        &state,
+        &seats,
+        turn_since,
+        turn_timeout,
+        &spawn.config,
+        move_no,
+    );
 
     broadcast(&spawn, game, &state, &seats, initial_events, None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
 
@@ -737,23 +784,8 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             .map(|t| t + spawn.config.reconnect_window);
         let wake = match absent_deadline {
             Some(deadline) => Some(deadline),
-            None => turn.map(|seat| {
-                match seats.get(seat.index()) {
-                    Some(s) if s.bot_controlled() => {
-                        // Persona think time: each recurring
-                        // player has their own speed, jittered
-                        // per move (owner 2026-12-16).
-                        let delay = match s.persona() {
-                            Some(idx) => Duration::from_millis(
-                                crate::personas::think_delay_ms(idx, move_no),
-                            ),
-                            None => spawn.config.bot_delay,
-                        };
-                        turn_since + delay
-                    }
-                    _ => turn_since + turn_timeout,
-                }
-            }),
+            None => turn_wake_duration(&state, &seats, turn_timeout, &spawn.config, move_no)
+                .map(|dur| turn_since + dur),
         };
         let cmd = match wake {
             Some(deadline) => {
@@ -765,11 +797,30 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             None => rx.recv().await,
         };
         match cmd {
-            Some(TableCmd::Intent { seat, seq, intent }) => {
-                // Acting means present again.
+            Some(TableCmd::Intent {
+                seat,
+                seq,
+                intent,
+                tx,
+            }) => {
+                // Acting on the current socket means present
+                // again (resume from the frozen remainder). A
+                // stale-socket intent is rejected in
+                // handle_intent and must not clear away/pause.
                 if let Some(s) = seats.get_mut(seat as usize) {
-                    s.away_since = None;
+                    if s.is_current(&tx) {
+                        s.away_since = None;
+                    }
                 }
+                resume_clock(
+                    &mut paused_remaining,
+                    &state,
+                    &seats,
+                    &mut turn_since,
+                    turn_timeout,
+                    &spawn.config,
+                    move_no,
+                );
                 let log_len = action_log.len();
                 handle_intent(
                     &spawn,
@@ -780,6 +831,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     seat,
                     seq,
                     intent,
+                    &tx,
                 );
                 if action_log.len() != log_len {
                     // Fresh clock for the next decision even when
@@ -792,29 +844,43 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             }
             Some(TableCmd::Connect { seat, tx }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
-                    // Only a real absent→present transition resets
-                    // the turn clock; a duplicate connect/presence
-                    // heartbeat must not keep pushing the bot's
-                    // move (or the human clock) back forever.
-                    let was_absent = s.absent_since().is_some();
                     s.tx = Some(tx);
                     s.connected = true;
                     s.disconnected_at = None;
                     s.away_since = None;
                     // Back inside the window (past it the match
-                    // already closed): seat/turn theirs, full clock.
+                    // already closed): seat/turn theirs again.
                     // A spectator stays a spectator: reconnecting
                     // never takes the seat back from the bot.
                     if !s.spectator {
                         s.afk = false;
                     }
-                    if was_absent {
-                        turn_since = Instant::now();
-                    }
                 }
+                // Resume only when the LAST absent human is back,
+                // and from the frozen remainder: a duplicate
+                // connect or a reconnect loop must not keep
+                // pushing the deadline back (clock stretching).
+                resume_clock(
+                    &mut paused_remaining,
+                    &state,
+                    &seats,
+                    &mut turn_since,
+                    turn_timeout,
+                    &spawn.config,
+                    move_no,
+                );
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
-            Some(TableCmd::Disconnect { seat }) => {
+            Some(TableCmd::Disconnect { seat, tx }) => {
+                // Stale socket: a reconnect already reattached a
+                // healthy socket to this seat. The old socket
+                // finally dropping must not cut it.
+                let current = seats
+                    .get(seat as usize)
+                    .map_or(false, |s| s.is_current(&tx));
+                if !current {
+                    continue;
+                }
                 if let Some(s) = seats.get_mut(seat as usize) {
                     s.tx = None;
                     s.connected = false;
@@ -822,26 +888,69 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.disconnected_at = Some(Instant::now());
                     }
                 }
+                freeze_clock(
+                    &mut paused_remaining,
+                    &state,
+                    &seats,
+                    turn_since,
+                    turn_timeout,
+                    &spawn.config,
+                    move_no,
+                );
                 // Match pauses (see wake-up above).
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
-            Some(TableCmd::Presence { seat, away }) => {
+            Some(TableCmd::Presence { seat, away, tx }) => {
+                let current = seats
+                    .get(seat as usize)
+                    .map_or(false, |s| s.is_current(&tx));
+                if !current {
+                    continue;
+                }
                 if let Some(s) = seats.get_mut(seat as usize) {
                     if away {
                         if s.away_since.is_none() {
                             s.away_since = Some(Instant::now());
                         }
-                    } else if s.away_since.take().is_some() {
-                        // Resume with a full turn clock — only on a
-                        // real away→present transition (the client
-                        // heartbeat re-sends presence; that must not
-                        // delay the bot's move, owner 2026-12-17).
-                        turn_since = Instant::now();
+                    } else {
+                        s.away_since = None;
                     }
+                }
+                if away {
+                    freeze_clock(
+                        &mut paused_remaining,
+                        &state,
+                        &seats,
+                        turn_since,
+                        turn_timeout,
+                        &spawn.config,
+                        move_no,
+                    );
+                } else {
+                    // Resume from the frozen remainder only on a
+                    // real away→present transition with nobody
+                    // else absent (the client heartbeat re-sends
+                    // presence; that must not delay the bot's
+                    // move or stretch the clock, owner 2026-12-17).
+                    resume_clock(
+                        &mut paused_remaining,
+                        &state,
+                        &seats,
+                        &mut turn_since,
+                        turn_timeout,
+                        &spawn.config,
+                        move_no,
+                    );
                 }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
-            Some(TableCmd::Leave { seat }) => {
+            Some(TableCmd::Leave { seat, tx }) => {
+                let current = seats
+                    .get(seat as usize)
+                    .map_or(false, |s| s.is_current(&tx));
+                if !current {
+                    continue;
+                }
                 if let Some(s) = seats.get_mut(seat as usize) {
                     if !s.is_bot() {
                         s.spectator = true;
@@ -853,9 +962,26 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.away_since = None;
                     }
                 }
+                // The leaver no longer pauses the match; if they
+                // were the last absent human, resume frozen time.
+                resume_clock(
+                    &mut paused_remaining,
+                    &state,
+                    &seats,
+                    &mut turn_since,
+                    turn_timeout,
+                    &spawn.config,
+                    move_no,
+                );
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
-            Some(TableCmd::Resync { seat }) => {
+            Some(TableCmd::Resync { seat, tx }) => {
+                let current = seats
+                    .get(seat as usize)
+                    .map_or(false, |s| s.is_current(&tx));
+                if !current {
+                    continue;
+                }
                 // Resync must NOT clear the away flag: the client
                 // watchdog kept resyncing while backgrounded, which
                 // unpaused the match and let the turn clock play
@@ -879,18 +1005,30 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 kind,
                 text,
                 phrase_id,
+                tx,
             }) => {
                 // Spectator: watch or leave only — no kri, no chat
-                // (owner 2026-12-18).
-                if seats.get(seat as usize).map_or(false, |s| s.spectator) {
+                // (owner 2026-12-18). Stale socket: dropped.
+                if seats
+                    .get(seat as usize)
+                    .map_or(true, |s| s.spectator || !s.is_current(&tx))
+                {
                     continue;
                 }
-                // Chatting means present (same stuck-away guard).
+                // Chatting means present (same stuck-away guard),
+                // resuming from the frozen remainder.
                 if let Some(s) = seats.get_mut(seat as usize) {
-                    if s.away_since.take().is_some() {
-                        turn_since = Instant::now();
-                    }
+                    s.away_since = None;
                 }
+                resume_clock(
+                    &mut paused_remaining,
+                    &state,
+                    &seats,
+                    &mut turn_since,
+                    turn_timeout,
+                    &spawn.config,
+                    move_no,
+                );
                 relay_chat(&seats, seat, &kind, &text, phrase_id);
             }
             Some(TableCmd::ReplaceBot {
@@ -905,24 +1043,52 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                             user_id,
                             display_name,
                         };
+                        s.connected = !tx.is_closed();
+                        s.disconnected_at = if s.connected {
+                            None
+                        } else {
+                            Some(Instant::now())
+                        };
                         s.tx = Some(tx);
-                        s.connected = true;
                         s.afk = false;
                         s.spectator = false;
-                        s.disconnected_at = None;
                         s.away_since = None;
                         s.last_seq = 0;
+                    }
+                }
+                // Fresh clock only if the new human is on turn
+                // (they need time to see their hand); replacing
+                // a bot on someone else's turn must not stretch
+                // that player's clock. While paused, the frozen
+                // remainder becomes a full clock for them.
+                if state.turn_seat().map(|t| t.index()) == Some(seat as usize) {
+                    if paused_remaining.is_some() {
+                        paused_remaining = Some(turn_timeout);
+                    } else {
                         turn_since = Instant::now();
                     }
                 }
+                freeze_clock(
+                    &mut paused_remaining,
+                    &state,
+                    &seats,
+                    turn_since,
+                    turn_timeout,
+                    &spawn.config,
+                    move_no,
+                );
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
             Some(TableCmd::Mute {
                 seat,
                 muted_seat,
                 muted,
+                tx,
             }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
+                    if !s.is_current(&tx) {
+                        continue;
+                    }
                     if muted {
                         s.muted.insert(muted_seat);
                     } else {
@@ -1137,13 +1303,65 @@ fn handle_intent(
     seat: u8,
     seq: u64,
     intent: Intent,
+    tx: &mpsc::Sender<String>,
 ) {
+    let (is_bot, is_current, any_absent) = match seats.get(seat as usize) {
+        Some(s) => (
+            s.is_bot(),
+            s.is_current(tx),
+            seats.iter().any(|x| x.absent_since().is_some()),
+        ),
+        None => return,
+    };
+    if is_bot {
+        return;
+    }
+    if !is_current {
+        // Stale action: queued on a socket that dropped (or was
+        // replaced by a reconnect) before it reached the table.
+        // Reject it — seq is NOT consumed, so the same move can
+        // be made deliberately on the live socket — and never
+        // apply it to the healthy seat.
+        let _ = tx.try_send(
+            ProtocolError::new(
+                "stale_connection",
+                "اتصال قبلی قطع شده؛ حرکتت اعمال نشد، دوباره بزن",
+            )
+            .to_server_msg()
+            .to_wire(),
+        );
+        return;
+    }
+    if any_absent {
+        // The match is paused while a human is absent: no move
+        // may land (it would be stale by resume time and would
+        // move the clock under the absent player). Seq is not
+        // consumed; resync so the client reverts any optimistic
+        // card and can retry after the match resumes.
+        send_to(
+            seats,
+            seat,
+            &ProtocolError::new(
+                "match_paused",
+                "بازی موقتاً متوقفه چون یکی از بازیکن‌ها قطع شده",
+            )
+            .to_server_msg(),
+        );
+        send_state(
+            spawn,
+            game,
+            state,
+            seats,
+            seat,
+            serde_json::json!([]),
+            None,
+            None,
+        );
+        return;
+    }
     let Some(actor_seat) = seats.get_mut(seat as usize) else {
         return;
     };
-    if actor_seat.is_bot() {
-        return;
-    }
     if actor_seat.spectator {
         // Spectator: no moves, ever (owner 2026-12-18).
         send_to(
@@ -1256,6 +1474,77 @@ fn send_to(seats: &[ActorSeat], seat: u8, msg: &ServerMsg) {
     }
 }
 
+/// How long the current turn may run before the actor wakes:
+/// persona think time for a bot-controlled seat, the human
+/// turn clock otherwise. `None` when the match is over.
+fn turn_wake_duration(
+    state: &GameState,
+    seats: &[ActorSeat],
+    turn_timeout: Duration,
+    config: &ServerConfig,
+    move_no: u64,
+) -> Option<Duration> {
+    let seat = state.turn_seat()?;
+    match seats.get(seat.index()) {
+        Some(s) if s.bot_controlled() => Some(match s.persona() {
+            // Persona think time: each recurring player has
+            // their own speed, jittered per move (2026-12-16).
+            Some(idx) => {
+                Duration::from_millis(crate::personas::think_delay_ms(idx, move_no))
+            }
+            None => config.bot_delay,
+        }),
+        _ => Some(turn_timeout),
+    }
+}
+
+/// Freezes the remaining turn time when the first human goes
+/// absent. Later absences do not re-freeze (the remainder is
+/// already held), so the clock can never gain time.
+fn freeze_clock(
+    paused_remaining: &mut Option<Duration>,
+    state: &GameState,
+    seats: &[ActorSeat],
+    turn_since: Instant,
+    turn_timeout: Duration,
+    config: &ServerConfig,
+    move_no: u64,
+) {
+    if paused_remaining.is_some() || !seats.iter().any(|s| s.absent_since().is_some()) {
+        return;
+    }
+    if let Some(dur) = turn_wake_duration(state, seats, turn_timeout, config, move_no) {
+        *paused_remaining = Some(
+            (turn_since + dur).saturating_duration_since(Instant::now()),
+        );
+    }
+}
+
+/// Resumes a frozen turn clock once nobody is absent, from
+/// exactly the frozen remainder. Repeated disconnect /
+/// reconnect / presence heartbeats therefore cannot stretch
+/// the turn: paused wall-time is excluded, nothing is added.
+fn resume_clock(
+    paused_remaining: &mut Option<Duration>,
+    state: &GameState,
+    seats: &[ActorSeat],
+    turn_since: &mut Instant,
+    turn_timeout: Duration,
+    config: &ServerConfig,
+    move_no: u64,
+) {
+    if seats.iter().any(|s| s.absent_since().is_some()) {
+        return;
+    }
+    if let Some(remaining) = paused_remaining.take() {
+        let dur = turn_wake_duration(state, seats, turn_timeout, config, move_no)
+            .unwrap_or(turn_timeout);
+        *turn_since = (Instant::now() + remaining)
+            .checked_sub(dur)
+            .unwrap_or_else(Instant::now);
+    }
+}
+
 /// Absolute turn-timer deadline (unix ms) for the client countdown.
 /// Computed from when the turn actually began — never "now + 30s" on
 /// every broadcast, which reset the visible ring on each presence /
@@ -1305,7 +1594,11 @@ fn send_state(
         view: state.view_json(Seat(seat)),
         events,
         seats: seat_infos(seats),
-        turn_deadline_ms,
+        // A spectator never gets a turn deadline: the bot owns
+        // their seat, so no countdown may imply «نوبت توئه».
+        turn_deadline_ms: if s.spectator { None } else { turn_deadline_ms },
+        your_turn: !s.spectator
+            && state.turn_seat().map(|t| t.index()) == Some(seat as usize),
         spectator: s.spectator,
     };
     if let Err(err) = tx.try_send(msg.to_wire()) {
@@ -1476,10 +1769,225 @@ mod tests {
                         }
                     }
                     spectator = v["spectator"].as_bool().unwrap_or(false);
+                    if spectator {
+                        // Spectator must never be told it is
+                        // their turn, even when the bot playing
+                        // their seat is on turn.
+                        assert_eq!(v["your_turn"], false, "{game:?} spectator your_turn");
+                        assert!(v.get("turn_deadline_ms").is_none(), "{game:?} spectator deadline");
+                    }
                 }
             }
             assert_eq!(seen_warnings, vec![1, 2, 3], "{game:?} lights burn in order");
             assert!(spectator, "{game:?} third expiry makes spectator");
         }
+    }
+
+    fn spawn_human_table(
+        turn_timeout_ms: u64,
+        reconnect_window: Duration,
+        initial_tx: Vec<Option<mpsc::Sender<String>>>,
+    ) -> (mpsc::Sender<TableCmd>, mpsc::Receiver<ActorEvent>) {
+        let (sup_tx, sup_rx) = mpsc::channel::<ActorEvent>(16);
+        let mut config = ServerConfig::default();
+        config.bot_delay = Duration::from_millis(5);
+        config.reconnect_window = reconnect_window;
+        config.fixed_seed = Some(seed(9));
+        let cmd = spawn_table(TableSpawn {
+            room_id: Uuid::new_v4(),
+            room_code: None,
+            rules: RoomRules::online_default(GameKind::Hokm),
+            settings: RoomSettings {
+                bot_fill: true,
+                bot_fill_timeout_ms: 0,
+                turn_timeout_ms,
+            },
+            seats: vec![
+                SeatAssignment::Human {
+                    user_id: Uuid::new_v4(),
+                    display_name: "مهران".into(),
+                },
+                SeatAssignment::Bot(1),
+                SeatAssignment::Bot(2),
+                SeatAssignment::Bot(3),
+            ],
+            initial_tx,
+            config,
+            supervisor_tx: sup_tx,
+        });
+        (cmd, sup_rx)
+    }
+
+    async fn recv_state_with_deadline(
+        rx: &mut mpsc::Receiver<String>,
+    ) -> (serde_json::Value, i64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("table keeps sending")
+                .expect("channel open");
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            if v["type"] == "state" {
+                if let Some(d) = v["turn_deadline_ms"].as_i64() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64;
+                    return (v, d - now_ms);
+                }
+            }
+        }
+        panic!("no state with a turn deadline");
+    }
+
+    /// Repeated disconnect/reconnect must not stretch the turn
+    /// clock: resume uses the frozen remainder, and a stale
+    /// socket's disconnect/intent cannot touch the new seat.
+    #[tokio::test]
+    async fn reconnect_does_not_stretch_clock_and_stale_socket_is_ignored() {
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, _sup_rx) =
+            spawn_human_table(600, Duration::from_secs(60), vec![Some(tx.clone()), None, None, None]);
+        let (_state, remaining0) = recv_state_with_deadline(&mut rx).await;
+        assert!(remaining0 <= 600, "human clock bounded: {remaining0}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cmd.send(TableCmd::Disconnect {
+            seat: 0,
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (tx2, mut rx2) = mpsc::channel::<String>(1024);
+        cmd.send(TableCmd::Connect {
+            seat: 0,
+            tx: tx2.clone(),
+        })
+        .await
+        .unwrap();
+        let (_state, remaining1) = recv_state_with_deadline(&mut rx2).await;
+        assert!(
+            remaining1 <= remaining0 - 150,
+            "reconnect must resume frozen remainder, not a full clock: {remaining0} -> {remaining1}"
+        );
+        // Second immediate reconnect loop: still no gain.
+        cmd.send(TableCmd::Disconnect {
+            seat: 0,
+            tx: tx2.clone(),
+        })
+        .await
+        .unwrap();
+        let (tx3, mut rx3) = mpsc::channel::<String>(1024);
+        cmd.send(TableCmd::Connect {
+            seat: 0,
+            tx: tx3.clone(),
+        })
+        .await
+        .unwrap();
+        let (state, remaining2) = recv_state_with_deadline(&mut rx3).await;
+        assert!(
+            remaining2 <= remaining1 + 50,
+            "reconnect loop stretched the clock: {remaining1} -> {remaining2}"
+        );
+        assert_eq!(state["seats"][0]["connected"], true);
+        // Stale socket disconnect + stale queued intent: ignored
+        // / rejected, healthy seat stays connected.
+        cmd.send(TableCmd::Disconnect {
+            seat: 0,
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        cmd.send(TableCmd::Intent {
+            seat: 0,
+            seq: 999,
+            intent: Intent::ChooseTrump {
+                suit: Suit::Spades,
+            },
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        let mut stale_error = false;
+        while let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            if v["type"] == "error" && v["code"] == "stale_connection" {
+                stale_error = true;
+                break;
+            }
+        }
+        assert!(stale_error, "stale intent rejected with stale_connection");
+        cmd.send(TableCmd::Resync {
+            seat: 0,
+            tx: tx3.clone(),
+        })
+        .await
+        .unwrap();
+        let (state, _remaining) = recv_state_with_deadline(&mut rx3).await;
+        assert_eq!(
+            state["seats"][0]["connected"], true,
+            "old socket disconnect must not cut the healthy seat"
+        );
+        assert_eq!(state["seats"][0]["warnings"], 0);
+    }
+
+    /// A human seat spawned without a live socket (dropped in
+    /// the queue / at the start moment) pauses the match and
+    /// aborts after the reconnect window — it never burns
+    /// turn lights as a dead seat.
+    #[tokio::test]
+    async fn dead_seat_at_spawn_pauses_and_aborts_without_burning_lights() {
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (sup_tx, mut sup_rx) = mpsc::channel::<ActorEvent>(16);
+        let mut config = ServerConfig::default();
+        config.bot_delay = Duration::from_millis(5);
+        config.reconnect_window = Duration::from_millis(400);
+        config.fixed_seed = Some(seed(9));
+        let _cmd = spawn_table(TableSpawn {
+            room_id: Uuid::new_v4(),
+            room_code: None,
+            rules: RoomRules::online_default(GameKind::Hokm),
+            settings: RoomSettings {
+                bot_fill: true,
+                bot_fill_timeout_ms: 0,
+                turn_timeout_ms: 50,
+            },
+            seats: vec![
+                SeatAssignment::Human {
+                    user_id: Uuid::new_v4(),
+                    display_name: "قطع‌شده".into(),
+                },
+                SeatAssignment::Human {
+                    user_id: Uuid::new_v4(),
+                    display_name: "مهران".into(),
+                },
+                SeatAssignment::Bot(2),
+                SeatAssignment::Bot(3),
+            ],
+            initial_tx: vec![None, Some(tx), None, None],
+            config,
+            supervisor_tx: sup_tx,
+        });
+        // Observer sees the dead seat disconnected, no warnings.
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("state sent")
+            .expect("channel open");
+        let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+        assert_eq!(v["type"], "state");
+        assert_eq!(v["seats"][0]["connected"], false);
+        assert_eq!(v["seats"][0]["warnings"], 0);
+        // Past several 50ms turn clocks: abort, not spectator.
+        let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+            .await
+            .expect("supervisor event")
+            .expect("channel open");
+        assert!(
+            matches!(event, ActorEvent::MatchAborted { .. }),
+            "dead seat aborts after reconnect window, got {event:?}"
+        );
     }
 }

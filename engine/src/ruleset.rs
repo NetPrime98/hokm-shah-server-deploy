@@ -368,7 +368,9 @@ pub struct HaftVaChaharRuleSet {
     /// Cards dealt to each player per deal, and to the table (زمین) on the
     /// first deal. Default 4 (3 deals of 4 + 4 table = 52).
     pub cards_per_deal: u8,
-    /// Capture is mandatory when a capture exists. Default true.
+    /// Capture is mandatory for the played card when that card can
+    /// capture; trailing a different, non-capturing card is legal.
+    /// Default true.
     pub must_capture: bool,
     /// Points for سور (clearing the table by capture). Default 5.
     pub sur_points: u32,

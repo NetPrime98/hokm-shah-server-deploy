@@ -566,6 +566,12 @@ pub enum ServerMsg {
         seats: Vec<SeatInfo>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_deadline_ms: Option<i64>,
+        /// Server-authoritative "is it really your turn": false
+        /// for a spectator even when the bot playing their seat
+        /// is on turn (the engine view's turn seat still equals
+        /// their seat, which made the client show «نوبت توئه»).
+        #[serde(default)]
+        your_turn: bool,
         /// True when the receiving user's turn timer expired and a
         /// bot took their seat (owner 2026-12-18): spectator only —
         /// watch or leave, no kri, no moves, no reward.
@@ -575,6 +581,15 @@ pub enum ServerMsg {
     Ack {
         seq: u64,
         duplicate: bool,
+    },
+    /// Server-authoritative شاهی balance. Sent on (re)connect,
+    /// after the entry debit, and after match-end prize / abort
+    /// refund, so the client never has to guess or locally add
+    /// a prize the server may not have paid (desync fix). The
+    /// client must SET its displayed balance to this value,
+    /// never add to it.
+    Wallet {
+        balance_shahi: i64,
     },
     /// Table chat relay. Carries no game state.
     Chat {

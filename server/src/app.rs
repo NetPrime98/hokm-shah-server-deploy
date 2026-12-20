@@ -110,6 +110,11 @@ pub struct AppState {
     supervisor_tx: mpsc::Sender<ActorEvent>,
     /// Admin panel store; set only on the primary server.
     admin: Mutex<Option<Arc<dyn AdminRepository>>>,
+    /// Sharded locks serializing شاهی sync frames per user:
+    /// the balance is fetched inside the lock at send time, so
+    /// a slow reconnect fetch can never overwrite a newer
+    /// post-entry / post-prize balance with a stale one.
+    wallet_sync: [tokio::sync::Mutex<()>; 16],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,6 +285,267 @@ struct Registry {
     persona_tick: u64,
 }
 
+enum JoinOutcome {
+    Waiting { room_id: Uuid, full: bool, seeded: bool },
+    Replaced {
+        room_id: Uuid,
+        seat: usize,
+        bot_idx: usize,
+        table_tx: mpsc::Sender<TableCmd>,
+        stake_entry: i64,
+    },
+    /// Already seated in this very room (double tap / resent
+    /// intent after reconnect): reattach instead of
+    /// already_in_room.
+    Reattach {
+        room_id: Uuid,
+        seat: u8,
+        table_tx: Option<mpsc::Sender<TableCmd>>,
+    },
+}
+
+/// Drops a user_seat entry that no longer points at a live
+/// seat: room gone, match finished, or the table actor has
+/// ended (supervisor cleanup may not have run yet). Without
+/// this, joining by code right after another game fails with
+/// already_in_room.
+fn clean_stale_seat(reg: &mut Registry, user_id: Uuid) {
+    let stale = match reg.user_seat.get(&user_id) {
+        None => false,
+        Some((room_id, _)) => match reg.rooms.get(room_id) {
+            None => true,
+            Some(room) => {
+                room.status == RoomStatus::Finished
+                    || (room.status == RoomStatus::Playing
+                        && room
+                            .table_tx
+                            .as_ref()
+                            .map_or(false, |tx| tx.is_closed()))
+            }
+        },
+    };
+    if stale {
+        reg.user_seat.remove(&user_id);
+    }
+}
+
+/// Removes a quick-match queue entry (explicit create/join
+/// supersedes it; a disconnect alone keeps it for reconnect,
+/// and form_quick_match prunes dead sockets).
+fn remove_from_queue(reg: &mut Registry, user_id: Uuid) {
+    if let Some(key) = reg.queued_users.remove(&user_id) {
+        if let Some(queue) = reg.queues.get_mut(&key) {
+            queue.retain(|e| e.user_id != user_id);
+        }
+        let generation = reg.queue_generation.entry(key).or_insert(0);
+        *generation += 1;
+    }
+}
+
+/// Leaves a waiting room the user is seated in (host leaving
+/// closes it and notifies members, same as a disconnect).
+/// A live match is an error: it must be left explicitly.
+fn leave_waiting_room(reg: &mut Registry, user_id: Uuid) -> Result<(), ProtocolError> {
+    clean_stale_seat(reg, user_id);
+    let Some((room_id, seat)) = reg.user_seat.get(&user_id).copied() else {
+        return Ok(());
+    };
+    let Some(room) = reg.rooms.get_mut(&room_id) else {
+        reg.user_seat.remove(&user_id);
+        return Ok(());
+    };
+    if room.status == RoomStatus::Playing {
+        return Err(ProtocolError::new(
+            "already_in_room",
+            "همین حالا سر یک میز هستی",
+        ));
+    }
+    if room.host == user_id {
+        let members: Vec<Uuid> = room
+            .seats
+            .iter()
+            .filter_map(|o| match o {
+                Occupant::Human { user_id, .. } => Some(*user_id),
+                _ => None,
+            })
+            .collect();
+        let notify: Vec<mpsc::Sender<String>> = room
+            .seats
+            .iter()
+            .filter_map(|o| match o {
+                Occupant::Human {
+                    user_id: member,
+                    tx: Some(tx),
+                    ..
+                } if *member != user_id => Some(tx.clone()),
+                _ => None,
+            })
+            .collect();
+        let code = room.code.clone();
+        let _ = room;
+        for member in members {
+            reg.user_seat.remove(&member);
+        }
+        if let Some(code) = code {
+            reg.code_to_room.remove(&code);
+        }
+        reg.rooms.remove(&room_id);
+        let wire = ServerMsg::error("host_left", "میزبان اتاق را ترک کرد؛ اتاق بسته شد")
+            .to_wire();
+        for tx in notify {
+            let _ = tx.try_send(wire.clone());
+        }
+    } else {
+        room.seats[seat as usize] = Occupant::Empty;
+        let _ = room;
+        reg.user_seat.remove(&user_id);
+    }
+    Ok(())
+}
+
+/// Seats `user_id` in the room `code` points at. A finished
+/// room (or one whose table actor already ended) is replaced
+/// by a fresh waiting room under the same code, so the code
+/// keeps working for a rematch / next game instead of
+/// answering room_full forever.
+fn join_target(
+    reg: &mut Registry,
+    user_id: Uuid,
+    display_name: &str,
+    tx: &mpsc::Sender<String>,
+    code: &str,
+    room_id: Uuid,
+) -> Result<JoinOutcome, ProtocolError> {
+    let (status, table_closed) = match reg.rooms.get(&room_id) {
+        Some(room) => (
+            room.status,
+            room.table_tx.as_ref().map_or(false, |t| t.is_closed()),
+        ),
+        None => {
+            return Err(ProtocolError::new(
+                "room_not_found",
+                "چنین اتاقی پیدا نشد",
+            ))
+        }
+    };
+    if status == RoomStatus::Finished
+        || (status == RoomStatus::Playing && table_closed)
+    {
+        let old = reg.rooms.remove(&room_id).expect("room checked above");
+        // Old occupants are free again (supervisor cleanup for
+        // the old room_id is now a no-op for seats; its wallet
+        // work is keyed by room_id/entry_paid and still runs).
+        reg.user_seat.retain(|_, (rid, _)| *rid != room_id);
+        let new_room_id = Uuid::new_v4();
+        let mut seats = [
+            Occupant::Empty,
+            Occupant::Empty,
+            Occupant::Empty,
+            Occupant::Empty,
+        ];
+        seats[0] = Occupant::Human {
+            user_id,
+            display_name: display_name.to_string(),
+            tx: Some(tx.clone()),
+        };
+        reg.code_to_room.insert(code.to_string(), new_room_id);
+        reg.user_seat.insert(user_id, (new_room_id, 0));
+        reg.rooms.insert(
+            new_room_id,
+            Room {
+                code: Some(code.to_string()),
+                rules: old.rules,
+                table_theme: old.table_theme,
+                settings: old.settings,
+                host: user_id,
+                seeded: false,
+                level_hint: old.level_hint,
+                status: RoomStatus::Waiting,
+                seats,
+                table_tx: None,
+                departed: Vec::new(),
+            },
+        );
+        return Ok(JoinOutcome::Waiting {
+            room_id: new_room_id,
+            full: false,
+            seeded: false,
+        });
+    }
+    let room = reg
+        .rooms
+        .get_mut(&room_id)
+        .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
+    if room.departed.contains(&user_id) {
+        return Err(ProtocolError::new(
+            "already_left",
+            "از این بازی خارج شدی و دیگه نمی‌تونی برگردی توش",
+        ));
+    }
+    let player_count = room.rules.player_count() as usize;
+    if room.status == RoomStatus::Playing && room.seeded {
+        // Start moment: the table actor does not exist yet, so
+        // there is nobody to hand the seat to. Ask for a retry
+        // instead of seating a human the actor never sees.
+        let Some(table_tx) = room.table_tx.clone() else {
+            return Err(ProtocolError::new(
+                "match_not_started",
+                "بازی در حال شروع است؛ چند لحظه دیگه دوباره تلاش کن",
+            ));
+        };
+        let (seat, bot_idx) = room.seats[..player_count]
+            .iter()
+            .enumerate()
+            .find_map(|(i, o)| match o {
+                Occupant::Bot(idx) => Some((i, *idx)),
+                _ => None,
+            })
+            .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
+        let stake_entry = room.rules.stake_entry();
+        room.seats[seat] = Occupant::Human {
+            user_id,
+            display_name: display_name.to_string(),
+            tx: Some(tx.clone()),
+        };
+        reg.user_seat.insert(user_id, (room_id, seat as u8));
+        reg.entry_paid
+            .entry(room_id)
+            .or_insert_with(|| (Vec::new(), stake_entry))
+            .0
+            .push(user_id);
+        Ok(JoinOutcome::Replaced {
+            room_id,
+            seat,
+            bot_idx,
+            table_tx,
+            stake_entry,
+        })
+    } else {
+        if room.status != RoomStatus::Waiting {
+            return Err(ProtocolError::new("room_full", "این میز شروع شده است"));
+        }
+        let seat = room.seats[..player_count]
+            .iter()
+            .position(|o| matches!(o, Occupant::Empty))
+            .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
+        room.seats[seat] = Occupant::Human {
+            user_id,
+            display_name: display_name.to_string(),
+            tx: Some(tx.clone()),
+        };
+        let full = room.seats[..player_count]
+            .iter()
+            .all(|o| !matches!(o, Occupant::Empty));
+        let seeded = room.seeded;
+        reg.user_seat.insert(user_id, (room_id, seat as u8));
+        Ok(JoinOutcome::Waiting {
+            room_id,
+            full,
+            seeded,
+        })
+    }
+}
+
 impl AppState {
     pub fn new(
         config: ServerConfig,
@@ -338,6 +604,7 @@ impl AppState {
             registry: Mutex::new(Registry::default()),
             supervisor_tx,
             admin: Mutex::new(None),
+            wallet_sync: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         });
         // Supervisor: persist finished matches, free their seats.
         let weak = Arc::downgrade(&state);
@@ -382,27 +649,45 @@ impl AppState {
                         // exactly the tier prize (2x entry) from the
                         // system, independent of entry fees or
                         // human/bot count. Bots get nothing.
+                        // Prize from what was actually collected:
+                        // the room itself may already have been
+                        // reset by a code re-join after the final
+                        // state, so its rules are not reliable here.
                         let stake_prize = {
                             let mut reg = state.registry.lock().expect("registry lock");
-                            reg.entry_paid.remove(&room_id);
-                            reg.rooms
-                                .get(&room_id)
-                                .map(|r| r.rules.stake_prize())
-                                .unwrap_or(100)
+                            let paid = reg.entry_paid.remove(&room_id);
+                            match paid {
+                                Some((humans, entry)) if !humans.is_empty() => entry * 2,
+                                _ => reg
+                                    .rooms
+                                    .get(&room_id)
+                                    .map(|r| r.rules.stake_prize())
+                                    .unwrap_or(100),
+                            }
                         };
+                        let mut payout_users: Vec<Uuid> = Vec::new();
                         if let Some(winner_team) = record.winner_team {
                             for (user_id, amount) in
                                 system_win_payouts(&record.players, winner_team, stake_prize)
                             {
+                                payout_users.push(user_id);
                                 let reference =
                                     format!("match_win_system:{}", record.id);
                                 // Idempotent reference: safe to
                                 // retry until the primary accepts.
                                 let wallets = state.wallets.clone();
+                                let state = state.clone();
                                 tokio::spawn(async move {
                                     for attempt in 0..5 {
                                         match wallets.credit(user_id, amount, "match_win_system", Some(&reference)).await {
-                                            Ok(_) => return,
+                                            Ok(_) => {
+                                                // Server is the شاهی
+                                                // source: push the new
+                                                // balance, the client
+                                                // must not add locally.
+                                                state.sync_wallet(user_id).await;
+                                                return;
+                                            }
                                             Err(err) => {
                                                 tracing::error!(%err, attempt, "system win payout failed");
                                                 tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
@@ -431,6 +716,11 @@ impl AppState {
                         };
                         for user_id in freed {
                             let _ = state.presence.clear_presence(user_id).await;
+                            // Losers/spectators sync now; winners
+                            // sync after their credit lands above.
+                            if !payout_users.contains(&user_id) {
+                                state.spawn_sync_wallet(user_id);
+                            }
                         }
                         tracing::info!(%room_id, game = %record.game, "match finished");
                     }
@@ -447,10 +737,12 @@ impl AppState {
                                 .unwrap_or_default()
                         };
                         let _ = &players;
+                        let paid_set: Vec<Uuid> = paid_humans.clone();
                         for user_id in paid_humans {
                             let reference =
                                 format!("match_abort_refund:{room_id}");
                             let wallets = state.wallets.clone();
+                            let state = state.clone();
                             tokio::spawn(async move {
                                 for attempt in 0..5 {
                                     match wallets
@@ -462,7 +754,10 @@ impl AppState {
                                         )
                                         .await
                                     {
-                                        Ok(_) => return,
+                                        Ok(_) => {
+                                            state.sync_wallet(user_id).await;
+                                            return;
+                                        }
                                         Err(err) => {
                                             tracing::error!(%err, attempt, "abort refund failed");
                                             tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
@@ -490,6 +785,9 @@ impl AppState {
                         };
                         for user_id in freed {
                             let _ = state.presence.clear_presence(user_id).await;
+                            if !paid_set.contains(&user_id) {
+                                state.spawn_sync_wallet(user_id);
+                            }
                         }
                         tracing::info!(%room_id, "match aborted (player away)");
                     }
@@ -870,7 +1168,10 @@ async fn admin_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
         state.wallets.debit(id, -req.delta, "admin_grant", Some(&reference)).await
     };
     match result {
-        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Ok(balance) => {
+            state.spawn_sync_wallet(id);
+            Json(serde_json::json!({ "balance_shahi": balance })).into_response()
+        }
         Err(_) => (StatusCode::BAD_REQUEST, "wallet failed").into_response(),
     }
 }
@@ -1212,7 +1513,10 @@ async fn internal_wallet_credit(
         .credit(req.user_id, req.amount_shahi, &req.reason, req.reference.as_deref())
         .await
     {
-        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Ok(balance) => {
+            state.spawn_sync_wallet(req.user_id);
+            Json(serde_json::json!({ "balance_shahi": balance })).into_response()
+        }
         Err(err) => internal_result::<()>(Err(err)),
     }
 }
@@ -1228,7 +1532,10 @@ async fn internal_wallet_debit(
         .debit(req.user_id, req.amount_shahi, &req.reason, req.reference.as_deref())
         .await
     {
-        Ok(balance) => Json(serde_json::json!({ "balance_shahi": balance })).into_response(),
+        Ok(balance) => {
+            state.spawn_sync_wallet(req.user_id);
+            Json(serde_json::json!({ "balance_shahi": balance })).into_response()
+        }
         Err(err) => internal_result::<()>(Err(err)),
     }
 }
@@ -1514,12 +1821,25 @@ async fn wallet_balance(State(state): State<Arc<AppState>>, headers: HeaderMap) 
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
     // Starter grant once, so a fresh account can enter matches.
-    let ledger = state.wallets.ledger(user_id).await.unwrap_or_default();
-    if ledger.is_empty() {
-        let _ = state.wallets.credit(user_id, 200, "starter", Some("starter")).await;
+    match state.wallets.ledger(user_id).await {
+        Ok(ledger) if ledger.is_empty() => {
+            let _ = state.wallets.credit(user_id, 200, "starter", Some("starter")).await;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            // Never answer 0 on a wallet error: the client sets
+            // its displayed شاهی to whatever we return.
+            tracing::error!(%err, "wallet ledger failed");
+            return (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response();
+        }
     }
-    let balance = state.wallets.balance(user_id).await.unwrap_or(0);
-    Json(serde_json::json!({"balance_shahi": balance})).into_response()
+    match state.wallets.balance(user_id).await {
+        Ok(balance) => Json(serde_json::json!({"balance_shahi": balance})).into_response(),
+        Err(err) => {
+            tracing::error!(%err, "wallet balance failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response()
+        }
+    }
 }
 
 /// Daily login reward: ۵۰ شاهی once per Tehran calendar day.
@@ -1730,13 +2050,16 @@ async fn referral_claim(
         )
         .await
     {
-        Ok(_) => Json(serde_json::json!({
+        Ok(_) => {
+            state.spawn_sync_wallet(inviter.id);
+            Json(serde_json::json!({
             "claimed": true,
             "reward_shahi": REFERRAL_REWARD_SHAHI,
             "inviter": inviter.username,
             "message_fa": "کد دعوت پذیرفته شد؛ پاداش به دعوت‌کننده رسید",
-        }))
-        .into_response(),
+            }))
+            .into_response()
+        }
         Err(err) => {
             tracing::error!(%err, "referral credit failed");
             referral_error(
@@ -2191,6 +2514,9 @@ async fn handle_socket(
     state.register_online(user_id, &display_name, &tx);
     // Reconnect: reattach to an existing seat, if any.
     state.attach_existing_seat(user_id, &tx).await;
+    // شاهی sync on every (re)connect: the server balance is
+    // the source of truth, whatever the client cached offline.
+    state.spawn_sync_wallet(user_id);
 
     while let Some(frame) = stream.next().await {
         let frame = match frame {
@@ -2204,6 +2530,12 @@ async fn handle_socket(
                         "rate_limited",
                         "درخواست‌ها زیاد است، کمی صبر کن",
                     ));
+                    continue;
+                }
+                // Stale socket (a reconnect replaced it): its
+                // queued messages — actions included — must not
+                // reach the healthy new seat.
+                if !state.is_current_socket(user_id, &tx) {
                     continue;
                 }
                 match parse_client_msg(&text) {
@@ -2222,12 +2554,75 @@ async fn handle_socket(
         }
     }
 
-    state.unregister_online(user_id);
-    state.handle_disconnect(user_id).await;
+    // Only the current socket's drop is a disconnect. An old
+    // socket finally closing after a reconnect must not
+    // unregister the user or cut their healthy seat.
+    if state.unregister_online(user_id, &tx) {
+        state.handle_disconnect(user_id, &tx).await;
+    }
     forward.abort();
 }
 
 impl AppState {
+    /// Pushes the server-authoritative شاهی balance to the
+    /// user's current socket. Fetched inside a per-user shard
+    /// lock at send time, so frames can never arrive with a
+    /// stale balance overwriting a newer one. On wallet error
+    /// nothing is sent — a guessed 0 would desync the client.
+    async fn sync_wallet(&self, user_id: Uuid) {
+        let shard = (user_id.as_u128() % 16) as usize;
+        let _guard = self.wallet_sync[shard].lock().await;
+        match self.wallets.ledger(user_id).await {
+            Ok(ledger) if ledger.is_empty() => {
+                let _ = self
+                    .wallets
+                    .credit(user_id, 200, "starter", Some("starter"))
+                    .await;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::error!(%err, %user_id, "wallet sync ledger failed");
+                return;
+            }
+        }
+        let balance = match self.wallets.balance(user_id).await {
+            Ok(balance) => balance,
+            Err(err) => {
+                tracing::error!(%err, %user_id, "wallet sync balance failed");
+                return;
+            }
+        };
+        let tx = {
+            let reg = self.registry.lock().expect("registry lock");
+            reg.online.get(&user_id).map(|(_, tx)| tx.clone())
+        };
+        if let Some(tx) = tx {
+            let _ = tx.try_send(
+                ServerMsg::Wallet {
+                    balance_shahi: balance,
+                }
+                .to_wire(),
+            );
+        }
+    }
+
+    fn spawn_sync_wallet(self: &Arc<Self>, user_id: Uuid) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.sync_wallet(user_id).await;
+        });
+    }
+
+    /// Is `tx` the user's current (newest) socket? A replaced
+    /// socket is stale: its messages and its eventual
+    /// disconnect must not touch the healthy new connection.
+    fn is_current_socket(&self, user_id: Uuid, tx: &mpsc::Sender<String>) -> bool {
+        let reg = self.registry.lock().expect("registry lock");
+        reg.online
+            .get(&user_id)
+            .map_or(false, |(_, current)| current.same_channel(tx))
+    }
+
     /// On (re)connect: if the user holds a seat, reattach this socket.
     async fn attach_existing_seat(&self, user_id: Uuid, tx: &mpsc::Sender<String>) {
         enum Attach {
@@ -2267,18 +2662,26 @@ impl AppState {
             let mut reg = self.registry.lock().expect("registry lock");
             match reg.user_seat.get(&user_id).copied() {
                 Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
-                    Some(room) if room.status == RoomStatus::Playing => {
-                        match room.table_tx.clone() {
-                            Some(table_tx) => Attach::Playing(table_tx, seat),
-                            None => Attach::None,
-                        }
-                    }
                     Some(room) => {
-                        if let Occupant::Human { tx: seat_tx, .. } = &mut room.seats[seat as usize]
+                        // Always refresh the occupant socket: room
+                        // broadcasts and the begin-match liveness
+                        // check read it.
+                        if let Occupant::Human { tx: seat_tx, .. } =
+                            &mut room.seats[seat as usize]
                         {
                             *seat_tx = Some(tx.clone());
                         }
-                        Attach::Waiting(room_id)
+                        match (room.status, room.table_tx.clone()) {
+                            (RoomStatus::Playing, Some(table_tx)) => {
+                                Attach::Playing(table_tx, seat)
+                            }
+                            // Playing but no table yet: begin_match
+                            // is in its wallet phase. Reattach as
+                            // waiting — the start-moment liveness
+                            // check then seats this live socket
+                            // instead of the dropped one.
+                            _ => Attach::Waiting(room_id),
+                        }
                     }
                     None => Attach::None,
                 },
@@ -2299,7 +2702,12 @@ impl AppState {
         }
     }
 
-    async fn handle_disconnect(&self, user_id: Uuid) {
+    /// Current-socket disconnect (stale sockets never reach
+    /// here). Queued users keep their queue entry for a
+    /// reconnect, but form_quick_match prunes entries whose
+    /// socket is no longer the online one, so a queue drop can
+    /// never seat a dead player.
+    async fn handle_disconnect(&self, user_id: Uuid, tx: &mpsc::Sender<String>) {
         enum Gone {
             Playing(mpsc::Sender<TableCmd>, u8),
             Waiting(Uuid),
@@ -2310,8 +2718,17 @@ impl AppState {
             match reg.user_seat.get(&user_id).copied() {
                 Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
                     Some(room) if room.status == RoomStatus::Playing => {
+                        if let Occupant::Human { tx: seat_tx, .. } =
+                            &mut room.seats[seat as usize]
+                        {
+                            *seat_tx = None;
+                        }
                         match room.table_tx.clone() {
                             Some(table_tx) => Gone::Playing(table_tx, seat),
+                            // Start moment: begin_match is in its
+                            // wallet phase and will see this seat
+                            // offline at its liveness check — the
+                            // match will not start on a dead seat.
                             None => Gone::None,
                         }
                     }
@@ -2375,7 +2792,12 @@ impl AppState {
         };
         match gone {
             Gone::Playing(table_tx, seat) => {
-                let _ = table_tx.send(TableCmd::Disconnect { seat }).await;
+                let _ = table_tx
+                    .send(TableCmd::Disconnect {
+                        seat,
+                        tx: tx.clone(),
+                    })
+                    .await;
             }
             Gone::Waiting(room_id) => self.broadcast_room_state(room_id),
             Gone::None => {}
@@ -2436,16 +2858,17 @@ impl AppState {
                 Ok(())
             }
             ClientMsg::StartRoom => self.start_room(user_id).await,
-            ClientMsg::LeaveRoom => self.leave_room(user_id).await,
-            ClientMsg::Presence { away } => self.presence(user_id, away).await,
-            ClientMsg::Action { seq, action } => self.forward_action(user_id, seq, action).await,
+            ClientMsg::LeaveRoom => self.leave_room(user_id, tx).await,
+            ClientMsg::Presence { away } => self.presence(user_id, tx, away).await,
+            ClientMsg::Action { seq, action } => self.forward_action(user_id, tx, seq, action).await,
             ClientMsg::Resync => self.resync(user_id, tx).await,
-            ClientMsg::Chat { text } => self.chat(user_id, display_name, "text", text, None).await,
+            ClientMsg::Chat { text } => self.chat(user_id, display_name, tx, "text", text, None).await,
             ClientMsg::QuickChat { phrase_id } => match crate::chat::quick_phrase(&phrase_id) {
                 Some(text) => {
                     self.chat(
                         user_id,
                         display_name,
+                        tx,
                         "quick",
                         text.to_string(),
                         Some(phrase_id),
@@ -2457,7 +2880,7 @@ impl AppState {
                     "پیام آماده نامعتبر است",
                 )),
             },
-            ClientMsg::Mute { seat, muted } => self.mute(user_id, seat, muted).await,
+            ClientMsg::Mute { seat, muted } => self.mute(user_id, tx, seat, muted).await,
             ClientMsg::Report { seat, reason } => self.report(user_id, seat, reason).await,
             ClientMsg::LobbyJoin => {
                 self.lobby_join(user_id);
@@ -2525,13 +2948,24 @@ impl AppState {
         self.broadcast_lobby_presence();
     }
 
-    fn unregister_online(&self, user_id: Uuid) {
+    /// Removes the online entry only if `tx` is still the
+    /// current socket. Returns whether this was the live
+    /// connection (and therefore a real disconnect).
+    fn unregister_online(&self, user_id: Uuid, tx: &mpsc::Sender<String>) -> bool {
         {
             let mut reg = self.registry.lock().expect("registry lock");
+            let current = reg
+                .online
+                .get(&user_id)
+                .map_or(false, |(_, current)| current.same_channel(tx));
+            if !current {
+                return false;
+            }
             reg.online.remove(&user_id);
             reg.lobby_members.remove(&user_id);
         }
         self.broadcast_lobby_presence();
+        true
     }
 
     fn public_user(reg: &Registry, user_id: Uuid) -> PublicUser {
@@ -3008,7 +3442,8 @@ impl AppState {
         }
     }
 
-    fn ensure_free(&self, reg: &Registry, user_id: Uuid) -> Result<(), ProtocolError> {
+    fn ensure_free(&self, reg: &mut Registry, user_id: Uuid) -> Result<(), ProtocolError> {
+        clean_stale_seat(reg, user_id);
         if reg.user_seat.contains_key(&user_id) || reg.queued_users.contains_key(&user_id) {
             return Err(ProtocolError::new(
                 "already_in_room",
@@ -3034,7 +3469,12 @@ impl AppState {
         let settings = self.settings_from(bot_fill, bot_fill_timeout_ms, turn_timeout_ms)?;
         let room_id = {
             let mut reg = self.registry.lock().expect("registry lock");
-            self.ensure_free(&reg, user_id)?;
+            // An explicit create supersedes a quick-match queue
+            // entry (e.g. left behind by a disconnect): joining
+            // or creating after another game must not stay
+            // blocked by the stale queue.
+            remove_from_queue(&mut reg, user_id);
+            self.ensure_free(&mut reg, user_id)?;
             let code = generate_room_code(&reg);
             let room_id = Uuid::new_v4();
             let mut seats = [
@@ -3084,77 +3524,80 @@ impl AppState {
         // Phase 1 (locked, no awaits): seat the human. A game
         // already running among personas: the human takes a
         // persona's seat and play continues with them.
-        enum JoinOutcome {
-            Waiting { room_id: Uuid, full: bool, seeded: bool },
-            Replaced {
-                room_id: Uuid,
-                seat: usize,
-                table_tx: Option<mpsc::Sender<TableCmd>>,
-                stake_entry: i64,
-            },
-        }
         let outcome = {
             let mut reg = self.registry.lock().expect("registry lock");
-            self.ensure_free(&reg, user_id)?;
+            // An explicit join-by-code supersedes a quick-match
+            // queue entry left by a disconnect or a previous
+            // game, and a stale seat from a finished game.
+            remove_from_queue(&mut reg, user_id);
+            clean_stale_seat(&mut reg, user_id);
             let room_id = reg
                 .code_to_room
                 .get(&code)
                 .copied()
                 .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
-            let room = reg
-                .rooms
-                .get_mut(&room_id)
-                .ok_or_else(|| ProtocolError::new("room_not_found", "چنین اتاقی پیدا نشد"))?;
-            if room.departed.contains(&user_id) {
-                return Err(ProtocolError::new(
-                    "already_left",
-                    "از این بازی خارج شدی و دیگه نمی‌تونی برگردی توش",
-                ));
-            }
-            let player_count = room.rules.player_count() as usize;
-            if room.status == RoomStatus::Playing && room.seeded {
-                let seat = room.seats[..player_count]
-                    .iter()
-                    .position(|o| matches!(o, Occupant::Bot(_)))
-                    .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
-                let table_tx = room.table_tx.clone();
-                let stake_entry = room.rules.stake_entry();
-                room.seats[seat] = Occupant::Human {
-                    user_id,
-                    display_name: display_name.to_string(),
-                    tx: Some(tx.clone()),
-                };
-                reg.user_seat.insert(user_id, (room_id, seat as u8));
-                reg.entry_paid
-                    .entry(room_id)
-                    .or_insert_with(|| (Vec::new(), stake_entry))
-                    .0
-                    .push(user_id);
-                JoinOutcome::Replaced { room_id, seat, table_tx, stake_entry }
-            } else {
-                if room.status != RoomStatus::Waiting {
-                    return Err(ProtocolError::new("room_full", "این میز شروع شده است"));
+            // Already seated here: idempotent reattach.
+            if let Some((seated_room, seat)) = reg.user_seat.get(&user_id).copied() {
+                if seated_room == room_id {
+                    if let Some(room) = reg.rooms.get_mut(&room_id) {
+                        if let Occupant::Human { tx: seat_tx, .. } =
+                            &mut room.seats[seat as usize]
+                        {
+                            *seat_tx = Some(tx.clone());
+                        }
+                        let table_tx = match room.status {
+                            RoomStatus::Playing => room.table_tx.clone(),
+                            _ => None,
+                        };
+                        JoinOutcome::Reattach {
+                            room_id,
+                            seat,
+                            table_tx,
+                        }
+                    } else {
+                        reg.user_seat.remove(&user_id);
+                        return Err(ProtocolError::new(
+                            "room_not_found",
+                            "چنین اتاقی پیدا نشد",
+                        ));
+                    }
+                } else {
+                    // Seated in another room: a waiting room is
+                    // left behind (explicit join wins); a live
+                    // match must be left explicitly first.
+                    leave_waiting_room(&mut reg, user_id)?;
+                    join_target(&mut reg, user_id, display_name, tx, &code, room_id)?
                 }
-                let seat = room.seats[..player_count]
-                    .iter()
-                    .position(|o| matches!(o, Occupant::Empty))
-                    .ok_or_else(|| ProtocolError::new("room_full", "میز پر است"))?;
-                room.seats[seat] = Occupant::Human {
-                    user_id,
-                    display_name: display_name.to_string(),
-                    tx: Some(tx.clone()),
-                };
-                let full = room.seats[..player_count]
-                    .iter()
-                    .all(|o| !matches!(o, Occupant::Empty));
-                let seeded = room.seeded;
-                reg.user_seat.insert(user_id, (room_id, seat as u8));
-                JoinOutcome::Waiting { room_id, full, seeded }
+            } else {
+                join_target(&mut reg, user_id, display_name, tx, &code, room_id)?
             }
         };
         let (room_id, full, seeded) = match outcome {
             JoinOutcome::Waiting { room_id, full, seeded } => (room_id, full, seeded),
-            JoinOutcome::Replaced { room_id, seat, table_tx, stake_entry } => {
+            JoinOutcome::Reattach {
+                room_id,
+                seat,
+                table_tx,
+            } => {
+                if let Some(table_tx) = table_tx {
+                    let _ = table_tx
+                        .send(TableCmd::Connect {
+                            seat,
+                            tx: tx.clone(),
+                        })
+                        .await;
+                }
+                let _ = self.presence.set_presence(user_id, room_id).await;
+                self.broadcast_room_state(room_id);
+                return Ok(());
+            }
+            JoinOutcome::Replaced {
+                room_id,
+                seat,
+                bot_idx,
+                table_tx,
+                stake_entry,
+            } => {
                 // Entry fee like any online table (refunded on
                 // abort via entry_paid); prize stays the fixed
                 // system prize if their team wins.
@@ -3167,7 +3610,15 @@ impl AppState {
                 {
                     let mut reg = self.registry.lock().expect("registry lock");
                     if let Some(room) = reg.rooms.get_mut(&room_id) {
-                        room.seats[seat] = Occupant::Bot(0);
+                        if matches!(
+                            &room.seats[seat],
+                            Occupant::Human { user_id: seated, .. } if *seated == user_id
+                        ) {
+                            room.seats[seat] = Occupant::Bot(bot_idx);
+                        }
+                    }
+                    if let Some((paid, _)) = reg.entry_paid.get_mut(&room_id) {
+                        paid.retain(|u| *u != user_id);
                     }
                     reg.user_seat.remove(&user_id);
                     return Err(ProtocolError::new(
@@ -3175,12 +3626,25 @@ impl AppState {
                         "شاهی‌ت برای ورود این میز بس نیست",
                     ));
                 }
-                if let Some(table_tx) = table_tx {
+                self.spawn_sync_wallet(user_id);
+                let _ = table_tx
+                    .send(TableCmd::ReplaceBot {
+                        seat: seat as u8,
+                        user_id,
+                        display_name: display_name.to_string(),
+                        tx: tx.clone(),
+                    })
+                    .await;
+                // Dropped while the entry debit was in flight:
+                // the disconnect command may have reached the
+                // actor before the seat became human and been
+                // ignored. Re-send it after ReplaceBot (same
+                // channel, ordered) so the seat pauses for
+                // reconnect instead of burning lights dead.
+                if !self.is_current_socket(user_id, tx) {
                     let _ = table_tx
-                        .send(TableCmd::ReplaceBot {
+                        .send(TableCmd::Disconnect {
                             seat: seat as u8,
-                            user_id,
-                            display_name: display_name.to_string(),
                             tx: tx.clone(),
                         })
                         .await;
@@ -3244,7 +3708,7 @@ impl AppState {
             .unwrap_or_else(|_| crate::rating::level_for(crate::rating::START, 0));
         let (waiting, timeout_ms) = {
             let mut reg = self.registry.lock().expect("registry lock");
-            self.ensure_free(&reg, user_id)?;
+            self.ensure_free(&mut reg, user_id)?;
             let timeout_ms = settings.bot_fill_timeout_ms;
             let queue = reg.queues.entry(key).or_default();
             queue.push(QueueEntry {
@@ -3314,6 +3778,37 @@ impl AppState {
         let key = (game, player_count, target_points, stake_entry);
         let room_id = {
             let mut reg = self.registry.lock().expect("registry lock");
+            // Prune queue entries whose socket dropped and never
+            // reconnected: seating one would create a dead seat
+            // that burns its turn lights. Alive = the entry
+            // socket is still the user's online socket.
+            {
+                let dead: Vec<Uuid> = reg
+                    .queues
+                    .get(&key)
+                    .map(|queue| {
+                        queue
+                            .iter()
+                            .filter(|e| {
+                                !reg.online.get(&e.user_id).map_or(false, |(_, tx)| {
+                                    tx.same_channel(&e.tx)
+                                })
+                            })
+                            .map(|e| e.user_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !dead.is_empty() {
+                    if let Some(queue) = reg.queues.get_mut(&key) {
+                        queue.retain(|e| !dead.contains(&e.user_id));
+                    }
+                    for user_id in dead {
+                        reg.queued_users.remove(&user_id);
+                    }
+                    let generation = reg.queue_generation.entry(key).or_insert(0);
+                    *generation += 1;
+                }
+            }
             let entries: Vec<QueueEntry> = {
                 let queue = reg.queues.entry(key).or_default();
                 if queue.is_empty() {
@@ -3410,13 +3905,7 @@ impl AppState {
 
     fn leave_queue(&self, user_id: Uuid) {
         let mut reg = self.registry.lock().expect("registry lock");
-        if let Some(key) = reg.queued_users.remove(&user_id) {
-            if let Some(queue) = reg.queues.get_mut(&key) {
-                queue.retain(|e| e.user_id != user_id);
-            }
-            let generation = reg.queue_generation.entry(key).or_insert(0);
-            *generation += 1;
-        }
+        remove_from_queue(&mut reg, user_id);
     }
 
     async fn start_room(self: &Arc<Self>, user_id: Uuid) -> Result<(), ProtocolError> {
@@ -3457,7 +3946,11 @@ impl AppState {
         Ok(())
     }
 
-    async fn leave_room(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+    async fn leave_room(
+        &self,
+        user_id: Uuid,
+        tx: &mpsc::Sender<String>,
+    ) -> Result<(), ProtocolError> {
         // Voluntary exit mid-match (owner 2026-12-18): a bot
         // takes the seat permanently, the user cannot re-enter
         // this match, gets no reward, and play continues for
@@ -3481,17 +3974,23 @@ impl AppState {
             }
         };
         if let Some((table_tx, seat)) = playing {
-            let _ = table_tx.send(TableCmd::Leave { seat }).await;
+            let _ = table_tx
+                .send(TableCmd::Leave {
+                    seat,
+                    tx: tx.clone(),
+                })
+                .await;
             let _ = self.presence.clear_presence(user_id).await;
             return Ok(());
         }
-        self.handle_disconnect(user_id).await;
+        self.handle_disconnect(user_id, tx).await;
         Ok(())
     }
 
     async fn forward_action(
         &self,
         user_id: Uuid,
+        tx: &mpsc::Sender<String>,
         seq: u64,
         action: crate::protocol::Intent,
     ) -> Result<(), ProtocolError> {
@@ -3521,6 +4020,7 @@ impl AppState {
                 seat,
                 seq,
                 intent: action,
+                tx: tx.clone(),
             })
             .await
             .map_err(|_| ProtocolError::new("match_not_started", "بازی تمام شده است"))
@@ -3532,6 +4032,7 @@ impl AppState {
         &self,
         user_id: Uuid,
         display_name: &str,
+        tx: &mpsc::Sender<String>,
         kind: &str,
         text: String,
         phrase_id: Option<String>,
@@ -3594,6 +4095,7 @@ impl AppState {
                     kind: kind.to_string(),
                     text,
                     phrase_id,
+                    tx: tx.clone(),
                 })
                 .await
                 .map_err(|_| ProtocolError::new("match_not_started", "بازی تمام شده است")),
@@ -3606,7 +4108,13 @@ impl AppState {
         }
     }
 
-    async fn mute(&self, user_id: Uuid, muted_seat: u8, muted: bool) -> Result<(), ProtocolError> {
+    async fn mute(
+        &self,
+        user_id: Uuid,
+        tx: &mpsc::Sender<String>,
+        muted_seat: u8,
+        muted: bool,
+    ) -> Result<(), ProtocolError> {
         if muted_seat > 3 {
             return Err(ProtocolError::malformed());
         }
@@ -3627,6 +4135,7 @@ impl AppState {
                     seat,
                     muted_seat,
                     muted,
+                    tx: tx.clone(),
                 })
                 .await;
         }
@@ -3693,7 +4202,12 @@ impl AppState {
     /// App backgrounded/foregrounded: forward to the table so
     /// the match pauses while the player is away and bots do
     /// not play it without them (owner 2026-12-15).
-    async fn presence(&self, user_id: Uuid, away: bool) -> Result<(), ProtocolError> {
+    async fn presence(
+        &self,
+        user_id: Uuid,
+        tx: &mpsc::Sender<String>,
+        away: bool,
+    ) -> Result<(), ProtocolError> {
         let target = {
             let reg = self.registry.lock().expect("registry lock");
             reg.user_seat
@@ -3706,7 +4220,13 @@ impl AppState {
                 })
         };
         if let Some((table_tx, seat)) = target {
-            let _ = table_tx.send(TableCmd::Presence { seat, away }).await;
+            let _ = table_tx
+                .send(TableCmd::Presence {
+                    seat,
+                    away,
+                    tx: tx.clone(),
+                })
+                .await;
         }
         Ok(())
     }
@@ -3727,7 +4247,7 @@ impl AppState {
             None,
         }
         let target = {
-            let reg = self.registry.lock().expect("registry lock");
+            let mut reg = self.registry.lock().expect("registry lock");
             if let Some(key) = reg.queued_users.get(&user_id).copied() {
                 match reg.queues.get(&key).and_then(|queue| {
                     queue
@@ -3744,14 +4264,25 @@ impl AppState {
                 }
             } else {
                 match reg.user_seat.get(&user_id).copied() {
-                    Some((room_id, seat)) => match reg.rooms.get(&room_id) {
-                        Some(room) if room.status == RoomStatus::Playing => {
-                            match room.table_tx.clone() {
-                                Some(table_tx) => Target::Playing(table_tx, seat),
-                                None => Target::None,
+                    Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
+                        Some(room) => {
+                            // Refresh the occupant socket so the
+                            // room broadcast reaches this live
+                            // connection, not a replaced one.
+                            if let Occupant::Human { tx: seat_tx, .. } =
+                                &mut room.seats[seat as usize]
+                            {
+                                *seat_tx = Some(tx.clone());
+                            }
+                            match (room.status, room.table_tx.clone()) {
+                                (RoomStatus::Playing, Some(table_tx)) => {
+                                    Target::Playing(table_tx, seat)
+                                }
+                                // Waiting, or start moment (table
+                                // not spawned yet): room state.
+                                _ => Target::Waiting(room_id),
                             }
                         }
-                        Some(_) => Target::Waiting(room_id),
                         None => Target::None,
                     },
                     None => Target::None,
@@ -3764,7 +4295,12 @@ impl AppState {
             }
             Target::Waiting(room_id) => self.broadcast_room_state(room_id),
             Target::Playing(table_tx, seat) => {
-                let _ = table_tx.send(TableCmd::Resync { seat }).await;
+                let _ = table_tx
+                    .send(TableCmd::Resync {
+                        seat,
+                        tx: tx.clone(),
+                    })
+                    .await;
             }
             Target::None => {}
         }
@@ -3890,8 +4426,13 @@ impl AppState {
                     }
                 }
             }
-            for (seat, tx) in spawn.seats.iter().zip(spawn.initial_tx.iter()) {
-                if let (SeatAssignment::Human { user_id, .. }, Some(tx)) = (seat, tx) {
+            for seat in spawn.seats.iter() {
+                if let SeatAssignment::Human { user_id, .. } = seat {
+                    let tx = {
+                        let reg = self.registry.lock().expect("registry lock");
+                        reg.online.get(user_id).map(|(_, tx)| tx.clone())
+                    };
+                    let Some(tx) = tx else { continue };
                     let message = if *user_id == broke {
                         format!(
                             "شاهی‌ت برای ورود این میز ({}) بس نیست؛ تبلیغ ببین و شاهی بگیر یا میز ارزون‌تر انتخاب کن",
@@ -3909,14 +4450,17 @@ impl AppState {
             self.broadcast_room_state(room_id);
             return;
         }
-        // Debits in parallel too (idempotent reference per
-        // user); fail closed if any entry cannot be collected.
+        // Debits in parallel too; fail closed if any entry
+        // cannot be collected. The reference is per attempt:
+        // a refunded attempt must not make the next start's
+        // debit an idempotent no-op (free entry, wrong شاهی).
+        let attempt = Uuid::new_v4();
         let room_id_for_ref = spawn.room_id;
         let debit_results = futures_util::future::join_all(humans.iter().map(|user_id| {
             let wallets = self.wallets.clone();
             let user_id = *user_id;
             async move {
-                let reference = format!("match_entry:{room_id_for_ref}");
+                let reference = format!("match_entry:{room_id_for_ref}:{attempt}");
                 let result = wallets
                     .debit(user_id, stake_entry, "match_entry", Some(&reference))
                     .await;
@@ -3939,11 +4483,13 @@ impl AppState {
         }
         if debit_failed {
             for user_id in &debited {
-                let reference = format!("match_entry_refund:{}", spawn.room_id);
+                let reference =
+                    format!("match_entry_refund:{}:{attempt}", spawn.room_id);
                 let _ = self
                     .wallets
                     .credit(*user_id, stake_entry, "match_entry_refund", Some(&reference))
                     .await;
+                self.spawn_sync_wallet(*user_id);
             }
             {
                 let mut reg = self.registry.lock().expect("registry lock");
@@ -3958,29 +4504,166 @@ impl AppState {
                     }
                 }
             }
-            for (seat, tx) in spawn.seats.iter().zip(spawn.initial_tx.iter()) {
-                if matches!(seat, SeatAssignment::Human { .. }) {
-                    if let Some(tx) = tx {
-                        let _ = tx.try_send(ServerMsg::Error {
-                            code: "wallet_unavailable".to_string(),
-                            message_fa: "بازی آغاز نشد؛ شاهی برخط در دسترس نیست، کمی بعد بیازما".to_string(),
-                        }.to_wire());
-                    }
+            for user_id in &humans {
+                let tx = {
+                    let reg = self.registry.lock().expect("registry lock");
+                    reg.online.get(user_id).map(|(_, tx)| tx.clone())
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(ServerMsg::Error {
+                        code: "wallet_unavailable".to_string(),
+                        message_fa: "بازی آغاز نشد؛ شاهی برخط در دسترس نیست، کمی بعد بیازما".to_string(),
+                    }.to_wire());
                 }
             }
             self.broadcast_room_state(room_id);
             return;
         }
-        {
+        // Start-moment liveness check, under the same lock that
+        // publishes the table: a human who dropped (or left)
+        // during the wallet phase must not be seated as a dead
+        // seat burning turn lights, and a human who reconnected
+        // during it must be seated on their live socket. A drop
+        // after this lock sees table_tx and pauses normally.
+        let mut spawn = spawn;
+        let dead: Vec<Uuid> = {
             let mut reg = self.registry.lock().expect("registry lock");
-            reg.entry_paid.insert(room_id, (debited, stake_entry));
-        }
-        let table_tx = spawn_table(spawn);
-        {
-            let mut reg = self.registry.lock().expect("registry lock");
-            if let Some(room) = reg.rooms.get_mut(&room_id) {
-                room.table_tx = Some(table_tx);
+            let online_txs: HashMap<Uuid, mpsc::Sender<String>> = humans
+                .iter()
+                .filter_map(|user_id| {
+                    reg.online
+                        .get(user_id)
+                        .map(|(_, tx)| (*user_id, tx.clone()))
+                })
+                .collect();
+            let mut dead: Vec<Uuid> = Vec::new();
+            let mut remove_room: Option<Option<String>> = None;
+            let mut started = false;
+            match reg.rooms.get_mut(&room_id) {
+                Some(room)
+                    if room.status == RoomStatus::Playing && room.table_tx.is_none() =>
+                {
+                    for (i, assignment) in spawn.seats.iter().enumerate() {
+                        let SeatAssignment::Human { user_id, .. } = assignment else {
+                            continue;
+                        };
+                        let occupant_ok = matches!(
+                            &room.seats[i],
+                            Occupant::Human { user_id: seated, .. } if seated == user_id
+                        );
+                        match (occupant_ok, online_txs.get(user_id)) {
+                            (true, Some(tx)) => {
+                                let tx = tx.clone();
+                                spawn.initial_tx[i] = Some(tx.clone());
+                                if let Occupant::Human { tx: seat_tx, .. } =
+                                    &mut room.seats[i]
+                                {
+                                    *seat_tx = Some(tx);
+                                }
+                            }
+                            _ => dead.push(*user_id),
+                        }
+                    }
+                    if dead.is_empty() {
+                        started = true;
+                    } else {
+                        // Do not start on a dead seat: refund
+                        // below, free the dead seats, room waits.
+                        room.status = RoomStatus::Waiting;
+                        for (i, assignment) in spawn.seats.iter().enumerate() {
+                            if let SeatAssignment::Human { user_id, .. } = assignment {
+                                if dead.contains(user_id)
+                                    && matches!(
+                                        &room.seats[i],
+                                        Occupant::Human { user_id: seated, .. }
+                                            if seated == user_id
+                                    )
+                                {
+                                    room.seats[i] = Occupant::Empty;
+                                }
+                            }
+                        }
+                        if !room.seeded {
+                            for occupant in room.seats.iter_mut() {
+                                if matches!(occupant, Occupant::Bot(_)) {
+                                    *occupant = Occupant::Empty;
+                                }
+                            }
+                        }
+                        let host_seated = room.seats.iter().any(|o| {
+                            matches!(o, Occupant::Human { user_id, .. } if *user_id == room.host)
+                        });
+                        if !host_seated {
+                            match room.seats.iter().find_map(|o| match o {
+                                Occupant::Human { user_id, .. } => Some(*user_id),
+                                _ => None,
+                            }) {
+                                Some(new_host) => room.host = new_host,
+                                None => remove_room = Some(room.code.clone()),
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Room vanished / already started elsewhere:
+                    // treat every human as not started, refund.
+                    dead = humans.clone();
+                }
             }
+            if started {
+                reg.entry_paid
+                    .insert(room_id, (debited.clone(), stake_entry));
+                let table_tx = spawn_table(spawn);
+                if let Some(room) = reg.rooms.get_mut(&room_id) {
+                    room.table_tx = Some(table_tx);
+                }
+            }
+            for user_id in &dead {
+                if reg
+                    .user_seat
+                    .get(user_id)
+                    .map_or(false, |(rid, _)| *rid == room_id)
+                {
+                    reg.user_seat.remove(user_id);
+                }
+            }
+            if let Some(code) = remove_room {
+                if let Some(code) = code {
+                    reg.code_to_room.remove(&code);
+                }
+                reg.rooms.remove(&room_id);
+            }
+            dead
+        };
+        if !dead.is_empty() {
+            for user_id in &debited {
+                let reference =
+                    format!("match_entry_refund:{room_id}:{attempt}");
+                let _ = self
+                    .wallets
+                    .credit(*user_id, stake_entry, "match_entry_refund", Some(&reference))
+                    .await;
+                self.spawn_sync_wallet(*user_id);
+            }
+            for user_id in humans.iter().filter(|u| !dead.contains(u)) {
+                let tx = {
+                    let reg = self.registry.lock().expect("registry lock");
+                    reg.online.get(user_id).map(|(_, tx)| tx.clone())
+                };
+                if let Some(tx) = tx {
+                    let _ = tx.try_send(ServerMsg::Error {
+                        code: "player_disconnected".to_string(),
+                        message_fa: "بازی آغاز نشد؛ یکی از بازیکن‌ها قطع شد و ورودی‌ت برگشت"
+                            .to_string(),
+                    }.to_wire());
+                }
+            }
+            self.broadcast_room_state(room_id);
+            return;
+        }
+        // Entry debited: push each human their new balance.
+        for user_id in &debited {
+            self.spawn_sync_wallet(*user_id);
         }
         self.broadcast_room_state(room_id);
     }
@@ -4287,5 +4970,136 @@ mod tests {
         // Panel page percent-encodes so Persian tokens fit a header.
         assert_eq!(percent_decode("%D8%B1%D9%85%D8%B2"), "رمز");
         assert_eq!(percent_decode("plain-token_1"), "plain-token_1");
+    }
+
+    /// Joining by code after another (finished) game: the code
+    /// opens a fresh waiting room instead of room_full, and a
+    /// stale seat / departed entry from the old game does not
+    /// block the joiner.
+    #[tokio::test]
+    async fn join_code_after_finished_game_opens_fresh_room() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let state = AppState::new(
+            ServerConfig::default(),
+            repo.clone(),
+            repo.clone(),
+            repo.clone(),
+            Arc::new(crate::repo::InMemoryPresence::new()),
+        );
+        let joiner = Uuid::new_v4();
+        let old_room_id = Uuid::new_v4();
+        let code = "ABC234".to_string();
+        {
+            let mut reg = state.registry.lock().expect("registry lock");
+            reg.code_to_room.insert(code.clone(), old_room_id);
+            reg.user_seat.insert(joiner, (old_room_id, 2));
+            reg.rooms.insert(
+                old_room_id,
+                Room {
+                    code: Some(code.clone()),
+                    rules: RoomRules::online_default(GameKind::Hokm),
+                    table_theme: None,
+                    settings: RoomSettings {
+                        bot_fill: true,
+                        bot_fill_timeout_ms: 8_000,
+                        turn_timeout_ms: 30_000,
+                    },
+                    host: Uuid::new_v4(),
+                    seeded: false,
+                    level_hint: 3,
+                    status: RoomStatus::Finished,
+                    seats: [
+                        Occupant::Bot(1),
+                        Occupant::Bot(2),
+                        Occupant::Human {
+                            user_id: joiner,
+                            display_name: "مهران".into(),
+                            tx: None,
+                        },
+                        Occupant::Bot(3),
+                    ],
+                    table_tx: None,
+                    departed: vec![joiner],
+                },
+            );
+        }
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        state
+            .join_room(joiner, "مهران", &tx, &code)
+            .await
+            .expect("join by code after finished game");
+        let frame = rx.recv().await.expect("room_state frame");
+        let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(value["type"], "room_state");
+        assert_eq!(value["status"], "waiting");
+        assert_eq!(value["your_seat"], 0);
+        let reg = state.registry.lock().expect("registry lock");
+        let new_room_id = reg.code_to_room[&code];
+        assert_ne!(new_room_id, old_room_id, "code now points at the fresh room");
+        assert_eq!(reg.user_seat[&joiner], (new_room_id, 0));
+    }
+
+    /// Disconnect at the start moment: begin_match must not
+    /// seat the dead human (no dead seat / burned lights);
+    /// the entry is refunded and the room returns to waiting
+    /// with the dead seat freed.
+    #[tokio::test]
+    async fn begin_match_with_offline_human_refunds_and_waits() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let state = AppState::new(
+            ServerConfig::default(),
+            repo.clone(),
+            repo.clone(),
+            repo.clone(),
+            Arc::new(crate::repo::InMemoryPresence::new()),
+        );
+        let host = Uuid::new_v4();
+        let room_id = Uuid::new_v4();
+        let (tx, _rx) = mpsc::channel::<String>(16);
+        {
+            let mut reg = state.registry.lock().expect("registry lock");
+            // Host seated with a socket, but NOT online: they
+            // dropped during the start-moment wallet phase.
+            reg.user_seat.insert(host, (room_id, 0));
+            reg.rooms.insert(
+                room_id,
+                Room {
+                    code: Some("ABC234".into()),
+                    rules: RoomRules::online_default(GameKind::Hokm),
+                    table_theme: None,
+                    settings: RoomSettings {
+                        bot_fill: true,
+                        bot_fill_timeout_ms: 8_000,
+                        turn_timeout_ms: 30_000,
+                    },
+                    host,
+                    seeded: false,
+                    level_hint: 3,
+                    status: RoomStatus::Waiting,
+                    seats: [
+                        Occupant::Human {
+                            user_id: host,
+                            display_name: "مهران".into(),
+                            tx: Some(tx),
+                        },
+                        Occupant::Empty,
+                        Occupant::Empty,
+                        Occupant::Empty,
+                    ],
+                    table_tx: None,
+                    departed: Vec::new(),
+                },
+            );
+        }
+        state.begin_match(room_id).await;
+        {
+            let reg = state.registry.lock().expect("registry lock");
+            // No humans left: room closed, seat freed, no table.
+            assert!(!reg.rooms.contains_key(&room_id));
+            assert!(!reg.user_seat.contains_key(&host));
+            assert!(!reg.entry_paid.contains_key(&room_id));
+        }
+        // Starter 200 - entry 50 + refund 50 = 200: شاهی intact.
+        assert_eq!(state.wallets.balance(host).await.unwrap(), 200);
     }
 }
