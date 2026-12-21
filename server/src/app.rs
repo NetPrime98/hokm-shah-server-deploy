@@ -2969,6 +2969,18 @@ impl AppState {
     }
 
     fn public_user(reg: &Registry, user_id: Uuid) -> PublicUser {
+        // Personas resolve to their fixed username/presence so a
+        // friend request to one reads exactly like a request to
+        // a human player (add-friend button, owner 2026-12-21) —
+        // never a placeholder name that would give the bot away.
+        if let Some(idx) = crate::personas::persona_index_for_user_id(user_id) {
+            return PublicUser {
+                user_id,
+                display_name: crate::personas::persona(idx).username.to_string(),
+                online: crate::personas::online_personas(crate::personas::now_unix())
+                    .contains(&idx),
+            };
+        }
         PublicUser {
             user_id,
             display_name: reg
@@ -3306,7 +3318,7 @@ impl AppState {
     }
 
     fn friend_request(
-        &self,
+        self: &Arc<Self>,
         user_id: Uuid,
         display_name: &str,
         target: Uuid,
@@ -3345,6 +3357,33 @@ impl AppState {
         }
         self.send_friend_list(user_id);
         self.send_friend_list(target);
+        // A persona target accepts after a natural human delay
+        // (add-friend button, owner 2026-12-21): the request sits
+        // pending like a real player's, then the friendship forms
+        // and the requester's friend list refreshes. No bot sign
+        // anywhere; if the request was withdrawn meanwhile, the
+        // accept simply does nothing.
+        if crate::personas::persona_index_for_user_id(target).is_some() {
+            let app = Arc::clone(self);
+            let seed = user_id.as_u128() ^ target.as_u128();
+            let delay_secs = 90 + (seed % 331) as u64; // 90..=420s
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                let accepted = {
+                    let mut reg = app.registry.lock().expect("registry lock");
+                    if reg.friend_requests.remove(&(user_id, target)) {
+                        reg.friendships
+                            .insert(Self::friend_pair(user_id, target));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if accepted {
+                    app.send_friend_list(user_id);
+                }
+            });
+        }
         Ok(())
     }
 
@@ -4682,8 +4721,16 @@ impl AppState {
                     Occupant::Empty => SeatInfo::empty(i as u8),
                     Occupant::Bot(idx) => SeatInfo::bot(i as u8, *idx),
                     Occupant::Human {
-                        display_name, tx, ..
-                    } => SeatInfo::human(i as u8, display_name, tx.is_some(), false),
+                        user_id,
+                        display_name,
+                        tx,
+                    } => SeatInfo::human(
+                        i as u8,
+                        *user_id,
+                        display_name,
+                        tx.is_some(),
+                        false,
+                    ),
                 })
                 .collect();
             let status = match room.status {

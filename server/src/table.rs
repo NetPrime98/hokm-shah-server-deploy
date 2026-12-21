@@ -613,8 +613,9 @@ impl ActorSeat {
     fn info(&self, seat: u8) -> SeatInfo {
         match &self.assignment {
             SeatAssignment::Bot(persona) => SeatInfo::bot(seat, *persona),
-            SeatAssignment::Human { display_name, .. } => SeatInfo::human_warnings(
+            SeatAssignment::Human { user_id, display_name } => SeatInfo::human_warnings(
                 seat,
+                *user_id,
                 display_name,
                 self.connected && self.away_since.is_none(),
                 self.afk || self.spectator || self.absent_since().is_some(),

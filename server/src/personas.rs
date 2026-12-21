@@ -127,6 +127,14 @@ pub fn persona_user_id(index: usize) -> uuid::Uuid {
     uuid::Uuid::from_bytes(bytes)
 }
 
+/// Persona index for a pseudo user id, if it is one. Lets the
+/// friend system resolve a persona's username/presence exactly
+/// like a human account (add-friend button, owner 2026-12-21)
+/// without any bot sign reaching the client.
+pub fn persona_index_for_user_id(user_id: uuid::Uuid) -> Option<usize> {
+    (0..PERSONAS.len()).find(|&i| persona_user_id(i) == user_id)
+}
+
 fn hash64(mut x: u64) -> u64 {
     x ^= x >> 33;
     x = x.wrapping_mul(0xff51afd7ed558ccd);

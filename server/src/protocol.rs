@@ -450,6 +450,11 @@ pub struct SeatInfo {
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Account id for the add-friend button (owner 2026-12-21).
+    /// Personas carry their stable pseudo id, indistinguishable
+    /// from a human id; never displayed by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<uuid::Uuid>,
     /// Avatar / level / rating shown beside the name (personas
     /// carry their fixed values; humans when known).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,6 +480,7 @@ impl SeatInfo {
             seat,
             kind: "empty".into(),
             display_name: None,
+            user_id: None,
             avatar_id: None,
             level: None,
             rating: None,
@@ -491,6 +497,7 @@ impl SeatInfo {
             seat,
             kind: "bot".into(),
             display_name: Some(persona.username.to_string()),
+            user_id: Some(crate::personas::persona_user_id(persona_index)),
             avatar_id: Some(persona.avatar_id),
             level: Some(persona.level),
             rating: Some(crate::personas::rating_now(persona_index, crate::personas::now_unix())),
@@ -499,11 +506,18 @@ impl SeatInfo {
             warnings: 0,
         }
     }
-    pub fn human(seat: u8, display_name: &str, connected: bool, afk: bool) -> Self {
-        Self::human_warnings(seat, display_name, connected, afk, 0)
+    pub fn human(
+        seat: u8,
+        user_id: uuid::Uuid,
+        display_name: &str,
+        connected: bool,
+        afk: bool,
+    ) -> Self {
+        Self::human_warnings(seat, user_id, display_name, connected, afk, 0)
     }
     pub fn human_warnings(
         seat: u8,
+        user_id: uuid::Uuid,
         display_name: &str,
         connected: bool,
         afk: bool,
@@ -513,6 +527,7 @@ impl SeatInfo {
             seat,
             kind: "human".into(),
             display_name: Some(display_name.to_string()),
+            user_id: Some(user_id),
             avatar_id: None,
             level: None,
             rating: None,
