@@ -53,6 +53,11 @@ pub struct ServerConfig {
     pub sync_secret: Option<String>,
     /// Admin panel token (ADMIN_TOKEN). None = /admin closed (404).
     pub admin_token: Option<String>,
+    /// Read-only bug-log token (LOG_READ_TOKEN). When set, it is
+    /// accepted ONLY for GET /admin/api/logs (same x-admin-token
+    /// header) and grants no other admin access. None = only
+    /// ADMIN_TOKEN can read logs, as before.
+    pub log_read_token: Option<String>,
     /// Public lobby chat (چت عمومی) master switch. Default OFF
     /// (owner 2026-12-21: «فعلا از سمت سرور ببندش») so even old
     /// app versions that still show the chat cannot join, post
@@ -85,6 +90,7 @@ impl Default for ServerConfig {
             primary_server_url: None,
             sync_secret: None,
             admin_token: None,
+            log_read_token: None,
             public_chat_enabled: false,
         }
     }
@@ -142,6 +148,9 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("ADMIN_TOKEN") {
             if !v.trim().is_empty() { cfg.admin_token = Some(v.trim().to_string()); }
+        }
+        if let Ok(v) = std::env::var("LOG_READ_TOKEN") {
+            if !v.trim().is_empty() { cfg.log_read_token = Some(v); }
         }
         if let Ok(v) = std::env::var("PUBLIC_CHAT_ENABLED") {
             cfg.public_chat_enabled = matches!(

@@ -1229,19 +1229,53 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn token_matches(given: &str, expected: &str) -> bool {
+    let expected = normalize_admin_token(expected);
+    !expected.is_empty()
+        && given.len() == expected.len()
+        && given.bytes().zip(expected.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+fn given_admin_token(headers: &HeaderMap) -> String {
+    let given_raw = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    normalize_admin_token(&percent_decode(given_raw))
+}
+
 fn admin_authorized(state: &AppState, headers: &HeaderMap)
     -> Result<Arc<dyn AdminRepository>, Response> {
     let (Some(token), Some(repo)) = (state.config.admin_token.as_deref(), state.admin_repo())
     else {
         return Err((StatusCode::NOT_FOUND, "not found").into_response());
     };
-    let given_raw = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let given = normalize_admin_token(&percent_decode(given_raw));
-    let token = normalize_admin_token(token);
-    let ok = !token.is_empty()
-        && given.len() == token.len()
-        && given.bytes().zip(token.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
-    if ok { Ok(repo) } else { Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response()) }
+    let given = given_admin_token(headers);
+    if token_matches(&given, token) {
+        Ok(repo)
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response())
+    }
+}
+
+/// Guard for GET /admin/api/logs only. Accepts the full ADMIN_TOKEN
+/// (when the admin store is present, as before) OR the read-only
+/// LOG_READ_TOKEN, which grants no other admin access. 404 when
+/// neither token is configured (or the admin store is absent and
+/// no LOG_READ_TOKEN is set); 401 on a wrong token.
+fn logs_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let admin_ok = state.config.admin_token.is_some() && state.admin_repo().is_some();
+    let log_ok = state.config.log_read_token.is_some();
+    if !admin_ok && !log_ok {
+        return Err((StatusCode::NOT_FOUND, "not found").into_response());
+    }
+    let given = given_admin_token(headers);
+    let ok = (admin_ok
+        && state.config.admin_token.as_deref().is_some_and(|t| token_matches(&given, t)))
+        || (log_ok
+            && state.config.log_read_token.as_deref().is_some_and(|t| token_matches(&given, t)));
+    if ok {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "unauthorized").into_response())
+    }
 }
 
 async fn admin_page(State(state): State<Arc<AppState>>) -> Response {
@@ -1369,14 +1403,15 @@ struct AdminLogsQuery {
     category: Option<String>,
 }
 
-/// GET /admin/api/logs?limit=&since=&category= — same ADMIN_TOKEN
-/// guard (and same 404/401 behaviour) as every other admin API.
+/// GET /admin/api/logs?limit=&since=&category= — ADMIN_TOKEN or
+/// the read-only LOG_READ_TOKEN (logs_authorized); same 404/401
+/// behaviour as the other admin APIs.
 async fn admin_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<AdminLogsQuery>,
 ) -> Response {
-    if let Err(r) = admin_authorized(&state, &headers) {
+    if let Err(r) = logs_authorized(&state, &headers) {
         return r;
     }
     let category = query

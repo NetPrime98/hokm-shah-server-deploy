@@ -1,5 +1,6 @@
 //! Bug/crash log endpoints: POST /client-logs (unauthenticated,
-//! capped, sanitized), GET /admin/api/logs (ADMIN_TOKEN guard),
+//! capped, sanitized), GET /admin/api/logs (ADMIN_TOKEN or the
+//! read-only LOG_READ_TOKEN guard),
 //! server-side error rows, and the /health capability flag.
 
 use hokm_server::repo::{InMemoryPresence, InMemoryRepo};
@@ -9,11 +10,17 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const ADMIN_TOKEN: &str = "test-admin-token";
+const LOG_TOKEN: &str = "test-log-read-token";
 
 async fn spawn_server(admin_enabled: bool) -> (String, Arc<AppState>) {
+    spawn_server_with(admin_enabled, false).await
+}
+
+async fn spawn_server_with(admin_enabled: bool, log_token: bool) -> (String, Arc<AppState>) {
     let repo = Arc::new(InMemoryRepo::new());
     let config = ServerConfig {
         admin_token: Some(ADMIN_TOKEN.to_string()),
+        log_read_token: log_token.then(|| LOG_TOKEN.to_string()),
         ..Default::default()
     };
     let state = AppState::new(
@@ -75,6 +82,17 @@ async fn get_admin_logs(addr: &str, query: &str, token: Option<&str>) -> (u16, V
         &format!(
             "GET /admin/api/logs{query} HTTP/1.1\r\nhost: {addr}\r\n{token_header}connection: close\r\n\r\n"
         ),
+    )
+    .await
+}
+
+async fn get_path(addr: &str, path: &str, token: Option<&str>) -> (u16, Value) {
+    let token_header = token
+        .map(|t| format!("x-admin-token: {t}\r\n"))
+        .unwrap_or_default();
+    http(
+        addr,
+        &format!("GET {path} HTTP/1.1\r\nhost: {addr}\r\n{token_header}connection: close\r\n\r\n"),
     )
     .await
 }
@@ -209,4 +227,46 @@ async fn admin_logs_hidden_when_admin_store_absent() {
     let (status, _) = post_logs(&addr, &json!({ "logs": [{ "message": "still accepted" }] })).await;
     assert_eq!(status, 202);
     assert_eq!(get_admin_logs(&addr, "", Some(ADMIN_TOKEN)).await.0, 404);
+}
+
+#[tokio::test]
+async fn log_read_token_reads_logs_only() {
+    let (addr, _state) = spawn_server_with(true, true).await;
+    let (status, _) = post_logs(
+        &addr,
+        &json!({ "logs": [{ "level": "error", "category": "crash", "message": "boom" }] }),
+    )
+    .await;
+    assert_eq!(status, 202);
+
+    // The read-only token reads logs; a wrong token is rejected;
+    // the full admin token still works.
+    let mut logs = Vec::new();
+    for _ in 0..50 {
+        let (status, resp) = get_admin_logs(&addr, "?limit=10", Some(LOG_TOKEN)).await;
+        assert_eq!(status, 200, "{resp}");
+        logs = resp["logs"].as_array().cloned().unwrap_or_default();
+        if !logs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    assert_eq!(get_admin_logs(&addr, "", Some("wrong")).await.0, 401);
+    assert_eq!(get_admin_logs(&addr, "", None).await.0, 401);
+    assert_eq!(get_admin_logs(&addr, "", Some(ADMIN_TOKEN)).await.0, 200);
+
+    // ...but it grants no other admin access.
+    assert_eq!(get_path(&addr, "/admin/api/stats", Some(LOG_TOKEN)).await.0, 401);
+    assert_eq!(get_path(&addr, "/admin/api/users", Some(LOG_TOKEN)).await.0, 401);
+    assert_eq!(get_path(&addr, "/admin/api/stats", Some(ADMIN_TOKEN)).await.0, 200);
+}
+
+#[tokio::test]
+async fn log_read_token_absent_keeps_current_behaviour() {
+    // No LOG_READ_TOKEN: only ADMIN_TOKEN reads logs, as before.
+    let (addr, _state) = spawn_server_with(true, false).await;
+    assert_eq!(get_admin_logs(&addr, "", Some(LOG_TOKEN)).await.0, 401);
+    assert_eq!(get_admin_logs(&addr, "", Some(ADMIN_TOKEN)).await.0, 200);
+    assert_eq!(get_admin_logs(&addr, "", None).await.0, 401);
 }

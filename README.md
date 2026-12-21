@@ -45,7 +45,10 @@ Health check: `GET /health` → `{"status":"ok","version":1}`
   is used. Retention 30 days, hard cap 5000 rows, pruned on
   insert/read and hourly.
 - `GET /admin/api/logs?limit=&since=&category=` — newest first,
-  same `ADMIN_TOKEN` header guard as the rest of `/admin/api/*`
-  (404 when the admin store is absent, 401 on a wrong token).
+  guarded by the `x-admin-token` header: the full `ADMIN_TOKEN`
+  works, and so does the optional read-only `LOG_READ_TOKEN` env,
+  which is accepted ONLY for this endpoint and grants no other
+  admin access (404 when neither token is configured, 401 on a
+  wrong token).
 - `GET /health` includes `"client_logs": true` so a deploy with
   this feature is verifiable from outside.
