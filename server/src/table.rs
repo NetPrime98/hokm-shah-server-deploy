@@ -28,7 +28,7 @@ use uuid::Uuid;
 /// Who sits in a seat when the match starts.
 #[derive(Debug, Clone)]
 pub enum SeatAssignment {
-    Human { user_id: Uuid, display_name: String },
+    Human { user_id: Uuid, display_name: String, level: i64 },
     /// Fixed online persona (index into personas::PERSONAS).
     Bot(usize),
 }
@@ -81,6 +81,7 @@ pub enum TableCmd {
         seat: u8,
         user_id: Uuid,
         display_name: String,
+        level: i64,
         tx: mpsc::Sender<String>,
     },
     /// Mute/unmute `muted_seat`'s chat for `seat`.
@@ -613,14 +614,17 @@ impl ActorSeat {
     fn info(&self, seat: u8) -> SeatInfo {
         match &self.assignment {
             SeatAssignment::Bot(persona) => SeatInfo::bot(seat, *persona),
-            SeatAssignment::Human { user_id, display_name } => SeatInfo::human_warnings(
-                seat,
-                *user_id,
-                display_name,
-                self.connected && self.away_since.is_none(),
-                self.afk || self.spectator || self.absent_since().is_some(),
-                self.consecutive_timeouts.min(3) as u8,
-            ),
+            SeatAssignment::Human { user_id, display_name, level } => {
+                SeatInfo::human_warnings(
+                    seat,
+                    *user_id,
+                    display_name,
+                    self.connected && self.away_since.is_none(),
+                    self.afk || self.spectator || self.absent_since().is_some(),
+                    self.consecutive_timeouts.min(3) as u8,
+                    *level,
+                )
+            }
         }
     }
 }
@@ -1036,6 +1040,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 seat,
                 user_id,
                 display_name,
+                level,
                 tx,
             }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
@@ -1043,6 +1048,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.assignment = SeatAssignment::Human {
                             user_id,
                             display_name,
+                            level,
                         };
                         s.connected = !tx.is_closed();
                         s.disconnected_at = if s.connected {
@@ -1734,6 +1740,7 @@ mod tests {
                     SeatAssignment::Human {
                         user_id: Uuid::new_v4(),
                         display_name: "مهران".into(),
+                        level: 3,
                     },
                     SeatAssignment::Bot(1),
                     SeatAssignment::Bot(2),
@@ -1807,6 +1814,7 @@ mod tests {
                 SeatAssignment::Human {
                     user_id: Uuid::new_v4(),
                     display_name: "مهران".into(),
+                    level: 3,
                 },
                 SeatAssignment::Bot(1),
                 SeatAssignment::Bot(2),
@@ -1960,10 +1968,12 @@ mod tests {
                 SeatAssignment::Human {
                     user_id: Uuid::new_v4(),
                     display_name: "قطع‌شده".into(),
+                    level: 3,
                 },
                 SeatAssignment::Human {
                     user_id: Uuid::new_v4(),
                     display_name: "مهران".into(),
+                    level: 3,
                 },
                 SeatAssignment::Bot(2),
                 SeatAssignment::Bot(3),

@@ -131,6 +131,7 @@ enum Occupant {
     Human {
         user_id: Uuid,
         display_name: String,
+        level: i64,
         tx: Option<mpsc::Sender<String>>,
     },
 }
@@ -412,6 +413,7 @@ fn join_target(
     reg: &mut Registry,
     user_id: Uuid,
     display_name: &str,
+    level: i64,
     tx: &mpsc::Sender<String>,
     code: &str,
     room_id: Uuid,
@@ -446,6 +448,7 @@ fn join_target(
         seats[0] = Occupant::Human {
             user_id,
             display_name: display_name.to_string(),
+            level,
             tx: Some(tx.clone()),
         };
         reg.code_to_room.insert(code.to_string(), new_room_id);
@@ -505,6 +508,7 @@ fn join_target(
         room.seats[seat] = Occupant::Human {
             user_id,
             display_name: display_name.to_string(),
+            level,
             tx: Some(tx.clone()),
         };
         reg.user_seat.insert(user_id, (room_id, seat as u8));
@@ -531,6 +535,7 @@ fn join_target(
         room.seats[seat] = Occupant::Human {
             user_id,
             display_name: display_name.to_string(),
+            level,
             tx: Some(tx.clone()),
         };
         let full = room.seats[..player_count]
@@ -3511,6 +3516,16 @@ impl AppState {
         Ok(())
     }
 
+    /// A human's display level from the authoritative rating
+    /// (seat frame ⭐ beside every name, owner 2026-12-20/21).
+    async fn level_for_user(&self, user_id: Uuid) -> i64 {
+        self.ratings
+            .rating(user_id)
+            .await
+            .map(|r| r.level())
+            .unwrap_or_else(|_| crate::rating::level_for(crate::rating::START, 0))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn create_room(
         self: &Arc<Self>,
@@ -3525,6 +3540,7 @@ impl AppState {
     ) -> Result<(), ProtocolError> {
         let rules = RoomRules::parse(game, rules)?;
         let settings = self.settings_from(bot_fill, bot_fill_timeout_ms, turn_timeout_ms)?;
+        let level = self.level_for_user(user_id).await;
         let room_id = {
             let mut reg = self.registry.lock().expect("registry lock");
             // An explicit create supersedes a quick-match queue
@@ -3544,6 +3560,7 @@ impl AppState {
             seats[0] = Occupant::Human {
                 user_id,
                 display_name: display_name.to_string(),
+                level,
                 tx: Some(tx.clone()),
             };
             reg.code_to_room.insert(code.clone(), room_id);
@@ -3579,6 +3596,7 @@ impl AppState {
         code: &str,
     ) -> Result<(), ProtocolError> {
         let code = normalize_room_code(&code);
+        let level = self.level_for_user(user_id).await;
         // Phase 1 (locked, no awaits): seat the human. A game
         // already running among personas: the human takes a
         // persona's seat and play continues with them.
@@ -3624,10 +3642,10 @@ impl AppState {
                     // left behind (explicit join wins); a live
                     // match must be left explicitly first.
                     leave_waiting_room(&mut reg, user_id)?;
-                    join_target(&mut reg, user_id, display_name, tx, &code, room_id)?
+                    join_target(&mut reg, user_id, display_name, level, tx, &code, room_id)?
                 }
             } else {
-                join_target(&mut reg, user_id, display_name, tx, &code, room_id)?
+                join_target(&mut reg, user_id, display_name, level, tx, &code, room_id)?
             }
         };
         let (room_id, full, seeded) = match outcome {
@@ -3690,6 +3708,7 @@ impl AppState {
                         seat: seat as u8,
                         user_id,
                         display_name: display_name.to_string(),
+                        level,
                         tx: tx.clone(),
                     })
                     .await;
@@ -3758,12 +3777,7 @@ impl AppState {
         let key = (game, player_count, rules.target_points(), rules.stake_entry());
         let settings = self.settings_from(Some(true), bot_fill_timeout_ms, turn_timeout_ms)?;
         // سطح بازیکن: same-level matchmaking (owner 2026-12-14).
-        let level = self
-            .ratings
-            .rating(user_id)
-            .await
-            .map(|r| r.level())
-            .unwrap_or_else(|_| crate::rating::level_for(crate::rating::START, 0));
+        let level = self.level_for_user(user_id).await;
         let (waiting, timeout_ms) = {
             let mut reg = self.registry.lock().expect("registry lock");
             self.ensure_free(&mut reg, user_id)?;
@@ -3937,6 +3951,7 @@ impl AppState {
                 seats[i] = Occupant::Human {
                     user_id: entry.user_id,
                     display_name: entry.display_name,
+                    level: entry.level,
                     tx: Some(entry.tx),
                 };
             }
@@ -4410,11 +4425,13 @@ impl AppState {
                     Occupant::Human {
                         user_id,
                         display_name,
+                        level,
                         tx,
                     } => {
                         assignments.push(SeatAssignment::Human {
                             user_id: *user_id,
                             display_name: display_name.clone(),
+                            level: *level,
                         });
                         initial_tx.push(tx.clone());
                     }
@@ -4742,6 +4759,7 @@ impl AppState {
                     Occupant::Human {
                         user_id,
                         display_name,
+                        level,
                         tx,
                     } => SeatInfo::human(
                         i as u8,
@@ -4749,6 +4767,7 @@ impl AppState {
                         display_name,
                         tx.is_some(),
                         false,
+                        *level,
                     ),
                 })
                 .collect();
@@ -5080,6 +5099,7 @@ mod tests {
                         Occupant::Human {
                             user_id: joiner,
                             display_name: "مهران".into(),
+                            level: 3,
                             tx: None,
                         },
                         Occupant::Bot(3),
@@ -5146,6 +5166,7 @@ mod tests {
                         Occupant::Human {
                             user_id: host,
                             display_name: "مهران".into(),
+                            level: 3,
                             tx: Some(tx),
                         },
                         Occupant::Empty,

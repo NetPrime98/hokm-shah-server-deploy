@@ -512,8 +512,9 @@ impl SeatInfo {
         display_name: &str,
         connected: bool,
         afk: bool,
+        level: i64,
     ) -> Self {
-        Self::human_warnings(seat, user_id, display_name, connected, afk, 0)
+        Self::human_warnings(seat, user_id, display_name, connected, afk, 0, level)
     }
     pub fn human_warnings(
         seat: u8,
@@ -522,6 +523,7 @@ impl SeatInfo {
         connected: bool,
         afk: bool,
         warnings: u8,
+        level: i64,
     ) -> Self {
         Self {
             seat,
@@ -529,7 +531,9 @@ impl SeatInfo {
             display_name: Some(display_name.to_string()),
             user_id: Some(user_id),
             avatar_id: None,
-            level: None,
+            // Humans carry their level too (owner screenshot
+            // 2026-12-21: personas had ⭐, the human had none).
+            level: Some(level.max(1)),
             rating: None,
             connected,
             afk,
