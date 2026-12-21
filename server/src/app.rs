@@ -816,6 +816,9 @@ impl AppState {
 
     /// Posts one persona line to the public lobby.
     fn post_persona_chat(&self, idx: usize, text: &str) {
+        if !self.config.public_chat_enabled {
+            return;
+        }
         let Some(text) = crate::chat::sanitize_chat(text) else {
             return;
         };
@@ -2882,10 +2885,7 @@ impl AppState {
             },
             ClientMsg::Mute { seat, muted } => self.mute(user_id, tx, seat, muted).await,
             ClientMsg::Report { seat, reason } => self.report(user_id, seat, reason).await,
-            ClientMsg::LobbyJoin => {
-                self.lobby_join(user_id);
-                Ok(())
-            }
+            ClientMsg::LobbyJoin => self.lobby_join(user_id),
             ClientMsg::LobbyLeave => {
                 self.lobby_leave(user_id);
                 Ok(())
@@ -3035,7 +3035,23 @@ impl AppState {
         }
     }
 
-    fn lobby_join(&self, user_id: Uuid) {
+    /// Public chat master switch (owner 2026-12-21): closed on
+    /// the server for now, so old app versions that still show
+    /// چت عمومی cannot join it, post in it or invite from it.
+    /// Reopen later with PUBLIC_CHAT_ENABLED=1 in the server env.
+    fn require_public_chat_open(&self) -> Result<(), ProtocolError> {
+        if self.config.public_chat_enabled {
+            Ok(())
+        } else {
+            Err(ProtocolError::new(
+                "public_chat_closed",
+                "چت عمومی فعلاً بسته‌ست",
+            ))
+        }
+    }
+
+    fn lobby_join(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+        self.require_public_chat_open()?;
         let (history, target) = {
             let mut reg = self.registry.lock().expect("registry lock");
             reg.lobby_members.insert(user_id);
@@ -3058,6 +3074,7 @@ impl AppState {
             }
         }
         self.broadcast_lobby_presence();
+        Ok(())
     }
 
     fn lobby_leave(&self, user_id: Uuid) {
@@ -3088,6 +3105,7 @@ impl AppState {
         display_name: &str,
         text: String,
     ) -> Result<(), ProtocolError> {
+        self.require_public_chat_open()?;
         self.require_username(user_id).await?;
         if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
@@ -3188,6 +3206,7 @@ impl AppState {
         rules: Option<serde_json::Value>,
         table_theme: Option<String>,
     ) -> Result<(), ProtocolError> {
+        self.require_public_chat_open()?;
         self.require_username(user_id).await?;
         // Only the shipped table themes may ride an invite.
         let table_theme = valid_invite_table_theme(table_theme)?;

@@ -25,6 +25,15 @@ use tokio_tungstenite::tungstenite::Message;
 const FIXED_SEED: [u8; 32] = [42u8; 32];
 
 async fn spawn_server() -> (String, Arc<InMemoryRepo>) {
+    // Legacy lobby tests exercise the open-chat path; production
+    // defaults to closed (owner 2026-12-21) and is covered by
+    // public_chat_closed_on_server_by_default below.
+    spawn_server_with_public_chat(true).await
+}
+
+async fn spawn_server_with_public_chat(
+    public_chat_enabled: bool,
+) -> (String, Arc<InMemoryRepo>) {
     let repo = Arc::new(InMemoryRepo::new());
     let config = ServerConfig {
         jwt_secret: "test-secret".into(),
@@ -32,6 +41,7 @@ async fn spawn_server() -> (String, Arc<InMemoryRepo>) {
         fixed_seed: Some(FIXED_SEED),
         user_rate: (100_000.0, 100_000.0),
         ip_rate: (100_000.0, 100_000.0),
+        public_chat_enabled,
         ..Default::default()
     };
     let state = AppState::new(
@@ -205,14 +215,18 @@ fn shelem_intent(action: ShelemAction) -> Value {
 
 /// Plays a full match with the engine bot driving this client.
 /// Returns (final view, all raw frames received).
-async fn auto_play(mut client: Client, game: &str) -> (Value, Vec<String>) {
+async fn auto_play(mut client: Client, game: &str) -> (Value, Vec<String>, Client) {
     let mut pending: Option<u64> = None;
     loop {
         let msg = client.recv().await;
         match msg["type"].as_str() {
             Some("ack") => pending = None,
             Some("error") => {
-                panic!("unexpected error during auto-play: {msg}");
+                panic!(
+                    "unexpected error during auto-play: {msg}; last_state={:?}; raw_tail={:?}",
+                    client.last_state,
+                    &client.raw[client.raw.len().saturating_sub(4)..]
+                );
             }
             Some("state") => {
                 let view = msg["view"].clone();
@@ -221,7 +235,8 @@ async fn auto_play(mut client: Client, game: &str) -> (Value, Vec<String>) {
                 let is_end = phase.get("MatchEnd").is_some()
                     || (game == "haft" && !view["winner"].is_null());
                 if is_end {
-                    return (view, client.raw);
+                    let raw = client.raw.clone();
+                    return (view, raw, client);
                 }
                 if pending.is_some() {
                     continue;
@@ -383,8 +398,8 @@ async fn full_hokm_match_two_humans_two_bots() {
         tokio::spawn(auto_play(c1, "hokm")),
         tokio::spawn(auto_play(c2, "hokm")),
     );
-    let (view1, raw1) = r1.unwrap();
-    let (view2, raw2) = r2.unwrap();
+    let (view1, raw1, _c1) = r1.unwrap();
+    let (view2, raw2, _c2) = r2.unwrap();
     assert!(view1["phase"].get("MatchEnd").is_some());
     assert!(view2["phase"].get("MatchEnd").is_some());
     assert_no_leakage(&raw1);
@@ -446,8 +461,8 @@ async fn full_shelem_match_two_humans_two_bots() {
         tokio::spawn(auto_play(c1, "shelem")),
         tokio::spawn(auto_play(c2, "shelem")),
     );
-    let (view1, raw1) = r1.unwrap();
-    let (view2, raw2) = r2.unwrap();
+    let (view1, raw1, _c1) = r1.unwrap();
+    let (view2, raw2, _c2) = r2.unwrap();
     assert!(view1["phase"].get("MatchEnd").is_some());
     assert!(view2["phase"].get("MatchEnd").is_some());
     assert_no_leakage(&raw1);
@@ -496,8 +511,8 @@ async fn full_haft_match_two_humans_two_bots() {
         tokio::spawn(auto_play(c1, "haft")),
         tokio::spawn(auto_play(c2, "haft")),
     );
-    let (view1, raw1) = r1.unwrap();
-    let (view2, raw2) = r2.unwrap();
+    let (view1, raw1, _c1) = r1.unwrap();
+    let (view2, raw2, _c2) = r2.unwrap();
     assert!(
         !view1["winner"].is_null(),
         "haft match must finish: {view1}"
@@ -592,8 +607,8 @@ async fn haft_two_player_quick_match_seats_two_and_completes() {
         tokio::spawn(auto_play(c1, "haft")),
         tokio::spawn(auto_play(c2, "haft")),
     );
-    let (view1, raw1) = r1.unwrap();
-    let (view2, raw2) = r2.unwrap();
+    let (view1, raw1, _c1) = r1.unwrap();
+    let (view2, raw2, _c2) = r2.unwrap();
     assert!(!view1["winner"].is_null());
     assert!(!view2["winner"].is_null());
     assert_no_leakage(&raw1);
@@ -1119,6 +1134,53 @@ let mut c1 = Client::connect(&addr, &tok1).await;
     assert_eq!(replay["text"], "سلام");
 }
 
+/// Owner 2026-12-21: public chat is closed on the server for
+/// now («فعلا از سمت سرور ببندش»), so old app versions that
+/// still show چت عمومی cannot join, post or invite from it.
+/// Friend requests and in-game کری are not public chat and
+/// stay open (covered by lobby_chat_friends_and_invite).
+#[tokio::test]
+async fn public_chat_closed_on_server_by_default() {
+    assert!(!ServerConfig::default().public_chat_enabled);
+    let (addr, _) = spawn_server_with_public_chat(false).await;
+    let (id1, tok1) = guest_login(&addr, "علی").await;
+    let (id2, tok2) = guest_login(&addr, "رضا").await;
+    register_username(&addr, &tok1, "ali_closed").await;
+    register_username(&addr, &tok2, "reza_closed").await;
+    let mut c1 = Client::connect(&addr, &tok1).await;
+    let mut c2 = Client::connect(&addr, &tok2).await;
+    for msg in [
+        json!({"v":1,"type":"lobby_join"}),
+        json!({"v":1,"type":"lobby_chat","text":"سلام"}),
+        json!({"v":1,"type":"lobby_invite","game":"hokm"}),
+    ] {
+        c1.send(msg).await;
+        let err = c1
+            .recv_until(|m| m["type"] == "error" && m["code"] == "public_chat_closed")
+            .await;
+        assert!(err["message_fa"].as_str().unwrap().contains("بسته"));
+    }
+    // Nothing was relayed to the other user.
+    c2.send(json!({"v":1,"type":"ping"})).await;
+    loop {
+        let msg = c2.recv().await;
+        assert!(
+            msg["type"] != "lobby_chat" && msg["type"] != "lobby_invite",
+            "closed public chat relayed: {msg}"
+        );
+        if msg["type"] == "pong" {
+            break;
+        }
+    }
+    // Friend requests still work while public chat is closed.
+    c1.send(json!({"v":1,"type":"friend_request","user_id":id2}))
+        .await;
+    let req = c2
+        .recv_until(|m| m["type"] == "friend_request_received")
+        .await;
+    assert_eq!(req["from"]["user_id"], id1.as_str());
+}
+
 /// Owner 2026-12-18 final timer rule, all three online games:
 /// 30s turn timer (300ms here), expiry 1 = warning/light off,
 /// expiry 2 = warning/light off, expiry 3 = out: bot owns the
@@ -1353,4 +1415,162 @@ async fn voluntary_leave_bot_takes_seat_no_reentry_all_games() {
             "{game}: leaver has no seat anymore: {err}"
         );
     }
+}
+
+/// Old socket dropping after a reconnect must not cut the
+/// healthy seat; its queued action must not land either.
+/// شاهی frames: server balance on connect and after entry.
+#[tokio::test]
+async fn old_socket_drop_keeps_new_seat_and_wallet_syncs() {
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut old = Client::connect(&addr, &token).await;
+    // Wallet sync on connect: starter balance from the server.
+    let wallet = old.recv_until(|m| m["type"] == "wallet").await;
+    assert_eq!(wallet["balance_shahi"], 200);
+    old.send(json!({
+        "v":1,"type":"create_room","game":"hokm","bot_fill":true,
+    }))
+    .await;
+    old.recv_until(|m| m["type"] == "room_state").await;
+    old.send(json!({"v":1,"type":"start_room"})).await;
+    let state = old.recv_until(|m| m["type"] == "state").await;
+    let my_seat = state["your_seat"].as_u64().unwrap() as usize;
+    // Entry debit sync: 200 - 50.
+    let wallet = old
+        .recv_until(|m| m["type"] == "wallet" && m["balance_shahi"] == 150)
+        .await;
+    assert_eq!(wallet["balance_shahi"], 150);
+
+    // Reconnect on a new socket while the old one is still open.
+    let mut new = Client::connect(&addr, &token).await;
+    new.recv_until(|m| m["type"] == "state").await;
+    // Stale action from the old socket: must not be acked/applied.
+    old.send(json!({
+        "v":1,"type":"action","seq":999,
+        "action":{"kind":"play_card","card":{"suit":"Spades","rank":"Ace"}},
+    }))
+    .await;
+    // Old socket finally drops.
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    new.send(json!({"v":1,"type":"resync"})).await;
+    let state = new.recv_until(|m| m["type"] == "state").await;
+    assert_eq!(state["your_seat"].as_u64().unwrap() as usize, my_seat);
+    assert_eq!(
+        state["seats"][my_seat]["connected"], true,
+        "old socket drop must not disconnect the healthy seat"
+    );
+    assert_eq!(state["seats"][my_seat]["warnings"], 0);
+    assert!(
+        !new.raw.iter().any(|f| f.contains("\"seq\":999")),
+        "stale action must not be acked on the new socket"
+    );
+}
+
+/// Disconnect in the quick-match queue must not seat a dead
+/// player when another player's bot-fill timer fires; and an
+/// explicit join-by-code supersedes a queue entry.
+#[tokio::test]
+async fn queue_disconnect_no_dead_seat_and_join_code_supersedes_queue() {
+    let (addr, _) = spawn_server().await;
+    // Join-by-code after queueing (previous game/queue left behind).
+    let (_, host_token) = guest_login(&addr, "میزبان").await;
+    let mut host = Client::connect(&addr, &host_token).await;
+    host.send(json!({"v":1,"type":"create_room","game":"hokm"})).await;
+    let room = host.recv_until(|m| m["type"] == "room_state").await;
+    let code = room["code"].as_str().unwrap().to_string();
+    let (_, guest_token) = guest_login(&addr, "مهمان").await;
+    let mut guest = Client::connect(&addr, &guest_token).await;
+    guest
+        .send(json!({
+            "v":1,"type":"quick_match","game":"shelem","bot_fill_timeout_ms":8000,
+        }))
+        .await;
+    guest.recv_until(|m| m["type"] == "queue_state").await;
+    guest
+        .send(json!({"v":1,"type":"join_room","code":code}))
+        .await;
+    let room = guest.recv_until(|m| m["type"] == "room_state").await;
+    assert_eq!(room["your_seat"], 1, "join by code after queueing seats the guest");
+
+    // Dead queue entry: c1 queues and drops; c2's bot-fill must
+    // seat c2 with bots only, never the dead c1.
+    let (_, token1) = guest_login(&addr, "قطع‌شده").await;
+    let mut c1 = Client::connect(&addr, &token1).await;
+    c1.send(json!({
+        "v":1,"type":"quick_match","game":"hokm","bot_fill_timeout_ms":8000,
+    }))
+    .await;
+    c1.recv_until(|m| m["type"] == "queue_state").await;
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (_, token2) = guest_login(&addr, "رضا").await;
+    let mut c2 = Client::connect(&addr, &token2).await;
+    c2.send(json!({
+        "v":1,"type":"quick_match","game":"hokm","bot_fill_timeout_ms":300,
+    }))
+    .await;
+    let state = c2.recv_until(|m| m["type"] == "state").await;
+    let humans = state["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "human")
+        .count();
+    assert_eq!(humans, 1, "dead queue entry must not be seated: {state}");
+    // The dropped user can start fresh after reconnecting.
+    let mut c1 = Client::connect(&addr, &token1).await;
+    c1.send(json!({"v":1,"type":"create_room","game":"hokm"})).await;
+    let room = c1.recv_until(|m| m["type"] == "room_state").await;
+    assert_eq!(room["your_seat"], 0);
+}
+
+/// Match end pushes the server شاهی balance (prize credited
+/// server-side; the client never adds it locally). Four humans
+/// so no persona think-delay slows the match.
+#[tokio::test]
+async fn wallet_sync_after_match_end() {
+    let (addr, _) = spawn_server().await;
+    let mut clients = Vec::new();
+    for name in ["مهران", "سارا", "رضا", "مریم"] {
+        let (_, token) = guest_login(&addr, name).await;
+        clients.push(Client::connect(&addr, &token).await);
+    }
+    clients[0]
+        .send(json!({
+            "v":1,"type":"create_room","game":"hokm","bot_fill":false,
+            "rules":{"match_target_points":3,"player_count":4,"stake_entry":50},
+        }))
+        .await;
+    let room = clients[0].recv_until(|m| m["type"] == "room_state").await;
+    let code = room["code"].as_str().unwrap().to_string();
+    for client in clients.iter_mut().skip(1) {
+        client
+            .send(json!({"v":1,"type":"join_room","code":code}))
+            .await;
+        client.recv_until(|m| m["type"] == "room_state").await;
+    }
+    // Fourth join fills the room and starts the match.
+    let mut handles = Vec::new();
+    for client in clients {
+        handles.push(tokio::spawn(auto_play(client, "hokm")));
+    }
+    let mut first = None;
+    for handle in handles {
+        let (view, _raw, client) = handle.await.unwrap();
+        assert!(view["phase"].get("MatchEnd").is_some());
+        if first.is_none() {
+            first = Some(client);
+        }
+    }
+    let mut client = first.unwrap();
+    // 200 starter - 50 entry = 150 on a loss, +100 prize = 250
+    // on a win; either way the server pushes the final balance.
+    let wallet = client.recv_until(|m| m["type"] == "wallet").await;
+    let balance = wallet["balance_shahi"].as_i64().unwrap();
+    assert!(
+        balance == 150 || balance == 250,
+        "final server balance pushed after match end: {balance}"
+    );
 }

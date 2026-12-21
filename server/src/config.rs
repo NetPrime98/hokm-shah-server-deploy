@@ -53,6 +53,13 @@ pub struct ServerConfig {
     pub sync_secret: Option<String>,
     /// Admin panel token (ADMIN_TOKEN). None = /admin closed (404).
     pub admin_token: Option<String>,
+    /// Public lobby chat (چت عمومی) master switch. Default OFF
+    /// (owner 2026-12-21: «فعلا از سمت سرور ببندش») so even old
+    /// app versions that still show the chat cannot join, post
+    /// messages or send lobby invites. Set PUBLIC_CHAT_ENABLED=1
+    /// (or true/yes/on) in the server env to reopen it later.
+    /// In-game کری/table chat and friend requests are unaffected.
+    pub public_chat_enabled: bool,
 }
 
 impl Default for ServerConfig {
@@ -78,6 +85,7 @@ impl Default for ServerConfig {
             primary_server_url: None,
             sync_secret: None,
             admin_token: None,
+            public_chat_enabled: false,
         }
     }
 }
@@ -134,6 +142,12 @@ impl ServerConfig {
         }
         if let Ok(v) = std::env::var("ADMIN_TOKEN") {
             if !v.trim().is_empty() { cfg.admin_token = Some(v.trim().to_string()); }
+        }
+        if let Ok(v) = std::env::var("PUBLIC_CHAT_ENABLED") {
+            cfg.public_chat_enabled = matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
         }
         if let Ok(v) = std::env::var("RECONNECT_WINDOW_MS") {
             if let Ok(ms) = v.parse::<u64>() {
