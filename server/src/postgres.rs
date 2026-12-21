@@ -301,6 +301,17 @@ impl UserRepository for PostgresRepo {
             .await?
             .ok_or_else(|| RepoError("user_not_found".into()))
     }
+    async fn set_avatar(&self, id: Uuid, avatar_id: i64) -> RepoResult<UserRecord> {
+        sqlx::query("UPDATE users SET avatar_id = $1 WHERE id = $2")
+            .bind(avatar_id)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        self.get_user(id)
+            .await?
+            .ok_or_else(|| RepoError("user_not_found".into()))
+    }
     async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>> {
         let row = sqlx::query(
             "SELECT id, display_name, username, google_sub, avatar_id, created_at, \

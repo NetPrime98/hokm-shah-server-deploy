@@ -1132,6 +1132,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/auth/email/request", post(email_request))
         .route("/auth/email/verify", post(email_verify))
         .route("/auth/username", post(set_username))
+        .route("/auth/avatar", post(set_avatar))
         .route("/auth/username/check", get(check_username))
         .route("/wallet", get(wallet_balance))
         .route("/wallet/daily-reward", post(daily_reward))
@@ -1516,7 +1517,7 @@ async fn leaderboard(
         entries.push(serde_json::json!({
             "user_id": row.user_id,
             "display_name": username,
-            "avatar_id": user.avatar_id,
+            "avatar_id": normalize_player_avatar(user.avatar_id),
             "online": online,
             "points": row.points,
             "level": row.level(),
@@ -2087,7 +2088,7 @@ async fn guest_login(
                 "user_id": user.id,
                 "display_name": user.display_name,
                 "username": user.username,
-                "avatar_id": user.avatar_id,
+                "avatar_id": normalize_player_avatar(user.avatar_id),
                 "needs_username": user.username.is_none(),
                 "token": token,
             }))
@@ -2534,7 +2535,7 @@ async fn email_verify(
         Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
             Ok(token) => Json(serde_json::json!({
                 "user_id": user.id, "display_name": user.display_name,
-                "username": user.username, "avatar_id": user.avatar_id,
+                "username": user.username, "avatar_id": normalize_player_avatar(user.avatar_id),
                 "needs_username": user.username.is_none(), "token": token,
             })).into_response(),
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response(),
@@ -2613,7 +2614,7 @@ async fn google_login(
                 "user_id": user.id,
                 "display_name": user.display_name,
                 "username": user.username,
-                "avatar_id": user.avatar_id,
+                "avatar_id": normalize_player_avatar(user.avatar_id),
                 "needs_username": user.username.is_none(),
                 "token": token,
             }))
@@ -2673,7 +2674,47 @@ struct SetUsernameRequest {
 }
 
 fn default_avatar() -> i64 {
-    1
+    0
+}
+
+/// پروفایل بازیکن (owner 2026-12-22): مردان ۱۰۱..۱۵۸، بانوان
+/// ۲۰۱..۲۲۴؛ انتخاب نکرده یا پروفایل حذف‌شدهٔ قدیمی = ۰ (سیمرغ).
+/// آواتارهای ۱..۱۲ فقط مال ربات‌ها هستند.
+fn normalize_player_avatar(id: i64) -> i64 {
+    if (101..=158).contains(&id) || (201..=224).contains(&id) {
+        id
+    } else {
+        0
+    }
+}
+
+#[derive(Deserialize)]
+struct SetAvatarRequest {
+    avatar_id: i64,
+}
+
+/// پروفایل انتخابی روی حساب ذخیره می‌شود تا روی هر دستگاهی
+/// همان دیده شود.
+async fn set_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<SetAvatarRequest>,
+) -> Response {
+    let Some(claims) = bearer_claims(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "missing token").into_response();
+    };
+    match state
+        .users
+        .set_avatar(claims.sub, normalize_player_avatar(req.avatar_id))
+        .await
+    {
+        Ok(user) => Json(serde_json::json!({
+            "user_id": user.id,
+            "avatar_id": normalize_player_avatar(user.avatar_id),
+        }))
+        .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "avatar failed").into_response(),
+    }
 }
 
 /// First-login username pick (and later change, once per 30 days).
@@ -2697,13 +2738,13 @@ async fn set_username(
     };
     match state
         .users
-        .set_username(claims.sub, &name, req.avatar_id.clamp(1, 12))
+        .set_username(claims.sub, &name, normalize_player_avatar(req.avatar_id))
         .await
     {
         Ok(user) => Json(serde_json::json!({
             "user_id": user.id,
             "username": user.username,
-            "avatar_id": user.avatar_id,
+            "avatar_id": normalize_player_avatar(user.avatar_id),
         }))
         .into_response(),
         Err(err) if err.0 == "username_taken" => (

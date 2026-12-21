@@ -107,6 +107,8 @@ pub trait UserRepository: Send + Sync {
         username: &str,
         avatar_id: i64,
     ) -> RepoResult<UserRecord>;
+    /// پروفایل انتخابی روی حساب (owner 2026-12-22).
+    async fn set_avatar(&self, id: Uuid, avatar_id: i64) -> RepoResult<UserRecord>;
     /// Account linking (one account: username + Google/email +
     /// شاهی + rating): lookups without creating a duplicate.
     async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>>;
@@ -449,6 +451,15 @@ impl UserRepository for InMemoryRepo {
         user.display_name = username.to_string();
         user.avatar_id = avatar_id;
         user.username_changed_at = Some(now_unix());
+        Ok(user.clone())
+    }
+
+    async fn set_avatar(&self, id: Uuid, avatar_id: i64) -> RepoResult<UserRecord> {
+        let mut users = self.users.lock().expect("repo lock");
+        let user = users
+            .get_mut(&id)
+            .ok_or_else(|| RepoError("user_not_found".into()))?;
+        user.avatar_id = avatar_id;
         Ok(user.clone())
     }
 
