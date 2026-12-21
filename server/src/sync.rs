@@ -18,6 +18,7 @@
 //! rating_applied_matches), so the client retries them safely.
 //! Non-idempotent calls (create_user, set_username) are not retried.
 
+use crate::client_logs::{LogRecord, LogRepository};
 use crate::rating::RatingRecord;
 use crate::repo::{
     LedgerEntry, RatingRepository, RepoError, RepoResult, UserRecord, UserRepository,
@@ -382,4 +383,36 @@ fn urlencoding(s: &str) -> String {
         }
     }
     out
+}
+
+/// Bug/crash logs live on the PRIMARY (foreign) server, like the
+/// account data: a secondary forwards each batch to
+/// `/internal/client-logs` so the owner reads one log, whichever
+/// server the app happened to reach. Inserts are idempotent on row
+/// id (Postgres ON CONFLICT / in-memory dedup), so retries are safe.
+#[async_trait]
+impl LogRepository for RemoteAccountRepo {
+    async fn insert_logs(&self, logs: Vec<LogRecord>) -> RepoResult<usize> {
+        if logs.is_empty() {
+            return Ok(0);
+        }
+        #[derive(serde::Deserialize)]
+        struct Accepted {
+            accepted: usize,
+        }
+        let body = serde_json::json!({ "logs": logs });
+        let resp: Accepted = self.post("/internal/client-logs", body, 2).await?;
+        Ok(resp.accepted)
+    }
+
+    async fn list_logs(
+        &self,
+        _limit: i64,
+        _since: Option<i64>,
+        _category: Option<&str>,
+    ) -> RepoResult<Vec<LogRecord>> {
+        // Reads happen on the primary via /admin/api/logs; the
+        // admin surface is closed on a secondary.
+        Err(RepoError("logs are read on the primary server".into()))
+    }
 }

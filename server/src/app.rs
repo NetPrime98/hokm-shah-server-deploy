@@ -6,6 +6,10 @@
 //! owns their seat.
 
 use crate::auth::{issue_token, validate_display_name, verify_token, AuthProvider, GuestProvider};
+use crate::client_logs::{
+    hashed_ip_key, server_record, InMemoryLogStore, IncomingLog, LogRecord, LogRepository,
+    MAX_BATCH, MAX_BODY_BYTES,
+};
 use crate::config::ServerConfig;
 use crate::protocol::{
     parse_client_msg, ClientMsg, GameKind, ProtocolError, PublicUser, RoomRules, RoomSettings,
@@ -18,7 +22,7 @@ use crate::repo::{
 };
 use crate::table::{spawn_table, ActorEvent, SeatAssignment, TableCmd, TableSpawn};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -110,6 +114,16 @@ pub struct AppState {
     supervisor_tx: mpsc::Sender<ActorEvent>,
     /// Admin panel store; set only on the primary server.
     admin: Mutex<Option<Arc<dyn AdminRepository>>>,
+    /// Bug/crash log store (client_logs.rs). Defaults to in-memory;
+    /// main swaps in Postgres (primary) or the forwarding remote
+    /// repo (secondary) via `enable_log_store`.
+    logs: Mutex<Arc<dyn LogRepository>>,
+    /// POST /client-logs bucket per hashed IP: burst 20, then
+    /// ~20/min sustained. The raw IP is never stored.
+    log_limiter: RateLimiter,
+    /// Last server-error log per category (unix secs): an outage
+    /// must not flood the table with the same row.
+    server_log_last: Mutex<HashMap<String, i64>>,
     /// Sharded locks serializing شاهی sync frames per user:
     /// the balance is fetched inside the lock at send time, so
     /// a slow reconnect fetch can never overwrite a newer
@@ -577,6 +591,57 @@ impl AppState {
         self.admin.lock().expect("admin lock").clone()
     }
 
+    /// Swaps the bug/crash log store (Postgres on the primary,
+    /// forwarding-to-primary on the secondary; see main).
+    pub fn enable_log_store(&self, repo: Arc<dyn LogRepository>) {
+        *self.logs.lock().expect("log store lock") = repo;
+    }
+    fn log_repo(&self) -> Arc<dyn LogRepository> {
+        self.logs.lock().expect("log store lock").clone()
+    }
+
+    /// Records one server-side error row (source=server), throttled
+    /// to one per category per 10s so an outage cannot flood the
+    /// table. Fire-and-forget: never blocks or fails the caller,
+    /// and the message is sanitized before storage. Callers must
+    /// not pass chat/کری text, hand cards or user identifiers.
+    pub fn log_server_error(&self, category: &str, message: &str) {
+        let now = crate::repo::now_unix();
+        {
+            let mut last = self.server_log_last.lock().expect("server log lock");
+            if last.len() > 256 {
+                last.clear();
+            }
+            if last.get(category).map(|t| now - t < 10).unwrap_or(false) {
+                return;
+            }
+            last.insert(category.to_string(), now);
+        }
+        self.log_server_record(server_record(category, "error", message));
+    }
+
+    /// Stores one already-built server row (panic hook sink).
+    /// Works from any thread: spawns on the current runtime when
+    /// there is one, else a short-lived thread with its own.
+    pub fn log_server_record(&self, record: LogRecord) {
+        let repo = self.log_repo();
+        let insert = async move {
+            let _ = repo.insert_logs(vec![record]).await;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(insert);
+        } else {
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    rt.block_on(insert);
+                }
+            });
+        }
+    }
+
     /// Full constructor: `wallets`/`ratings` are the account-data
     /// stores — local Postgres on the primary server, or
     /// `sync::RemoteAccountRepo` forwarding to the primary on the
@@ -609,6 +674,9 @@ impl AppState {
             registry: Mutex::new(Registry::default()),
             supervisor_tx,
             admin: Mutex::new(None),
+            logs: Mutex::new(Arc::new(InMemoryLogStore::new())),
+            log_limiter: RateLimiter::new(20.0, 20.0 / 60.0),
+            server_log_last: Mutex::new(HashMap::new()),
             wallet_sync: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         });
         // Supervisor: persist finished matches, free their seats.
@@ -621,6 +689,10 @@ impl AppState {
                     ActorEvent::MatchFinished { room_id, record } => {
                         if let Err(err) = state.matches.save_match(&record).await {
                             tracing::error!(%err, "failed to persist match record");
+                            state.log_server_error(
+                                "match_persist",
+                                &format!("failed to persist match record: {err}"),
+                            );
                         }
                         // شمار بازیکن (online rating): server-side,
                         // once per finished match.
@@ -630,6 +702,7 @@ impl AppState {
                             // (secondary forwarding) does not lose
                             // the rating or block the supervisor.
                             let ratings = state.ratings.clone();
+                            let log_state = state.clone();
                             let (match_id, players) = (record.id, record.players.clone());
                             tokio::spawn(async move {
                                 for attempt in 0..5 {
@@ -643,6 +716,12 @@ impl AppState {
                                         }
                                         Err(err) => {
                                             tracing::error!(%err, attempt, "rating apply failed");
+                                            if attempt == 4 {
+                                                log_state.log_server_error(
+                                                    "rating_apply",
+                                                    &format!("rating apply failed after retries: {err}"),
+                                                );
+                                            }
                                             tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
                                         }
                                     }
@@ -695,6 +774,12 @@ impl AppState {
                                             }
                                             Err(err) => {
                                                 tracing::error!(%err, attempt, "system win payout failed");
+                                                if attempt == 4 {
+                                                    state.log_server_error(
+                                                        "win_payout",
+                                                        &format!("system win payout failed after retries: {err}"),
+                                                    );
+                                                }
                                                 tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
                                             }
                                         }
@@ -765,6 +850,12 @@ impl AppState {
                                         }
                                         Err(err) => {
                                             tracing::error!(%err, attempt, "abort refund failed");
+                                            if attempt == 4 {
+                                                state.log_server_error(
+                                                    "abort_refund",
+                                                    &format!("abort refund failed after retries: {err}"),
+                                                );
+                                            }
                                             tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
                                         }
                                     }
@@ -813,6 +904,18 @@ impl AppState {
                     tokio::time::sleep(Duration::from_secs(wait)).await;
                     let Some(state) = weak.upgrade() else { break };
                     wait = state.persona_lobby_tick().await;
+                }
+            });
+        }
+        // Hourly log retention/cap prune (insert/read also prune;
+        // this covers a quiet server with no new rows).
+        {
+            let weak = Arc::downgrade(&state);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    let Some(state) = weak.upgrade() else { break };
+                    let _ = state.log_repo().prune_logs().await;
                 }
             });
         }
@@ -1035,6 +1138,13 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/wallet/referral", get(referral_info).post(referral_claim))
         .route("/wallet/rewarded-ad", post(rewarded_ad))
         .route("/ws", get(ws_upgrade))
+        // Bug/crash log ingest (owner 2026-12-21): no login, so a
+        // crash before sign-in still arrives; hard caps + hashed-IP
+        // rate limit + server-side sanitize instead.
+        .route(
+            "/client-logs",
+            post(client_logs_ingest).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         // Admin panel (owner 2026-12-18): page + JSON API, guarded
         // by ADMIN_TOKEN; 404 when the token or store is absent.
         .route("/admin", get(admin_page))
@@ -1042,6 +1152,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/admin/api/users", get(admin_users))
         .route("/admin/api/users/{id}/shahi", post(admin_shahi))
         .route("/admin/api/users/{id}/ban", post(admin_ban))
+        .route("/admin/api/logs", get(admin_logs))
         // Two-server account sync (docs/two-server-sync.md): the
         // secondary server forwards account data here. Every
         // handler requires the shared SYNC_SECRET; when it is not
@@ -1068,6 +1179,12 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/rating/apply", post(internal_rating_apply))
         .route("/internal/rating/leaderboard", get(internal_rating_leaderboard))
         .route("/internal/rating/{id}", get(internal_rating))
+        // Secondary forwards its bug/crash log batches here so all
+        // rows land on the primary (foreign) server.
+        .route(
+            "/internal/client-logs",
+            post(internal_client_logs).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         .with_state(state)
 }
 
@@ -1197,6 +1314,142 @@ async fn admin_ban(State(state): State<Arc<AppState>>, headers: HeaderMap,
     }
 }
 
+// ---- Bug/crash logs (owner 2026-12-21) ----
+
+/// Parses a log batch body: `{"logs": [...]}` or a bare array.
+fn log_batch_entries(body: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    if let Some(items) = body.as_array() {
+        return Some(items.clone());
+    }
+    body.get("logs")?.as_array().cloned()
+}
+
+/// POST /client-logs — unauthenticated by design (a crash before
+/// login must still arrive), bounded instead: body cap on the
+/// route, at most MAX_BATCH entries, per-field caps, server-side
+/// sanitize, hashed-IP rate limit, no raw IP/personal data stored.
+async fn client_logs_ingest(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if !state.log_limiter.check(&hashed_ip_key(&addr.ip().to_string())) {
+        return (StatusCode::TOO_MANY_REQUESTS, "rate_limited").into_response();
+    }
+    let Some(entries) = log_batch_entries(&body) else {
+        return (StatusCode::BAD_REQUEST, "expected {\"logs\": [...]}").into_response();
+    };
+    let now = crate::repo::now_unix();
+    let records: Vec<LogRecord> = entries
+        .into_iter()
+        .take(MAX_BATCH)
+        .filter_map(|entry| serde_json::from_value::<IncomingLog>(entry).ok())
+        .filter_map(|entry| entry.into_record("client", now))
+        .collect();
+    if records.is_empty() {
+        return (StatusCode::BAD_REQUEST, "no valid log entries").into_response();
+    }
+    match state.log_repo().insert_logs(records).await {
+        Ok(accepted) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "accepted": accepted })),
+        )
+            .into_response(),
+        Err(err) => {
+            tracing::error!(%err, "client log insert failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "log store unavailable").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminLogsQuery {
+    limit: Option<i64>,
+    since: Option<i64>,
+    category: Option<String>,
+}
+
+/// GET /admin/api/logs?limit=&since=&category= — same ADMIN_TOKEN
+/// guard (and same 404/401 behaviour) as every other admin API.
+async fn admin_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<AdminLogsQuery>,
+) -> Response {
+    if let Err(r) = admin_authorized(&state, &headers) {
+        return r;
+    }
+    let category = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    match state
+        .log_repo()
+        .list_logs(query.limit.unwrap_or(100), query.since, category)
+        .await
+    {
+        Ok(logs) => Json(serde_json::json!({ "logs": logs })).into_response(),
+        Err(err) => {
+            tracing::error!(%err, "admin log list failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "logs failed").into_response()
+        }
+    }
+}
+
+/// POST /internal/client-logs — the secondary server forwards its
+/// batches here (SYNC_SECRET guard, like the rest of /internal/*).
+/// Rows are re-sanitized on arrival; ids/timestamps are preserved
+/// (clamped to the retention window) so retries stay idempotent.
+async fn internal_client_logs(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) {
+        return r;
+    }
+    let Some(entries) = log_batch_entries(&body) else {
+        return (StatusCode::BAD_REQUEST, "expected {\"logs\": [...]}").into_response();
+    };
+    let now = crate::repo::now_unix();
+    let records: Vec<LogRecord> = entries
+        .into_iter()
+        .take(MAX_BATCH)
+        .filter_map(|entry| serde_json::from_value::<LogRecord>(entry).ok())
+        .filter_map(|mut record| {
+            let incoming = IncomingLog {
+                level: Some(record.level.clone()),
+                category: Some(record.category.clone()),
+                app_version: record.app_version.clone(),
+                device_model: record.device_model.clone(),
+                android_version: record.android_version.clone(),
+                message: Some(record.message.clone()),
+                stack: record.stack.clone(),
+                context: record.context.clone(),
+            };
+            let source = if record.source == "server" { "server" } else { "client" };
+            let mut clean = incoming.into_record(source, now)?;
+            clean.id = record.id;
+            clean.created_at = record
+                .created_at
+                .clamp(now - crate::client_logs::RETENTION_SECS, now + 300);
+            record = clean;
+            Some(record)
+        })
+        .collect();
+    if records.is_empty() {
+        return (StatusCode::BAD_REQUEST, "no valid log entries").into_response();
+    }
+    match state.log_repo().insert_logs(records).await {
+        Ok(accepted) => Json(serde_json::json!({ "accepted": accepted })).into_response(),
+        Err(err) => {
+            tracing::error!(%err, "forwarded log insert failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "log store unavailable").into_response()
+        }
+    }
+}
+
 /// جدول جایگاه: top online players by شمار بازیکن.
 async fn leaderboard(
     State(state): State<Arc<AppState>>,
@@ -1284,7 +1537,7 @@ async fn leaderboard(
 }
 
 async fn health() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"status": "ok", "version": crate::protocol::PROTOCOL_VERSION}))
+    Json(serde_json::json!({"status": "ok", "version": crate::protocol::PROTOCOL_VERSION, "client_logs": true}))
 }
 
 // ---- Internal two-server sync API (primary side) ----
@@ -1812,6 +2065,7 @@ async fn guest_login(
         }
         Err(err) => {
             tracing::error!(%err, "guest login failed");
+            state.log_server_error("guest_login", &format!("guest login failed: {err}"));
             (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
         }
     }
@@ -2252,6 +2506,7 @@ async fn email_verify(
         },
         Err(err) => {
             tracing::error!(%err, "email login failed");
+            state.log_server_error("email_login", &format!("email login failed: {err}"));
             (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
         }
     }
@@ -2332,6 +2587,7 @@ async fn google_login(
         },
         Err(err) => {
             tracing::error!(%err, "google login failed");
+            state.log_server_error("google_login", &format!("google login failed: {err}"));
             (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response()
         }
     }
@@ -2529,7 +2785,14 @@ async fn handle_socket(
     while let Some(frame) = stream.next().await {
         let frame = match frame {
             Ok(frame) => frame,
-            Err(_) => break,
+            Err(err) => {
+                // Abnormal drop (not a clean Close frame).
+                state.log_server_error(
+                    "ws_disconnect",
+                    &format!("websocket read error: {err}"),
+                );
+                break;
+            }
         };
         match frame {
             Message::Text(text) => {
@@ -2590,6 +2853,10 @@ impl AppState {
             Ok(_) => {}
             Err(err) => {
                 tracing::error!(%err, %user_id, "wallet sync ledger failed");
+                self.log_server_error(
+                    "wallet_sync",
+                    &format!("wallet sync ledger failed: {err}"),
+                );
                 return;
             }
         }
@@ -2597,6 +2864,10 @@ impl AppState {
             Ok(balance) => balance,
             Err(err) => {
                 tracing::error!(%err, %user_id, "wallet sync balance failed");
+                self.log_server_error(
+                    "wallet_sync",
+                    &format!("wallet sync balance failed: {err}"),
+                );
                 return;
             }
         };

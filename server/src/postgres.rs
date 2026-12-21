@@ -2,6 +2,7 @@
 //! Feature-gated (`postgres`); selected by `DATABASE_URL` in `main`.
 //! Runtime queries only — no compile-time database needed to build.
 
+use crate::client_logs::{LogRecord, LogRepository, MAX_LIST_LIMIT, MAX_ROWS, RETENTION_SECS};
 use crate::repo::{
     AdminRepository, AdminStats, AdminUser, MatchRecord, MatchRepository, RepoError,
     RepoResult, UserRecord, UserRepository,
@@ -37,6 +38,7 @@ impl PostgresRepo {
             include_str!("../migrations/0007_email.sql"),
             include_str!("../migrations/0008_device.sql"),
             include_str!("../migrations/0009_admin.sql"),
+            include_str!("../migrations/0010_client_logs.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -900,6 +902,77 @@ impl AdminRepository for PostgresRepo {
         sqlx::query("UPDATE users SET last_seen_at = $2 WHERE id = $1")
             .bind(id).bind(now).execute(&self.pool).await
             .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Bug/crash logs (migration 0010). Rows arrive already sanitized
+/// (client_logs.rs); this layer only stores, prunes (30-day
+/// retention + MAX_ROWS cap on every insert/read) and lists.
+#[async_trait]
+impl LogRepository for PostgresRepo {
+    async fn insert_logs(&self, logs: Vec<LogRecord>) -> RepoResult<usize> {
+        let mut stored = 0usize;
+        for log in &logs {
+            let res = sqlx::query(
+                "INSERT INTO client_logs (id, created_at, source, level, category, \
+                 app_version, device_model, android_version, message, stack, context) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(log.id).bind(log.created_at).bind(&log.source).bind(&log.level)
+            .bind(&log.category).bind(&log.app_version).bind(&log.device_model)
+            .bind(&log.android_version).bind(&log.message).bind(&log.stack)
+            .bind(&log.context)
+            .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+            stored += res.rows_affected() as usize;
+        }
+        self.prune_logs().await?;
+        Ok(stored)
+    }
+
+    async fn list_logs(
+        &self,
+        limit: i64,
+        since: Option<i64>,
+        category: Option<&str>,
+    ) -> RepoResult<Vec<LogRecord>> {
+        self.prune_logs().await?;
+        let rows = sqlx::query(
+            "SELECT id, created_at, source, level, category, app_version, \
+             device_model, android_version, message, stack, context \
+             FROM client_logs \
+             WHERE ($1::bigint IS NULL OR created_at >= $1) \
+               AND ($2::text IS NULL OR category = $2) \
+             ORDER BY created_at DESC, id DESC LIMIT $3",
+        )
+        .bind(since).bind(category).bind(limit.clamp(1, MAX_LIST_LIMIT))
+        .fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|row| LogRecord {
+            id: row.get("id"),
+            created_at: row.get("created_at"),
+            source: row.get("source"),
+            level: row.get("level"),
+            category: row.get("category"),
+            app_version: row.try_get("app_version").ok().flatten(),
+            device_model: row.try_get("device_model").ok().flatten(),
+            android_version: row.try_get("android_version").ok().flatten(),
+            message: row.get("message"),
+            stack: row.try_get("stack").ok().flatten(),
+            context: row.try_get("context").ok().flatten(),
+        }).collect())
+    }
+
+    async fn prune_logs(&self) -> RepoResult<()> {
+        let cutoff = crate::repo::now_unix() - RETENTION_SECS;
+        sqlx::query("DELETE FROM client_logs WHERE created_at < $1")
+            .bind(cutoff)
+            .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "DELETE FROM client_logs WHERE id IN \
+             (SELECT id FROM client_logs ORDER BY created_at DESC, id DESC OFFSET $1)",
+        )
+        .bind(MAX_ROWS as i64)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         Ok(())
     }
 }

@@ -11,6 +11,7 @@
 pub mod app;
 pub mod auth;
 pub mod chat;
+pub mod client_logs;
 pub mod config;
 pub mod protocol;
 pub mod ratelimit;

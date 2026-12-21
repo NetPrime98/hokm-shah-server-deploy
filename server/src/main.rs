@@ -9,6 +9,7 @@
 //! `SYNC_SECRET` on the primary to open its `/internal/*` API.
 //! Both servers must share the same `JWT_SECRET`.
 
+use hokm_server::client_logs::{InMemoryLogStore, LogRepository};
 use hokm_server::repo::{
     AdminRepository, InMemoryPresence, InMemoryRepo, MatchRepository, ModerationRepository,
     PresenceStore, RatingRepository, UserRepository, WalletRepository,
@@ -33,13 +34,14 @@ async fn main() {
 
     // Local stores: matches/moderation always local; users/wallet/
     // rating local too unless this server forwards to a primary.
-    let (local_users, matches, moderation, local_wallets, local_ratings, local_admin): (
+    let (local_users, matches, moderation, local_wallets, local_ratings, local_admin, local_logs): (
         Arc<dyn UserRepository>,
         Arc<dyn MatchRepository>,
         Arc<dyn ModerationRepository>,
         Arc<dyn WalletRepository>,
         Arc<dyn RatingRepository>,
         Arc<dyn AdminRepository>,
+        Arc<dyn LogRepository>,
     ) = match std::env::var("DATABASE_URL") {
         Ok(url) => connect_postgres(&url).await,
         Err(_) => {
@@ -52,28 +54,32 @@ async fn main() {
                 repo.clone(),
                 repo.clone(),
                 repo,
+                Arc::new(InMemoryLogStore::new()),
             )
         }
     };
 
-    let (users, wallets, ratings): (
+    // Bug/crash logs live on the primary too: a secondary forwards
+    // its batches there (see sync::RemoteAccountRepo LogRepository).
+    let (users, wallets, ratings, logs): (
         Arc<dyn UserRepository>,
         Arc<dyn WalletRepository>,
         Arc<dyn RatingRepository>,
+        Arc<dyn LogRepository>,
     ) = match (&config.primary_server_url, &config.sync_secret) {
         (Some(primary), Some(secret)) => {
             tracing::info!(%primary, "secondary server: account data forwarded to primary");
             let remote = Arc::new(RemoteAccountRepo::new(primary, secret));
-            (remote.clone(), remote.clone(), remote)
+            (remote.clone(), remote.clone(), remote.clone(), remote)
         }
         (Some(_), None) => {
             panic!("PRIMARY_SERVER_URL set but SYNC_SECRET missing; refusing to start");
         }
         (None, Some(_)) => {
             tracing::info!("primary server: /internal sync API open for the secondary");
-            (local_users, local_wallets, local_ratings)
+            (local_users, local_wallets, local_ratings, local_logs)
         }
-        (None, None) => (local_users, local_wallets, local_ratings),
+        (None, None) => (local_users, local_wallets, local_ratings, local_logs),
     };
 
     let presence: Arc<dyn PresenceStore> = match std::env::var("REDIS_URL") {
@@ -94,6 +100,17 @@ async fn main() {
     if config.primary_server_url.is_none() && config.admin_token.is_some() {
         state.enable_admin(local_admin);
         tracing::info!("admin panel enabled at /admin");
+    }
+    state.enable_log_store(logs);
+    // Panics land in the same log table (source=server) before the
+    // previous hook prints them to stderr as before.
+    {
+        let weak = Arc::downgrade(&state);
+        hokm_server::client_logs::install_panic_hook(move |record| {
+            if let Some(state) = weak.upgrade() {
+                state.log_server_record(record);
+            }
+        });
     }
     let app = build_app(state);
     let listener = tokio::net::TcpListener::bind(&config.bind_addr)
@@ -118,6 +135,7 @@ async fn connect_postgres(
     Arc<dyn WalletRepository>,
     Arc<dyn RatingRepository>,
     Arc<dyn AdminRepository>,
+    Arc<dyn LogRepository>,
 ) {
     let repo = hokm_server::postgres::PostgresRepo::connect(url)
         .await
@@ -125,6 +143,7 @@ async fn connect_postgres(
     repo.run_migrations().await.expect("run migrations");
     let repo = Arc::new(repo);
     (
+        repo.clone(),
         repo.clone(),
         repo.clone(),
         repo.clone(),
@@ -144,6 +163,7 @@ async fn connect_postgres(
     Arc<dyn WalletRepository>,
     Arc<dyn RatingRepository>,
     Arc<dyn AdminRepository>,
+    Arc<dyn LogRepository>,
 ) {
     panic!("DATABASE_URL set but server built without --features postgres");
 }
