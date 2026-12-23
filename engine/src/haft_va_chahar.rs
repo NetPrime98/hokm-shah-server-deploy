@@ -746,12 +746,13 @@ mod tests {
         }
     }
 
-    /// Owner rule 2026-12-19: EVERY capture that clears the table
-    /// is سور (+5) — a Jack sweep, the last deal, and a high match
-    /// score included. Regression for his report: «۵ روی زمین بود
-    /// با ورق ۶ برش داشتم ولی سور نشد».
+    /// Standard Pasur (owner 2026-12-23: «سرباز انداختم کل زمین رو
+    /// بردم ولی چرا سور شد؟»): a Jack sweep clearing the table is
+    /// NOT سور. Non-Jack clears still score سور (+5), including on
+    /// the last deal / at a high match score (owner 2026-12-19:
+    /// «۵ روی زمین بود با ورق ۶ برش داشتم ولی سور نشد»).
     #[test]
-    fn every_table_clear_is_sur() {
+    fn jack_sweep_is_not_sur_but_other_clears_are() {
         let mut hands: [Vec<Card>; 4] = Default::default();
         hands[0] = vec![card(Suit::Spades, Rank::Jack), card(Suit::Clubs, Rank::Three)];
         hands[1] = vec![card(Suit::Clubs, Rank::Four)];
@@ -773,7 +774,7 @@ mod tests {
         )
         .unwrap();
         match state.phase() {
-            Phase::Playing(p) => assert_eq!(p.surs, [1, 0], "jack sweep clearing the table is sur"),
+            Phase::Playing(p) => assert_eq!(p.surs, [0, 0], "jack sweep clearing the table is not sur"),
             other => panic!("expected playing, got {other:?}"),
         }
 
