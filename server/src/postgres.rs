@@ -291,7 +291,7 @@ impl UserRepository for PostgresRepo {
              username_changed_at = $3 WHERE id = $4",
         )
         .bind(username)
-        .bind(avatar_id)
+        .bind(crate::repo::fixed_avatar(current.avatar_id, avatar_id))
         .bind(crate::repo::now_unix())
         .bind(id)
         .execute(&self.pool)
@@ -302,8 +302,12 @@ impl UserRepository for PostgresRepo {
             .ok_or_else(|| RepoError("user_not_found".into()))
     }
     async fn set_avatar(&self, id: Uuid, avatar_id: i64) -> RepoResult<UserRecord> {
+        let current = self
+            .get_user(id)
+            .await?
+            .ok_or_else(|| RepoError("user_not_found".into()))?;
         sqlx::query("UPDATE users SET avatar_id = $1 WHERE id = $2")
-            .bind(avatar_id)
+            .bind(crate::repo::fixed_avatar(current.avatar_id, avatar_id))
             .bind(id)
             .execute(&self.pool)
             .await
@@ -533,6 +537,53 @@ impl WalletRepository for PostgresRepo {
         .await
         .map_err(|e| RepoError(e.to_string()))?;
         Ok(rows.into_iter().map(|row| row.get("item_id")).collect())
+    }
+
+    async fn purchase_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        price_shahi: i64,
+    ) -> RepoResult<(i64, bool)> {
+        if price_shahi <= 0 {
+            return Err(RepoError("invalid shop price".into()));
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO wallets (user_id, balance_shahi, updated_at) VALUES ($1, 0, $2) \
+             ON CONFLICT (user_id) DO NOTHING",
+        ).bind(user_id).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        let row = sqlx::query("SELECT balance_shahi FROM wallets WHERE user_id = $1 FOR UPDATE")
+            .bind(user_id).fetch_one(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        let current: i64 = row.get("balance_shahi");
+        let owned = sqlx::query("SELECT item_id FROM inventory WHERE user_id = $1 AND item_id = $2")
+            .bind(user_id).bind(item_id).fetch_optional(&mut *tx).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        if owned.is_some() {
+            return Ok((current, true));
+        }
+        if current < price_shahi {
+            return Err(RepoError("insufficient شاهی balance".into()));
+        }
+        let balance = current - price_shahi;
+        sqlx::query("UPDATE wallets SET balance_shahi = $2, updated_at = $3 WHERE user_id = $1")
+            .bind(user_id).bind(balance).bind(crate::repo::now_unix())
+            .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO wallet_ledger \
+             (id, user_id, delta_shahi, balance_after, reason, reference, created_at) \
+             VALUES ($1,$2,$3,$4,'shop_purchase',$5,$6)",
+        ).bind(Uuid::new_v4()).bind(user_id).bind(-price_shahi).bind(balance)
+        .bind(item_id).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO inventory (user_id, item_id, acquired_at) VALUES ($1,$2,$3) \
+             ON CONFLICT (user_id, item_id) DO NOTHING",
+        ).bind(user_id).bind(item_id).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        tx.commit().await.map_err(|e| RepoError(e.to_string()))?;
+        Ok((balance, false))
     }
 }
 

@@ -76,6 +76,39 @@ impl std::error::Error for RepoError {}
 
 pub type RepoResult<T> = Result<T, RepoError>;
 
+/// جنسیت پروفایل از شناسهٔ عکس: مردان ۱۰۱..۱۵۸، بانوان ۲۰۱..۲۵۸.
+pub fn avatar_gender(id: i64) -> Option<&'static str> {
+    if (101..=158).contains(&id) {
+        Some("men")
+    } else if (201..=258).contains(&id) {
+        Some("women")
+    } else {
+        None
+    }
+}
+
+/// جنسیت انتخاب‌شده در ثبت‌نام ثابت است (owner 2026-12-22):
+/// سرور تغییر جنسیت بعد از ثبت را قبول نمی‌کند. حرکت لول‌به‌لول
+/// روی همان خط آزاد است؛ کاربر بدون جنسیت یک بار انتخاب می‌کند؛
+/// بدون انتخاب سیمرغ (۰) می‌ماند.
+pub fn fixed_avatar(existing: i64, requested: i64) -> i64 {
+    let requested = if avatar_gender(requested).is_some() {
+        requested
+    } else {
+        0
+    };
+    match avatar_gender(existing) {
+        Some(gender) => {
+            if avatar_gender(requested) == Some(gender) {
+                requested
+            } else {
+                existing
+            }
+        }
+        None => requested,
+    }
+}
+
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     async fn create_user(&self, display_name: &str) -> RepoResult<UserRecord>;
@@ -203,6 +236,14 @@ pub trait WalletRepository: Send + Sync {
     /// Grants a catalog item (inventory). Idempotent.
     async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()>;
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>>;
+    /// Atomically buys a شاهی shop item: (new balance, already owned).
+    /// Already-owned is a no-charge success; insufficient funds errors.
+    async fn purchase_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        price_shahi: i64,
+    ) -> RepoResult<(i64, bool)>;
 }
 
 /// A player report (chat/moderation hook).
@@ -449,7 +490,7 @@ impl UserRepository for InMemoryRepo {
         }
         user.username = Some(username.to_string());
         user.display_name = username.to_string();
-        user.avatar_id = avatar_id;
+        user.avatar_id = fixed_avatar(user.avatar_id, avatar_id);
         user.username_changed_at = Some(now_unix());
         Ok(user.clone())
     }
@@ -459,7 +500,7 @@ impl UserRepository for InMemoryRepo {
         let user = users
             .get_mut(&id)
             .ok_or_else(|| RepoError("user_not_found".into()))?;
-        user.avatar_id = avatar_id;
+        user.avatar_id = fixed_avatar(user.avatar_id, avatar_id);
         Ok(user.clone())
     }
 
@@ -683,6 +724,41 @@ impl WalletRepository for InMemoryRepo {
             .cloned()
             .unwrap_or_default())
     }
+
+    async fn purchase_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        price_shahi: i64,
+    ) -> RepoResult<(i64, bool)> {
+        if price_shahi <= 0 {
+            return Err(RepoError("invalid shop price".into()));
+        }
+        let mut wallets = self.wallets.lock().expect("repo lock");
+        let mut ledger = self.ledger.lock().expect("repo lock");
+        let mut inventory = self.inventory.lock().expect("repo lock");
+        let balance = wallets.get(&user_id).copied().unwrap_or(0);
+        let items = inventory.entry(user_id).or_default();
+        if items.iter().any(|i| i == item_id) {
+            return Ok((balance, true));
+        }
+        if balance < price_shahi {
+            return Err(RepoError("insufficient شاهی balance".into()));
+        }
+        let balance = balance - price_shahi;
+        wallets.insert(user_id, balance);
+        ledger.push(LedgerEntry {
+            id: Uuid::new_v4(),
+            user_id,
+            delta_shahi: -price_shahi,
+            balance_after: balance,
+            reason: "shop_purchase".to_string(),
+            reference: Some(item_id.to_string()),
+            created_at: now_unix(),
+        });
+        items.push(item_id.to_string());
+        Ok((balance, false))
+    }
 }
 
 impl InMemoryRepo {
@@ -845,6 +921,36 @@ impl PresenceStore for InMemoryPresence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shahi_purchase_charges_once_and_validates_balance() {
+        let repo = InMemoryRepo::default();
+        let user = Uuid::new_v4();
+        repo.credit(user, 500, "starter", Some("starter")).await.unwrap();
+        assert_eq!(repo.purchase_item(user, "deck_achaemenid", 400).await.unwrap(), (100, false));
+        // Replay: already owned, no second charge.
+        assert_eq!(repo.purchase_item(user, "deck_achaemenid", 400).await.unwrap(), (100, true));
+        assert!(repo.purchase_item(user, "frame_anim_simorgh", 600).await.is_err());
+        assert_eq!(repo.balance(user).await.unwrap(), 100);
+        assert_eq!(repo.inventory(user).await.unwrap(), vec!["deck_achaemenid"]);
+    }
+
+    #[test]
+    fn chosen_gender_is_fixed_on_server() {
+        // ثبت‌نام مرد: حرکت روی خط مردان آزاد، تغییر به بانو رد.
+        assert_eq!(fixed_avatar(101, 158), 158);
+        assert_eq!(fixed_avatar(101, 201), 101);
+        assert_eq!(fixed_avatar(130, 0), 130);
+        // ثبت‌نام بانو: تغییر به مرد رد.
+        assert_eq!(fixed_avatar(201, 224), 224);
+        assert_eq!(fixed_avatar(201, 101), 201);
+        // کاربر قدیمی بدون جنسیت یک بار انتخاب می‌کند.
+        assert_eq!(fixed_avatar(0, 101), 101);
+        assert_eq!(fixed_avatar(1, 201), 201);
+        // بدون انتخاب سیمرغ.
+        assert_eq!(fixed_avatar(0, 0), 0);
+        assert_eq!(fixed_avatar(0, 7), 0);
+    }
 
     #[tokio::test]
     async fn device_identity_is_persistent() {

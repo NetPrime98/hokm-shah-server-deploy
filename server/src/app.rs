@@ -1138,6 +1138,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/wallet/daily-reward", post(daily_reward))
         .route("/wallet/referral", get(referral_info).post(referral_claim))
         .route("/wallet/rewarded-ad", post(rewarded_ad))
+        .route("/wallet/shop/purchase", post(shop_purchase))
+        .route("/wallet/shop/inventory", get(shop_inventory))
         .route("/ws", get(ws_upgrade))
         // Bug/crash log ingest (owner 2026-12-21): no login, so a
         // crash before sign-in still arrives; hard caps + hashed-IP
@@ -1163,6 +1165,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/users/device", post(internal_device_user))
         .route("/internal/users/email", post(internal_email_user))
         .route("/internal/users/username", post(internal_set_username))
+        .route("/internal/users/avatar", post(internal_set_avatar))
         .route("/internal/users/username-taken", get(internal_username_taken))
         .route("/internal/users/by-google", get(internal_find_google_user))
         .route("/internal/users/by-email", get(internal_find_email_user))
@@ -1174,6 +1177,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/wallet/credit", post(internal_wallet_credit))
         .route("/internal/wallet/debit", post(internal_wallet_debit))
         .route("/internal/wallet/grant-item", post(internal_grant_item))
+        .route("/internal/wallet/purchase-item", post(internal_purchase_item))
         .route("/internal/wallet/{id}/balance", get(internal_wallet_balance))
         .route("/internal/wallet/{id}/ledger", get(internal_wallet_ledger))
         .route("/internal/wallet/{id}/inventory", get(internal_wallet_inventory))
@@ -1719,6 +1723,21 @@ async fn internal_set_username(
 }
 
 #[derive(Deserialize)]
+struct InternalSetAvatarRequest {
+    id: Uuid,
+    avatar_id: i64,
+}
+
+async fn internal_set_avatar(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalSetAvatarRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.users.set_avatar(req.id, req.avatar_id).await)
+}
+
+#[derive(Deserialize)]
 struct InternalFindUserQuery {
     sub: Option<String>,
     email: Option<String>,
@@ -1852,6 +1871,28 @@ async fn internal_grant_item(
     match state.wallets.grant_item(req.user_id, &req.item_id).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+
+#[derive(Deserialize)]
+struct InternalPurchaseItemReq {
+    user_id: Uuid,
+    item_id: String,
+    price_shahi: i64,
+}
+
+async fn internal_purchase_item(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalPurchaseItemReq>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.purchase_item(req.user_id, &req.item_id, req.price_shahi).await {
+        Ok((balance, already_owned)) => Json(serde_json::json!({
+            "balance_shahi": balance, "already_owned": already_owned,
+        })).into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
     }
 }
 
@@ -2137,6 +2178,76 @@ async fn wallet_balance(State(state): State<Arc<AppState>>, headers: HeaderMap) 
             tracing::error!(%err, "wallet balance failed");
             (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response()
         }
+    }
+}
+
+
+/// Premium shop items bought with online شاهی (owner 2026-12-23:
+/// «بعضی از ایتم های فروشگاه رو با شاهی اضافه کن»). Prices are
+/// server-side only; the client never sends a price. Other shop
+/// items stay اشرفی (offline) in the app catalog.
+fn shahi_shop_price(item_id: &str) -> Option<i64> {
+    Some(match item_id {
+        "deck_achaemenid" => 400,
+        "deck_sassanid" => 400,
+        "deck_pahlavi" => 400,
+        "table_royal_night" => 350,
+        "frame_jeweled" => 300,
+        "frame_anim_simorgh" => 600,
+        _ => return None,
+    })
+}
+
+#[derive(Deserialize)]
+struct ShopPurchaseReq {
+    item_id: String,
+}
+
+async fn shop_inventory(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    match state.wallets.inventory(user_id).await {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response(),
+    }
+}
+
+async fn shop_purchase(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<ShopPurchaseReq>,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(price) = shahi_shop_price(&req.item_id) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+            "error": "unknown_item", "message_fa": "این آیتم با شاهی فروخته نمی‌شه"
+        }))).into_response();
+    };
+    // Starter grant first, same as /wallet.
+    if state.wallets.ledger(user_id).await.map(|l| l.is_empty()).unwrap_or(false) {
+        let _ = state.wallets.credit(user_id, 200, "starter", Some("starter")).await;
+    }
+    match state.wallets.purchase_item(user_id, &req.item_id, price).await {
+        Ok((balance, already_owned)) => {
+            state.spawn_sync_wallet(user_id);
+            let items = state.wallets.inventory(user_id).await.unwrap_or_default();
+            Json(serde_json::json!({
+                "balance_shahi": balance,
+                "item_id": req.item_id,
+                "price_shahi": price,
+                "already_owned": already_owned,
+                "items": items,
+            })).into_response()
+        }
+        Err(err) if err.to_string().contains("insufficient") => {
+            (StatusCode::PAYMENT_REQUIRED, Json(serde_json::json!({
+                "error": "insufficient_shahi", "message_fa": "شاهی کافی نداری"
+            }))).into_response()
+        }
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response(),
     }
 }
 
@@ -2678,10 +2789,10 @@ fn default_avatar() -> i64 {
 }
 
 /// پروفایل بازیکن (owner 2026-12-22): مردان ۱۰۱..۱۵۸، بانوان
-/// ۲۰۱..۲۲۴؛ انتخاب نکرده یا پروفایل حذف‌شدهٔ قدیمی = ۰ (سیمرغ).
+/// ۲۰۱..۲۵۸؛ انتخاب نکرده یا پروفایل حذف‌شدهٔ قدیمی = ۰ (سیمرغ).
 /// آواتارهای ۱..۱۲ فقط مال ربات‌ها هستند.
 fn normalize_player_avatar(id: i64) -> i64 {
-    if (101..=158).contains(&id) || (201..=224).contains(&id) {
+    if (101..=158).contains(&id) || (201..=258).contains(&id) {
         id
     } else {
         0
@@ -3397,7 +3508,7 @@ impl AppState {
         } else {
             Err(ProtocolError::new(
                 "public_chat_closed",
-                "چت عمومی فعلاً بسته‌ست",
+                "گفتگوی عمومی فعلاً بسته‌ست",
             ))
         }
     }
@@ -3445,7 +3556,7 @@ impl AppState {
         if user.and_then(|u| u.username).is_none() {
             return Err(ProtocolError::new(
                 "username_required",
-                "اول یه نام کاربری انگلیسی انتخاب کن، بعد بیا توی چت عمومی حرف بزن و دعوت بفرست",
+                "اول یه نام کاربری انگلیسی انتخاب کن، بعد بیا توی گفتگوی عمومی حرف بزن و دعوت بفرست",
             ));
         }
         Ok(())
@@ -3470,7 +3581,7 @@ impl AppState {
         let (id, targets) = {
             let mut reg = self.registry.lock().expect("registry lock");
             if !reg.lobby_members.contains(&user_id) {
-                return Err(ProtocolError::new("not_in_lobby", "اول وارد چت عمومی شو"));
+                return Err(ProtocolError::new("not_in_lobby", "اول وارد گفتگوی عمومی شو"));
             }
             reg.lobby_next_id += 1;
             let id = reg.lobby_next_id;

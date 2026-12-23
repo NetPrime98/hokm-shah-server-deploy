@@ -227,6 +227,15 @@ impl UserRepository for RemoteAccountRepo {
         .await
     }
 
+    async fn set_avatar(&self, id: Uuid, avatar_id: i64) -> RepoResult<UserRecord> {
+        self.post(
+            "/internal/users/avatar",
+            serde_json::json!({ "id": id, "avatar_id": avatar_id }),
+            0,
+        )
+        .await
+    }
+
     async fn find_google_user(&self, google_sub: &str) -> RepoResult<Option<UserRecord>> {
         self.get(&format!("/internal/users/by-google?sub={}", urlencoding(google_sub))).await
     }
@@ -314,6 +323,25 @@ impl WalletRepository for RemoteAccountRepo {
 
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
         self.get(&format!("/internal/wallet/{user_id}/inventory")).await
+    }
+
+    async fn purchase_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        price_shahi: i64,
+    ) -> RepoResult<(i64, bool)> {
+        let resp: serde_json::Value = self.post(
+            "/internal/wallet/purchase-item",
+            serde_json::json!({
+                "user_id": user_id, "item_id": item_id, "price_shahi": price_shahi,
+            }),
+            2, // idempotent: already-owned returns without charging
+        ).await?;
+        Ok((
+            resp.get("balance_shahi").and_then(|v| v.as_i64()).unwrap_or(0),
+            resp.get("already_owned").and_then(|v| v.as_bool()).unwrap_or(false),
+        ))
     }
 }
 
