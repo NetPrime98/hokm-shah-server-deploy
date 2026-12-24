@@ -1552,7 +1552,7 @@ async fn leaderboard(
         entries.push(serde_json::json!({
             "user_id": crate::personas::persona_user_id(idx),
             "display_name": persona.username,
-            "avatar_id": persona.avatar_id,
+            "avatar_id": crate::personas::profile_avatar_id(idx),
             "online": crate::personas::is_online(idx, now),
             "points": points,
             "level": crate::rating::level_for(points, wins + losses),
@@ -4499,19 +4499,39 @@ impl AppState {
                     Some(room) if room.status == RoomStatus::Playing => {
                         let table_tx = room.table_tx.clone();
                         room.departed.push(user_id);
-                        room.seats[seat as usize] = Occupant::Bot(0);
+                        // A persona not already seated takes the
+                        // seat (never a fixed Bot(0) duplicate);
+                        // the actor converts its seat to the
+                        // same persona, so a later joiner in a
+                        // seeded room truly replaces a bot
+                        // instead of paying entry for a spectator
+                        // seat (audit 2026-12-24).
+                        let seated: Vec<usize> = room
+                            .seats
+                            .iter()
+                            .filter_map(|o| match o {
+                                Occupant::Bot(idx) => Some(*idx),
+                                _ => None,
+                            })
+                            .collect();
+                        let persona_idx = (0..crate::personas::PERSONAS.len())
+                            .find(|idx| !seated.contains(idx))
+                            .unwrap_or(0);
+                        room.seats[seat as usize] =
+                            Occupant::Bot(persona_idx);
                         reg.user_seat.remove(&user_id);
-                        table_tx.map(|tx| (tx, seat))
+                        table_tx.map(|tx| (tx, seat, persona_idx))
                     }
                     _ => None,
                 },
                 None => None,
             }
         };
-        if let Some((table_tx, seat)) = playing {
+        if let Some((table_tx, seat, persona_idx)) = playing {
             let _ = table_tx
                 .send(TableCmd::Leave {
                     seat,
+                    persona_idx,
                     tx: tx.clone(),
                 })
                 .await;

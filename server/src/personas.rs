@@ -434,7 +434,9 @@ mod tests {
 
     #[test]
     fn think_delay_varies_and_stays_human() {
-        let delays: HashSet<_> = (0..40).map(|m| think_delay_ms(3, m)).collect();
+        // Persona 10 (base 2100ms): the 1.2s floor clamps a
+        // fast persona's jitter into few distinct values.
+        let delays: HashSet<_> = (0..40).map(|m| think_delay_ms(10, m)).collect();
         assert!(delays.len() > 20, "delay must not be metronomic");
         assert!(delays.iter().all(|d| (1200..=6500).contains(d)));
     }
@@ -493,6 +495,44 @@ mod presence_tests {
         assert!((0..24).any(|h| !is_online(0, 1_797_000_000 + h * 3600)));
         assert!((0..24).any(|h| is_online(0, 1_797_000_000 + h * 3600)));
     }
+}
+
+/// Profile-chain avatar id shown for a persona on the wire
+/// (audit 2026-12-24): the legacy bot avatar ids (1..=12) only
+/// ever belonged to personas, so the id itself leaked which
+/// seats were bots. Personas now carry a human profile figure
+/// (men 101.., women 201..) from the figures unlocked at their
+/// level, picked deterministically per persona — the same id
+/// range a human who chose a profile sends. Gender follows the
+/// legacy avatar (female set 2/6/8/10, as in the client).
+pub fn profile_avatar_id(index: usize) -> i64 {
+    // (unlock level, profile id) in chain order, mirroring the
+    // client's ProfileChain for the levels personas reach.
+    const MEN: &[(i64, i64)] = &[
+        (1, 101), (3, 102), (4, 103), (6, 104), (8, 105),
+        (10, 106), (11, 107),
+    ];
+    const WOMEN: &[(i64, i64)] = &[
+        (1, 201), (3, 225), (4, 226), (6, 227), (8, 202),
+        (10, 203), (11, 228),
+    ];
+    let persona = persona(index);
+    let chain = if matches!(persona.avatar_id, 2 | 6 | 8 | 10) {
+        WOMEN
+    } else {
+        MEN
+    };
+    let eligible: Vec<i64> = chain
+        .iter()
+        .filter(|(unlock, _)| *unlock <= persona.level)
+        .map(|(_, id)| *id)
+        .collect();
+    let eligible = if eligible.is_empty() {
+        vec![chain[0].1]
+    } else {
+        eligible
+    };
+    eligible[(index * 31 + persona.level as usize) % eligible.len()]
 }
 
 /// League progression (owner 2026-12-16): a persona's rating

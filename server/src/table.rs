@@ -64,7 +64,14 @@ pub enum TableCmd {
     /// Voluntary exit mid-match (owner 2026-12-18): bot takes
     /// the seat permanently, user cannot re-enter this match
     /// and gets no reward; play continues for everyone else.
-    Leave { seat: u8, tx: mpsc::Sender<String> },
+    /// `persona_idx` is the persona the registry seated in
+    /// their place; the actor seat becomes that persona so a
+    /// later seeded-room joiner replaces a real bot seat.
+    Leave {
+        seat: u8,
+        persona_idx: usize,
+        tx: mpsc::Sender<String>,
+    },
     /// Ask for a fresh full state for one seat.
     Resync { seat: u8, tx: mpsc::Sender<String> },
     /// Relay table chat from a seat (already sanitized/filtered).
@@ -742,11 +749,18 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     let mut action_log: Vec<serde_json::Value> = Vec::new();
     let turn_timeout = Duration::from_millis(spawn.settings.turn_timeout_ms);
     // When the current turn began (for the human clock / bot delay).
-    // Start grace: the client shows the start text + dealing
-    // animation first; bots must not move underneath it (owner
-    // 2026-12-18 Haft screenshot: two moves already done before
-    // he saw the table). First turn clock starts 2.5s late.
-    let mut turn_since = Instant::now() + Duration::from_millis(2500);
+    // Start grace covers the WHOLE opening ceremony/deal: the
+    // engine has already drawn the first hakem/dealer before the
+    // client animates the ace-draw, so a shorter grace both ate
+    // the hakem's 30s trump-choice clock and leaked who the
+    // hakem was via the ticking timer (owner 2026-12-24:
+    // «در حال آس‌کشی ثانیه من در حال کم شدنه، مگه از قبل
+    // مشخصه کی حاکم میشه؟»). Bots likewise must not move
+    // underneath the ceremony.
+    let opening_grace = spawn.config.opening_grace_override.unwrap_or_else(|| {
+        opening_ceremony_grace(game, spawn.rules.player_count())
+    });
+    let mut turn_since = Instant::now() + opening_grace;
     let mut current_turn = state.turn_seat();
     let mut aborted = false;
     let mut move_no: u64 = 0;
@@ -949,7 +963,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 }
                 broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
             }
-            Some(TableCmd::Leave { seat, tx }) => {
+            Some(TableCmd::Leave {
+                seat,
+                persona_idx,
+                tx,
+            }) => {
                 let current = seats
                     .get(seat as usize)
                     .map_or(false, |s| s.is_current(&tx));
@@ -958,13 +976,24 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 }
                 if let Some(s) = seats.get_mut(seat as usize) {
                     if !s.is_bot() {
-                        s.spectator = true;
-                        s.afk = true;
-                        s.consecutive_timeouts = 3;
+                        // The seat becomes the persona the
+                        // registry seated (audit 2026-12-24):
+                        // leaving it a human spectator made a
+                        // later seeded-room joiner pay entry
+                        // for a seat ReplaceBot would not hand
+                        // over. As a bot seat it plays on, is
+                        // recorded as "bot" (no prize/rating for
+                        // the leaver), and a joiner replaces it
+                        // for real.
+                        s.assignment = SeatAssignment::Bot(persona_idx);
+                        s.spectator = false;
+                        s.afk = false;
+                        s.consecutive_timeouts = 0;
                         s.tx = None;
-                        s.connected = false;
+                        s.connected = true;
                         s.disconnected_at = None;
                         s.away_since = None;
+                        s.muted.clear();
                     }
                 }
                 // The leaver no longer pauses the match; if they
@@ -1044,7 +1073,13 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 tx,
             }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
-                    if s.is_bot() {
+                    // A departed seat (spectator with no socket:
+                    // voluntary leave before the persona
+                    // conversion, or a race) is replaceable too;
+                    // a watching 3-light spectator keeps their
+                    // socket and is never handed over.
+                    let departed = s.spectator && s.tx.is_none();
+                    if s.is_bot() || departed {
                         s.assignment = SeatAssignment::Human {
                             user_id,
                             display_name,
@@ -1059,8 +1094,10 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.tx = Some(tx);
                         s.afk = false;
                         s.spectator = false;
+                        s.consecutive_timeouts = 0;
                         s.away_since = None;
                         s.last_seq = 0;
+                        s.muted.clear();
                     }
                 }
                 // Fresh clock only if the new human is on turn
@@ -1481,6 +1518,22 @@ fn send_to(seats: &[ActorSeat], seat: u8, msg: &ServerMsg) {
     }
 }
 
+/// Opening ceremony/deal duration on the client, plus a small
+/// buffer, before the first turn clock may start. Mirrors the
+/// Android animations: Hokm ace-draw = 1.4s explanation +
+/// (up to 2 flips/player x 0.8s) + 2s ace/crown pause; Shelem =
+/// 1.6s start text + packet deal (4 packets/player x 125ms);
+/// Haft = 1.6s start text + packet deal (4/player x 110ms).
+fn opening_ceremony_grace(game: GameKind, player_count: u8) -> Duration {
+    let players = u64::from(player_count.max(1));
+    let ms = match game {
+        GameKind::Hokm => 1_400 + players * 2 * 800 + 2_000 + 500,
+        GameKind::Shelem => 1_600 + players * 4 * 125 + 400,
+        GameKind::Haft => 1_600 + players * 4 * 110 + 400,
+    };
+    Duration::from_millis(ms)
+}
+
 /// How long the current turn may run before the actor wakes:
 /// persona think time for a bot-controlled seat, the human
 /// turn clock otherwise. `None` when the match is over.
@@ -1556,8 +1609,10 @@ fn resume_clock(
 /// Computed from when the turn actually began — never "now + 30s" on
 /// every broadcast, which reset the visible ring on each presence /
 /// resync heartbeat so the countdown never ran down (owner
-/// 2026-12-18: «چرا تایمر نذاشتی که چراغا بسوزه»). None while the
-/// match is paused (a human absent) or a bot owns the turn.
+/// 2026-12-18: «چرا تایمر نذاشتی که چراغا بسوزه»). None only
+/// while the match is paused (a human absent): a bot turn
+/// carries the same deadline as a human turn, or its absence
+/// would leak which seats are bots (audit 2026-12-24).
 fn turn_deadline_ms(
     state: &GameState,
     seats: &[ActorSeat],
@@ -1567,16 +1622,27 @@ fn turn_deadline_ms(
     if seats.iter().any(|s| s.absent_since().is_some()) {
         return None;
     }
-    let turn = state.turn_seat()?;
-    if seats.get(turn.index()).map_or(true, |s| s.bot_controlled()) {
-        return None;
-    }
+    let _turn = state.turn_seat()?;
     let remaining = (turn_since + turn_timeout).saturating_duration_since(Instant::now());
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     Some(now_ms + remaining.as_millis() as i64)
+}
+
+/// Removes hidden-card fields from a spectator's view JSON
+/// (all games): `own_hand` (incl. trump-selection preview) and
+/// Shelem `own_discards`. Public fields (table, tricks, counts,
+/// scores) stay, so the spectator still watches the match.
+fn strip_spectator_view(mut view: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = view.as_object_mut() {
+        obj.insert("own_hand".to_string(), serde_json::json!([]));
+        if obj.contains_key("own_discards") {
+            obj.insert("own_discards".to_string(), serde_json::json!([]));
+        }
+    }
+    view
 }
 
 fn send_state(
@@ -1598,7 +1664,16 @@ fn send_state(
         game,
         your_seat: seat,
         ack_seq,
-        view: state.view_json(Seat(seat)),
+        // A spectator watches the public table only: their
+        // seat's hand (incl. the hakem preview) and buried
+        // discards are stripped, or the bot playing their seat
+        // would show them cards they may not see / relay
+        // (audit 2026-12-24).
+        view: if s.spectator {
+            strip_spectator_view(state.view_json(Seat(seat)))
+        } else {
+            state.view_json(Seat(seat))
+        },
         events,
         seats: seat_infos(seats),
         // A spectator never gets a turn deadline: the bot owns
@@ -1683,6 +1758,47 @@ mod tests {
         }
     }
 
+    /// Spectator view carries no hidden cards (audit
+    /// 2026-12-24): own hand/preview and buried discards are
+    /// stripped, public fields stay.
+    #[test]
+    fn spectator_view_strips_hidden_cards() {
+        let view = serde_json::json!({
+            "own_hand": [{"suit": "Spades", "rank": "Ace"}],
+            "own_discards": [{"suit": "Hearts", "rank": "King"}],
+            "hand_counts": [12, 12, 12, 12],
+            "scores": [0, 0],
+        });
+        let stripped = strip_spectator_view(view);
+        assert_eq!(stripped["own_hand"], serde_json::json!([]));
+        assert_eq!(stripped["own_discards"], serde_json::json!([]));
+        assert_eq!(stripped["hand_counts"], serde_json::json!([12, 12, 12, 12]));
+        // Haft view has no own_discards key: none is invented.
+        let haft = strip_spectator_view(serde_json::json!({
+            "own_hand": [{"suit": "Clubs", "rank": "Seven"}],
+            "table": [],
+        }));
+        assert_eq!(haft["own_hand"], serde_json::json!([]));
+        assert!(haft.get("own_discards").is_none());
+    }
+
+    /// The opening grace must cover the full client ceremony so
+    /// the first turn clock (and a bot hakem) cannot start —
+    /// or leak the hakem — during the ace-draw (owner
+    /// 2026-12-24).
+    #[test]
+    fn opening_grace_covers_ceremony_all_games() {
+        // Hokm 4p ceremony is 9.8s; 2p is 6.6s.
+        assert!(opening_ceremony_grace(GameKind::Hokm, 4) >= Duration::from_millis(9_800));
+        assert!(opening_ceremony_grace(GameKind::Hokm, 2) >= Duration::from_millis(6_600));
+        // Shelem banner+deal 3.6s (4p) / 2.6s (2p).
+        assert!(opening_ceremony_grace(GameKind::Shelem, 4) >= Duration::from_millis(3_600));
+        assert!(opening_ceremony_grace(GameKind::Shelem, 2) >= Duration::from_millis(2_600));
+        // Haft banner+deal ~3.36s (4p) / ~2.48s (2p).
+        assert!(opening_ceremony_grace(GameKind::Haft, 4) >= Duration::from_millis(3_360));
+        assert!(opening_ceremony_grace(GameKind::Haft, 2) >= Duration::from_millis(2_480));
+    }
+
     /// The fallback alone (smart bot bypassed) must also be able to
     /// finish every game: it is the guarantee behind the recovery.
     #[test]
@@ -1726,6 +1842,7 @@ mod tests {
             let (sup_tx, _sup_rx) = mpsc::channel::<ActorEvent>(16);
             let mut config = ServerConfig::default();
             config.bot_delay = Duration::from_millis(5);
+            config.opening_grace_override = Some(Duration::ZERO);
             config.fixed_seed = Some(seed(9));
             let _cmd = spawn_table(TableSpawn {
                 room_id: Uuid::new_v4(),
@@ -1799,6 +1916,7 @@ mod tests {
         let (sup_tx, sup_rx) = mpsc::channel::<ActorEvent>(16);
         let mut config = ServerConfig::default();
         config.bot_delay = Duration::from_millis(5);
+        config.opening_grace_override = Some(Duration::ZERO);
         config.reconnect_window = reconnect_window;
         config.fixed_seed = Some(seed(9));
         let cmd = spawn_table(TableSpawn {
@@ -1953,6 +2071,7 @@ mod tests {
         let (sup_tx, mut sup_rx) = mpsc::channel::<ActorEvent>(16);
         let mut config = ServerConfig::default();
         config.bot_delay = Duration::from_millis(5);
+        config.opening_grace_override = Some(Duration::ZERO);
         config.reconnect_window = Duration::from_millis(400);
         config.fixed_seed = Some(seed(9));
         let _cmd = spawn_table(TableSpawn {

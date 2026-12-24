@@ -34,10 +34,29 @@ async fn spawn_server() -> (String, Arc<InMemoryRepo>) {
 async fn spawn_server_with_public_chat(
     public_chat_enabled: bool,
 ) -> (String, Arc<InMemoryRepo>) {
+    spawn_server_full(public_chat_enabled, Duration::from_secs(30)).await
+}
+
+/// The online turn clock is server-standard (audit 2026-12-19:
+/// a client-supplied turn_timeout_ms is ignored), so tests
+/// that need a short clock set it in the server config.
+async fn spawn_server_with_turn_timeout(
+    turn_timeout: Duration,
+) -> (String, Arc<InMemoryRepo>) {
+    spawn_server_full(true, turn_timeout).await
+}
+
+async fn spawn_server_full(
+    public_chat_enabled: bool,
+    default_turn_timeout: Duration,
+) -> (String, Arc<InMemoryRepo>) {
     let repo = Arc::new(InMemoryRepo::new());
     let config = ServerConfig {
+        default_turn_timeout,
         jwt_secret: "test-secret".into(),
         bot_delay: Duration::from_millis(5),
+        // Tests do not animate the opening ceremony.
+        opening_grace_override: Some(Duration::ZERO),
         fixed_seed: Some(FIXED_SEED),
         user_rate: (100_000.0, 100_000.0),
         ip_rate: (100_000.0, 100_000.0),
@@ -297,6 +316,9 @@ fn assert_no_leakage(raw_frames: &[String]) {
         let view = &value["view"];
         let mut allowed: HashSet<String> = HashSet::new();
         collect_cards(&view["own_hand"], &mut allowed);
+        // Shelem declarer's own buried discards are projected
+        // only to the declarer (spectators get them stripped).
+        collect_cards(&view["own_discards"], &mut allowed);
         collect_cards(&view["current_trick"], &mut allowed);
         collect_cards(&view["last_trick"], &mut allowed);
         // Cards already played in completed tricks are public history.
@@ -658,8 +680,10 @@ async fn quick_match_fills_with_bots_after_timeout() {
         .iter()
         .map(|s| s["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 2);
-    assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 2);
+    // Persona seats report "human" (audit 2026-12-24):
+    // the wire must not leak which seats are bots.
+    assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 4);
+    assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 0);
 }
 
 #[tokio::test]
@@ -681,8 +705,8 @@ async fn quick_match_single_human_fills_with_three_bots() {
         .iter()
         .map(|s| s["kind"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 1);
-    assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 3);
+    assert_eq!(kinds.iter().filter(|k| **k == "human").count(), 4);
+    assert_eq!(kinds.iter().filter(|k| **k == "bot").count(), 0);
 }
 
 #[tokio::test]
@@ -897,7 +921,8 @@ async fn illegal_action_duplicate_seq_and_reconnect_resync() {
 
 #[tokio::test]
 async fn turn_timeout_auto_plays() {
-    let (addr, _) = spawn_server().await;
+    let (addr, _) =
+        spawn_server_with_turn_timeout(Duration::from_millis(300)).await;
     let (_, token) = guest_login(&addr, "مهران").await;
     let mut client = Client::connect(&addr, &token).await;
     client
@@ -1217,7 +1242,8 @@ async fn turn_timer_three_lights_then_spectator_all_games() {
             62,
         ),
     ] {
-        let (addr, _) = spawn_server().await;
+        let (addr, _) =
+            spawn_server_with_turn_timeout(Duration::from_millis(300)).await;
         let (_, token) = guest_login(&addr, "مهران").await;
         let mut client = Client::connect(&addr, &token).await;
         client
@@ -1252,9 +1278,11 @@ async fn turn_timer_three_lights_then_spectator_all_games() {
             if saw_warnings.last() != Some(&warnings) && warnings > 0 {
                 saw_warnings.push(warnings);
             }
-            // Bots keep all three lights: warnings stay 0.
+            // Every other seat keeps all three lights:
+            // warnings stay 0 (personas report kind "human",
+            // audit 2026-12-24, so check by seat, not kind).
             for seat in msg["seats"].as_array().unwrap() {
-                if seat["kind"] == "bot" {
+                if seat["seat"].as_u64() != Some(my_seat as u64) {
                     assert_eq!(seat["warnings"].as_u64().unwrap_or(0), 0);
                 }
             }
@@ -1352,7 +1380,8 @@ async fn away_pauses_match_and_resync_does_not_unpause() {
 #[tokio::test]
 async fn voluntary_leave_bot_takes_seat_no_reentry_all_games() {
     for game in ["hokm", "shelem", "haft"] {
-        let (addr, _) = spawn_server().await;
+        let (addr, _) =
+            spawn_server_with_turn_timeout(Duration::from_millis(1_500)).await;
         // Short online targets only (long defaults are rejected).
         let rules = match game {
             "hokm" => serde_json::to_value(HokmRuleSet {
@@ -1380,7 +1409,8 @@ async fn voluntary_leave_bot_takes_seat_no_reentry_all_games() {
         // c1 leaves voluntarily mid-match.
         c1.send(json!({"v":1,"type":"leave_room"})).await;
 
-        // The rest see the seat bot-controlled (all lights dark)
+        // The rest see a persona in the seat (kind "human",
+        // lights lit — indistinguishable, audit 2026-12-24)
         // and the match keeps moving without c1.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         let mut saw_departed_seat = false;
@@ -1390,8 +1420,11 @@ async fn voluntary_leave_bot_takes_seat_no_reentry_all_games() {
             if msg["type"] != "state" {
                 continue;
             }
-            if msg["seats"][my_seat]["warnings"].as_u64() == Some(3)
-                && msg["seats"][my_seat]["afk"].as_bool() == Some(true)
+            if msg["seats"][my_seat]["kind"] == "human"
+                && msg["seats"][my_seat]["warnings"].as_u64() == Some(0)
+                && msg["seats"][my_seat]["afk"].as_bool() == Some(false)
+                && msg["seats"][my_seat]["display_name"].as_str()
+                    != Some("مهران")
             {
                 saw_departed_seat = true;
             }
@@ -1399,7 +1432,7 @@ async fn voluntary_leave_bot_takes_seat_no_reentry_all_games() {
                 saw_progress = true;
             }
         }
-        assert!(saw_departed_seat, "{game}: departed seat bot-controlled");
+        assert!(saw_departed_seat, "{game}: departed seat persona-filled");
         assert!(saw_progress, "{game}: match continues after leave");
 
         // Re-entering the same match is refused.
@@ -1512,13 +1545,19 @@ async fn queue_disconnect_no_dead_seat_and_join_code_supersedes_queue() {
     }))
     .await;
     let state = c2.recv_until(|m| m["type"] == "state").await;
-    let humans = state["seats"]
+    // Persona seats report kind "human" (audit 2026-12-24),
+    // so check by name: only رضا is a real seated human.
+    let seated_names: Vec<&str> = state["seats"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|s| s["kind"] == "human")
-        .count();
-    assert_eq!(humans, 1, "dead queue entry must not be seated: {state}");
+        .filter_map(|s| s["display_name"].as_str())
+        .collect();
+    assert!(
+        seated_names.contains(&"رضا")
+            && !seated_names.contains(&"قطع‌شده"),
+        "dead queue entry must not be seated: {state}"
+    );
     // The dropped user can start fresh after reconnecting.
     let mut c1 = Client::connect(&addr, &token1).await;
     c1.send(json!({"v":1,"type":"create_room","game":"hokm"})).await;

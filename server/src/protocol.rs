@@ -446,7 +446,10 @@ pub fn parse_client_msg(text: &str) -> Result<ClientMsg, ProtocolError> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeatInfo {
     pub seat: u8,
-    /// "human" | "bot" | "empty"
+    /// "human" | "empty". Persona seats also report
+    /// "human": the kind must never leak which seats
+    /// are bots (audit 2026-12-24, owner rule: online
+    /// bots carry no bot label anywhere).
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -493,14 +496,17 @@ impl SeatInfo {
     /// username/avatar/level/rating, same person every match.
     pub fn bot(seat: u8, persona_index: usize) -> Self {
         let persona = crate::personas::persona(persona_index);
+        // Same wire shape as a human seat (audit 2026-12-24):
+        // kind "human", a profile-chain avatar id, level
+        // present, rating absent (humans send no seat rating).
         Self {
             seat,
-            kind: "bot".into(),
+            kind: "human".into(),
             display_name: Some(persona.username.to_string()),
             user_id: Some(crate::personas::persona_user_id(persona_index)),
-            avatar_id: Some(persona.avatar_id),
+            avatar_id: Some(crate::personas::profile_avatar_id(persona_index)),
             level: Some(persona.level),
-            rating: Some(crate::personas::rating_now(persona_index, crate::personas::now_unix())),
+            rating: None,
             connected: true,
             afk: false,
             warnings: 0,
@@ -530,7 +536,10 @@ impl SeatInfo {
             kind: "human".into(),
             display_name: Some(display_name.to_string()),
             user_id: Some(user_id),
-            avatar_id: None,
+            // Present like a persona seat (0 = default Simorgh;
+            // the account's chosen profile is not plumbed to
+            // seats yet, so this preserves today's rendering).
+            avatar_id: Some(0),
             // Humans carry their level too (owner screenshot
             // 2026-12-21: personas had ⭐, the human had none).
             level: Some(level.max(1)),
@@ -719,6 +728,38 @@ impl std::error::Error for ProtocolError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn persona_seat_shape_matches_human() {
+        // Audit 2026-12-24: a persona seat must be
+        // indistinguishable from a human seat on the wire —
+        // same kind, same field set, avatar in the human
+        // profile range, no rating field humans lack.
+        let bot = serde_json::to_value(super::SeatInfo::bot(1, 0)).unwrap();
+        let human = serde_json::to_value(super::SeatInfo::human(
+            0,
+            uuid::Uuid::new_v4(),
+            "مهران",
+            true,
+            false,
+            5,
+        ))
+        .unwrap();
+        assert_eq!(bot["kind"], "human");
+        assert_eq!(human["kind"], "human");
+        let bot_keys: std::collections::BTreeSet<&str> =
+            bot.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        let human_keys: std::collections::BTreeSet<&str> =
+            human.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        assert_eq!(bot_keys, human_keys);
+        let avatar = bot["avatar_id"].as_i64().unwrap();
+        assert!(
+            (101..=158).contains(&avatar) || (201..=258).contains(&avatar),
+            "persona avatar must be a profile figure, got {avatar}"
+        );
+        assert!(bot.get("rating").is_none());
+        assert!(human.get("rating").is_none());
+    }
+
     use super::*;
 
     #[test]

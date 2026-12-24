@@ -25,6 +25,11 @@ pub struct ServerConfig {
     /// production: seeds come from OS randomness and are never sent to
     /// clients.
     pub fixed_seed: Option<[u8; 32]>,
+    /// Test override for the opening ceremony grace before the
+    /// first turn clock starts. `None` in production: the grace
+    /// is derived from the game/player count so the ace-draw /
+    /// dealing animation never consumes the 30s turn timer.
+    pub opening_grace_override: Option<Duration>,
     /// Per-user WebSocket message bucket: (burst capacity, refill/sec).
     pub user_rate: (f64, f64),
     /// Per-IP bucket for HTTP + WebSocket: (burst capacity, refill/sec).
@@ -78,6 +83,7 @@ impl Default for ServerConfig {
             reconnect_window: Duration::from_secs(60),
             max_consecutive_timeouts: 3,
             fixed_seed: None,
+            opening_grace_override: None,
             user_rate: (60.0, 30.0),
             ip_rate: (300.0, 100.0),
             chat_rate: (5.0, 1.0),
