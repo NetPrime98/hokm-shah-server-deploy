@@ -704,6 +704,38 @@ impl AppState {
                             let ratings = state.ratings.clone();
                             let log_state = state.clone();
                             let (match_id, players) = (record.id, record.players.clone());
+                            // یادگیری ربات‌ها: bots learn each
+                            // human's public patterns + result.
+                            {
+                                let ratings = state.ratings.clone();
+                                let (game, scores, action_log) = (
+                                    record.game.clone(),
+                                    record.scores.clone(),
+                                    record.action_log.clone(),
+                                );
+                                let players = record.players.clone();
+                                tokio::spawn(async move {
+                                    for attempt in 0..5 {
+                                        match ratings
+                                            .apply_bot_learning(
+                                                match_id,
+                                                &game,
+                                                &players,
+                                                winner_team,
+                                                &scores,
+                                                &action_log,
+                                            )
+                                            .await
+                                        {
+                                            Ok(()) => return,
+                                            Err(err) => {
+                                                tracing::error!(%err, attempt, "bot learning apply failed");
+                                                tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                             tokio::spawn(async move {
                                 for attempt in 0..5 {
                                     match ratings
@@ -1173,6 +1205,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/users/by-username", get(internal_find_username_user))
         .route("/internal/users/update-identity", post(internal_update_identity))
         .route("/internal/rating/merge", post(internal_rating_merge))
+        .route("/internal/bot-profile/{id}", get(internal_bot_profile))
+        .route("/internal/bot-learning/apply", post(internal_bot_learning_apply))
         .route("/internal/users/{id}", get(internal_get_user))
         .route("/internal/wallet/credit", post(internal_wallet_credit))
         .route("/internal/wallet/debit", post(internal_wallet_debit))
@@ -1970,6 +2004,60 @@ async fn internal_rating_leaderboard(
 ) -> Response {
     if let Err(r) = sync_authorized(&state, &headers) { return r; }
     internal_result(state.ratings.leaderboard(q.limit.unwrap_or(50).min(500)).await)
+}
+
+
+#[derive(Deserialize)]
+struct InternalBotProfileQuery {
+    game: Option<String>,
+}
+
+async fn internal_bot_profile(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Query(q): Query<InternalBotProfileQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(
+        state
+            .ratings
+            .bot_profile(id, q.game.as_deref().unwrap_or("hokm"))
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct InternalBotLearningRequest {
+    match_id: Uuid,
+    game: String,
+    players: serde_json::Value,
+    winner_team: i16,
+    scores: serde_json::Value,
+    action_log: serde_json::Value,
+}
+
+async fn internal_bot_learning_apply(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalBotLearningRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state
+        .ratings
+        .apply_bot_learning(
+            req.match_id,
+            &req.game,
+            &req.players,
+            req.winner_team,
+            &req.scores,
+            &req.action_log,
+        )
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
 }
 
 
@@ -4938,8 +5026,27 @@ impl AppState {
                 initial_tx,
                 config: self.config.clone(),
                 supervisor_tx: self.supervisor_tx.clone(),
+                bot_profile: hokm_engine::adaptive::BotProfile::new(),
             }
         };
+        let mut spawn = spawn;
+        // یادگیری ربات‌ها: persona bots adapt to the humans at
+        // this table (average learned profile; new users normal).
+        {
+            let game = spawn.rules.game().as_str();
+            let mut profiles = Vec::new();
+            for seat in spawn.seats.iter() {
+                if let SeatAssignment::Human { user_id, .. } = seat {
+                    if let Ok(profile) =
+                        self.ratings.bot_profile(*user_id, game).await
+                    {
+                        profiles.push(profile);
+                    }
+                }
+            }
+            spawn.bot_profile =
+                hokm_engine::adaptive::average_profile(&profiles);
+        }
         // Online entry: the room's stake tier (50/200/500) from
         // every HUMAN seat only (bots pay nothing). Insufficient
         // balance blocks the match: nobody is debited and the

@@ -2905,6 +2905,130 @@ pub fn casual_haft_va_chahar_actions(view: &HaftVaChaharPlayerView) -> Vec<HaftA
         .collect()
 }
 
+
+// ------------------------------------------------------- adaptive learning
+
+use crate::adaptive::BotProfile;
+
+/// Counter-lead: against a trump-happy user (or one who always
+/// leads the same suit) lead a low side card instead of trump /
+/// the favourite suit, draining the user's trumps cheaply.
+/// Only swaps a LEAD, only to a low non-honour card.
+fn counter_lead(
+    hand: &[Card],
+    base: Card,
+    trump: Option<Suit>,
+    profile: &BotProfile,
+) -> Card {
+    let favourite = profile.favourite_lead_suit().map(|i| Suit::ALL[i]);
+    let base_is_trump = trump == Some(base.suit);
+    let base_is_favourite = favourite == Some(base.suit);
+    if !(profile.trump_happy() && base_is_trump || base_is_favourite) {
+        return base;
+    }
+    hand.iter()
+        .copied()
+        .filter(|c| {
+            Some(c.suit) != trump
+                && Some(c.suit) != favourite
+                && c.rank.strength() <= 10
+        })
+        .min_by_key(|c| c.rank.strength())
+        .unwrap_or(base)
+}
+
+/// Hokm bot adapted to the learned user profile.
+pub fn choose_action_adaptive(view: &PlayerView, profile: &BotProfile) -> Option<Action> {
+    let action = choose_action(view)?;
+    if let Action::PlayCard { seat, card } = action {
+        if view.current_trick.is_empty() {
+            if let ViewPhase::Playing { trump, .. } = view.phase {
+                let card = counter_lead(&view.own_hand, card, Some(trump), profile);
+                return Some(Action::PlayCard { seat, card });
+            }
+        }
+    }
+    Some(action)
+}
+
+/// Shelem bot adapted to the learned user profile: counters an
+/// aggressive bidder by contesting close bids, and counter-leads
+/// a trump-happy / one-suit user.
+pub fn choose_shelem_action_adaptive(
+    view: &ShelemPlayerView,
+    profile: &BotProfile,
+) -> Option<ShelemAction> {
+    let action = choose_shelem_action(view)?;
+    match action {
+        ShelemAction::Pass { seat } if profile.aggressive_bidder() => {
+            if let ShelemViewPhase::Bidding { current_bid, .. } = &view.phase {
+                let rules = &view.rules;
+                let next_amount = match current_bid {
+                    None => rules.min_bid,
+                    Some((_, amount)) => amount + rules.bid_step,
+                };
+                let partner_bidding = rules.player_count == 4
+                    && matches!(current_bid, Some((s, _)) if *s == view.seat.partner());
+                if !partner_bidding
+                    && next_amount <= rules.max_allowed_bid()
+                    && estimate_team_points(view) + 2 * rules.bid_step >= next_amount
+                {
+                    return Some(ShelemAction::Bid { seat, amount: next_amount });
+                }
+            }
+            Some(action)
+        }
+        ShelemAction::PlayCard { seat, card } if view.current_trick.is_empty() => {
+            let trump = if let ShelemViewPhase::Playing { trump, .. } = view.phase {
+                trump
+            } else {
+                None
+            };
+            let card = counter_lead(&view.own_hand, card, trump, profile);
+            Some(ShelemAction::PlayCard { seat, card })
+        }
+        other => Some(other),
+    }
+}
+
+/// Haft-va-chahar bot adapted to the learned user profile:
+/// against a greedy capturer, trail the card that leaves the
+/// fewest capturable points on the table.
+pub fn choose_haft_va_chahar_action_adaptive(
+    view: &HaftVaChaharPlayerView,
+    profile: &BotProfile,
+) -> Option<HaftAction> {
+    let action = choose_haft_va_chahar_action(view)?;
+    if !profile.greedy_capturer() {
+        return Some(action);
+    }
+    if let HaftAction::PlayCard { seat, capture, .. } = &action {
+        if capture.is_empty() {
+            let seat = *seat;
+            let leftover_points = |card: &Card| -> u32 {
+                let mut table = view.table.clone();
+                table.push(*card);
+                table.iter().map(|c| pile_points(&view.rules, &[*c])).sum()
+            };
+            let trails: Vec<Card> = view
+                .own_hand
+                .iter()
+                .copied()
+                .filter(|c| legal_captures(&view.table, *c).is_empty())
+                .filter(|c| c.rank.strength() < 11)
+                .collect();
+            if let Some(best) = trails.iter().min_by_key(|c| leftover_points(c)) {
+                return Some(HaftAction::PlayCard {
+                    seat,
+                    card: *best,
+                    capture: Vec::new(),
+                });
+            }
+        }
+    }
+    Some(action)
+}
+
 #[cfg(test)]
 mod two_player_tests {
     use super::*;

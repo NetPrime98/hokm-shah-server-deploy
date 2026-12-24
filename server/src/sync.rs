@@ -396,6 +396,38 @@ impl RatingRepository for RemoteAccountRepo {
         ).await?;
         Ok(())
     }
+
+    async fn bot_profile(
+        &self,
+        user_id: Uuid,
+        game: &str,
+    ) -> RepoResult<hokm_engine::adaptive::BotProfile> {
+        self.get(&format!("/internal/bot-profile/{user_id}?game={game}"))
+            .await
+    }
+
+    async fn apply_bot_learning(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        scores: &serde_json::Value,
+        action_log: &serde_json::Value,
+    ) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .post(
+                "/internal/bot-learning/apply",
+                serde_json::json!({
+                    "match_id": match_id, "game": game,
+                    "players": players, "winner_team": winner_team,
+                    "scores": scores, "action_log": action_log,
+                }),
+                3, // idempotent on match_id
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// Minimal percent-encoding for a query value (usernames may be

@@ -12,9 +12,11 @@ use crate::protocol::{
     GameKind, Intent, ProtocolError, RoomRules, RoomRulesKind, RoomSettings, SeatInfo, ServerMsg,
 };
 use crate::repo::{now_unix, MatchRecord};
+use hokm_engine::adaptive::BotProfile;
 use hokm_engine::bot::{
-    casual_haft_va_chahar_actions, casual_hokm_cards, casual_shelem_cards, choose_action,
-    choose_haft_va_chahar_action, choose_shelem_action,
+    casual_haft_va_chahar_actions, casual_hokm_cards, casual_shelem_cards,
+    choose_action_adaptive, choose_haft_va_chahar_action_adaptive,
+    choose_shelem_action_adaptive,
 };
 use hokm_engine::haft_va_chahar::{self, Action as HaftAction, State as HaftState};
 use hokm_engine::hokm::{self, Action as HokmAction, State as HokmState};
@@ -295,9 +297,10 @@ impl GameState {
         seat: Seat,
         persona: Option<usize>,
         move_no: u64,
+        profile: &BotProfile,
     ) -> Option<(serde_json::Value, serde_json::Value)> {
         let smart = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.apply_bot_smart(seat, persona, move_no)
+            self.apply_bot_smart(seat, persona, move_no, profile)
         }));
         match smart {
             Ok(Some(result)) => Some(result),
@@ -441,6 +444,7 @@ impl GameState {
         seat: Seat,
         persona: Option<usize>,
         move_no: u64,
+        profile: &BotProfile,
     ) -> Option<(serde_json::Value, serde_json::Value)> {
         // Human mistake (owner 2026-12-16, tightened 2026-12-18):
         // occasionally a persona plays a legal but not-best card
@@ -451,12 +455,18 @@ impl GameState {
         // (persona None) always play the engine's move.
         let mistake = persona.is_some_and(|idx| {
             crate::personas::roll_permille(idx, move_no, 0xB07)
-                < crate::personas::persona(idx).mistake_permille / 2
+                < profile.mistake_permille(
+                    crate::personas::persona(idx).mistake_permille,
+                ) / 2
         });
+        // AFK/timeout bot plays FOR the user: full strength, no
+        // countering the user's own habits.
+        let neutral = BotProfile::new();
+        let profile = if persona.is_some() { profile } else { &neutral };
         match self {
             GameState::Hokm(state) => {
                 let view = project(state, seat);
-                let best = choose_action(&view)?;
+                let best = choose_action_adaptive(&view, profile)?;
                 let action = if mistake {
                     if let HokmAction::PlayCard { card: best_card, .. } = best {
                         let trump = match &view.phase {
@@ -489,7 +499,7 @@ impl GameState {
             }
             GameState::Shelem(state) => {
                 let view = project_shelem(state, seat);
-                let best = choose_shelem_action(&view)?;
+                let best = choose_shelem_action_adaptive(&view, profile)?;
                 let action = if mistake {
                     if let ShelemAction::PlayCard { card: best_card, .. } = best {
                         let trump = match &view.phase {
@@ -526,7 +536,7 @@ impl GameState {
             }
             GameState::Haft(state) => {
                 let view = project_haft_va_chahar(state, seat);
-                let best = choose_haft_va_chahar_action(&view)?;
+                let best = choose_haft_va_chahar_action_adaptive(&view, profile)?;
                 let action = if mistake {
                     if let HaftAction::PlayCard { card: best_card, .. } = &best {
                         let alternatives: Vec<_> = casual_haft_va_chahar_actions(&view)
@@ -649,6 +659,10 @@ pub struct TableSpawn {
     pub initial_tx: Vec<Option<mpsc::Sender<String>>>,
     pub config: ServerConfig,
     pub supervisor_tx: mpsc::Sender<ActorEvent>,
+    /// یادگیری ربات‌ها: average learned profile of the humans
+    /// at this table (new users = normal). Persona bots adapt
+    /// strength + counter habits to it.
+    pub bot_profile: BotProfile,
 }
 
 /// Spawn metadata kept for the actor's lifetime (seats/sockets are
@@ -660,6 +674,7 @@ struct SpawnMeta {
     settings: RoomSettings,
     config: ServerConfig,
     supervisor_tx: mpsc::Sender<ActorEvent>,
+    bot_profile: BotProfile,
 }
 
 /// Spawns the actor task; returns its command channel.
@@ -683,6 +698,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         settings: spawn.settings,
         config: spawn.config.clone(),
         supervisor_tx: spawn.supervisor_tx.clone(),
+        bot_profile: spawn.bot_profile.clone(),
     };
     let seed = spawn.config.fixed_seed.unwrap_or_else(|| {
         let mut seed = [0u8; 32];
@@ -1207,7 +1223,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 let persona_idx = seats.get(seat.index()).and_then(|s| s.persona());
                 move_no += 1;
                 if let Some((events, action_json)) =
-                    state.apply_bot(seat, persona_idx, move_no)
+                    state.apply_bot(seat, persona_idx, move_no, &spawn.bot_profile)
                 {
                     action_log.push(serde_json::json!({
                         "seat": seat.0, "source": source, "action": action_json,
@@ -1750,7 +1766,7 @@ mod tests {
                     move_no += 1;
                     assert!(move_no < 5000, "match did not progress");
                     assert!(
-                        state.apply_bot(seat, Some((move_no as usize) % 50), move_no).is_some(),
+                        state.apply_bot(seat, Some((move_no as usize) % 50), move_no, &BotProfile::new()).is_some(),
                         "bot produced no move at move {move_no}"
                     );
                 }
@@ -1866,6 +1882,7 @@ mod tests {
                 initial_tx: vec![Some(tx), None, None, None],
                 config,
                 supervisor_tx: sup_tx,
+                bot_profile: BotProfile::new(),
             });
             let mut seen_warnings: Vec<u64> = Vec::new();
             let mut spectator = false;
@@ -1941,6 +1958,7 @@ mod tests {
             initial_tx,
             config,
             supervisor_tx: sup_tx,
+            bot_profile: BotProfile::new(),
         });
         (cmd, sup_rx)
     }
@@ -2100,6 +2118,7 @@ mod tests {
             initial_tx: vec![None, Some(tx), None, None],
             config,
             supervisor_tx: sup_tx,
+            bot_profile: BotProfile::new(),
         });
         // Observer sees the dead seat disconnected, no warnings.
         let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())

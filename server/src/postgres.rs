@@ -40,6 +40,7 @@ impl PostgresRepo {
             include_str!("../migrations/0009_admin.sql"),
             include_str!("../migrations/0010_client_logs.sql"),
             include_str!("../migrations/0011_shop_catalog_seed.sql"),
+            include_str!("../migrations/0012_bot_learning.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -885,6 +886,79 @@ impl RatingRepository for PostgresRepo {
         )
         .bind(other).bind(crate::rating::START).bind(now)
         .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn bot_profile(
+        &self,
+        user_id: Uuid,
+        game: &str,
+    ) -> RepoResult<hokm_engine::adaptive::BotProfile> {
+        let row = sqlx::query(
+            "SELECT profile FROM bot_learning WHERE user_id = $1 AND game = $2",
+        )
+        .bind(user_id)
+        .bind(game)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row
+            .and_then(|r| {
+                use sqlx::Row;
+                let value: serde_json::Value = r.try_get("profile").ok()?;
+                serde_json::from_value(value).ok()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn apply_bot_learning(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        scores: &serde_json::Value,
+        action_log: &serde_json::Value,
+    ) -> RepoResult<()> {
+        let inserted = sqlx::query(
+            "INSERT INTO bot_learning_applied_matches (match_id, applied_at) \
+             VALUES ($1, $2) ON CONFLICT (match_id) DO NOTHING",
+        )
+        .bind(match_id)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if inserted.rows_affected() == 0 {
+            return Ok(());
+        }
+        let player_count = players.as_array().map(|a| a.len()).unwrap_or(4);
+        let margin = crate::repo::match_margin(scores);
+        for (seat, user_id) in crate::repo::human_seats(players) {
+            let mut profile = self.bot_profile(user_id, game).await?;
+            crate::repo::learn_from_match(
+                &mut profile,
+                game,
+                seat,
+                player_count,
+                (seat % 2) as i16 == winner_team,
+                margin,
+                action_log,
+            );
+            sqlx::query(
+                "INSERT INTO bot_learning (user_id, game, profile, updated_at) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (user_id, game) DO UPDATE \
+                 SET profile = $3, updated_at = $4",
+            )
+            .bind(user_id)
+            .bind(game)
+            .bind(serde_json::to_value(&profile).unwrap_or_default())
+            .bind(crate::repo::now_unix())
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        }
         Ok(())
     }
 }

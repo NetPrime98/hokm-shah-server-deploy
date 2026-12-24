@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adaptive;
 pub mod bot;
 pub mod card;
 pub mod haft_va_chahar;

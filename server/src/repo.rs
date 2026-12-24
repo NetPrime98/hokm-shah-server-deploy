@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use hokm_engine::adaptive::BotProfile;
 use uuid::Uuid;
 
 /// A registered (or guest) user.
@@ -177,6 +178,143 @@ pub trait RatingRepository: Send + Sync {
     /// Merges `other`'s rating into `canonical` (account merge)
     /// and resets `other`; idempotent once `other` is reset.
     async fn merge_rating(&self, canonical: Uuid, other: Uuid) -> RepoResult<()>;
+    /// یادگیری ربات‌ها (owner 2026-12-24): learned bot profile
+    /// of one user in one game; a new user is NORMAL strength.
+    async fn bot_profile(&self, user_id: Uuid, game: &str) -> RepoResult<BotProfile>;
+    /// Learns from a finished match's PUBLIC action log (human
+    /// cards/bids + result only, never hidden cards). Idempotent
+    /// on match id.
+    async fn apply_bot_learning(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        scores: &serde_json::Value,
+        action_log: &serde_json::Value,
+    ) -> RepoResult<()>;
+}
+
+/// Updates one user's bot profile from a finished match. Only
+/// that seat's own public actions are observed.
+pub fn learn_from_match(
+    profile: &mut BotProfile,
+    game: &str,
+    seat: usize,
+    player_count: usize,
+    user_won: bool,
+    margin: f64,
+    action_log: &serde_json::Value,
+) {
+    let suit_idx = |name: &str| match name {
+        "Spades" => Some(0usize),
+        "Hearts" => Some(1),
+        "Diamonds" => Some(2),
+        "Clubs" => Some(3),
+        _ => None,
+    };
+    let rank_strength = |name: &str| match name {
+        "Ace" => 14, "King" => 13, "Queen" => 12, "Jack" => 11,
+        "Ten" => 10, "Nine" => 9, "Eight" => 8, "Seven" => 7,
+        "Six" => 6, "Five" => 5, "Four" => 4, "Three" => 3,
+        _ => 2,
+    };
+    let mut trump: Option<usize> = None;
+    let mut plays_in_trick = 0usize;
+    let mut my_cards = 0u32;
+    if let Some(entries) = action_log.as_array() {
+        for entry in entries {
+            let entry_seat = entry.get("seat").and_then(|v| v.as_u64()).unwrap_or(99) as usize;
+            let human = entry.get("source").and_then(|v| v.as_str()) == Some("human");
+            let Some(action) = entry.get("action") else { continue };
+            if let Some(choose) = action.get("ChooseTrump") {
+                trump = choose.get("suit").and_then(|v| v.as_str()).and_then(suit_idx);
+                continue;
+            }
+            if let Some(bid) = action.get("Bid") {
+                if human && entry_seat == seat {
+                    if let Some(amount) = bid.get("amount").and_then(|v| v.as_u64()) {
+                        profile.observe_bid(amount as u32);
+                    }
+                }
+                continue;
+            }
+            if let Some(play) = action.get("PlayCard") {
+                let card = play.get("card");
+                let suit = card
+                    .and_then(|c| c.get("suit"))
+                    .and_then(|v| v.as_str())
+                    .and_then(suit_idx);
+                // Shelem: declarer's first lead sets trump; the
+                // first card of the hand is that lead.
+                if game == "shelem" && trump.is_none() && plays_in_trick == 0 && my_cards == 0 {
+                    // Only adopt once bidding is over: a PlayCard
+                    // exists only in the playing phase.
+                    trump = suit;
+                }
+                if human && entry_seat == seat {
+                    if let Some(suit) = suit {
+                        let rank = card
+                            .and_then(|c| c.get("rank"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let captured = play
+                            .get("capture")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|a| !a.is_empty());
+                        profile.observe_card(
+                            suit,
+                            trump == Some(suit),
+                            rank_strength(rank) >= 12,
+                            my_cards < 6,
+                            plays_in_trick == 0,
+                            captured,
+                        );
+                    }
+                    my_cards += 1;
+                }
+                plays_in_trick += 1;
+                if player_count > 0 && plays_in_trick >= player_count {
+                    plays_in_trick = 0;
+                }
+            }
+        }
+    }
+    profile.record_result(user_won, margin);
+}
+
+/// Human seats of a match record: (seat, user_id).
+pub fn human_seats(players: &serde_json::Value) -> Vec<(usize, Uuid)> {
+    players
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(seat, v)| {
+                    v.as_str()
+                        .and_then(|s| s.parse::<Uuid>().ok())
+                        .map(|id| (seat, id))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Match margin 0..=1 from team scores JSON ([a, b]).
+pub fn match_margin(scores: &serde_json::Value) -> f64 {
+    let get = |i: usize| {
+        scores
+            .get(i)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .abs()
+    };
+    let (a, b) = (get(0), get(1));
+    if a + b > 0.0 {
+        (a - b).abs() / (a + b)
+    } else {
+        0.0
+    }
 }
 
 #[async_trait]
@@ -212,6 +350,7 @@ pub struct LedgerEntry {
 /// شاهی wallet. Server-authoritative: every change writes a ledger
 /// entry; debit never makes a balance negative. Shop UI/catalog API
 /// are later milestones (docs/shop-design.md).
+
 #[async_trait]
 pub trait WalletRepository: Send + Sync {
     async fn balance(&self, user_id: Uuid) -> RepoResult<i64>;
@@ -328,6 +467,8 @@ pub struct InMemoryRepo {
     reports: Mutex<Vec<ReportRecord>>,
     ratings: Mutex<HashMap<Uuid, crate::rating::RatingRecord>>,
     rating_applied: Mutex<std::collections::HashSet<Uuid>>,
+    bot_profiles: Mutex<HashMap<(Uuid, String), BotProfile>>,
+    bot_learning_applied: Mutex<std::collections::HashSet<Uuid>>,
     last_seen: Mutex<HashMap<Uuid, i64>>,
     banned: Mutex<std::collections::HashSet<Uuid>>,
 }
@@ -661,6 +802,51 @@ impl RatingRepository for InMemoryRepo {
         ratings.insert(other, crate::rating::RatingRecord::new(other));
         Ok(())
     }
+
+    async fn bot_profile(&self, user_id: Uuid, game: &str) -> RepoResult<BotProfile> {
+        Ok(self
+            .bot_profiles
+            .lock()
+            .expect("repo lock")
+            .get(&(user_id, game.to_string()))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn apply_bot_learning(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        scores: &serde_json::Value,
+        action_log: &serde_json::Value,
+    ) -> RepoResult<()> {
+        {
+            let mut applied = self.bot_learning_applied.lock().expect("repo lock");
+            if !applied.insert(match_id) {
+                return Ok(());
+            }
+        }
+        let player_count = players.as_array().map(|a| a.len()).unwrap_or(4);
+        let margin = match_margin(scores);
+        let mut profiles = self.bot_profiles.lock().expect("repo lock");
+        for (seat, user_id) in human_seats(players) {
+            let profile = profiles
+                .entry((user_id, game.to_string()))
+                .or_default();
+            learn_from_match(
+                profile,
+                game,
+                seat,
+                player_count,
+                (seat % 2) as i16 == winner_team,
+                margin,
+                action_log,
+            );
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -921,6 +1107,36 @@ impl PresenceStore for InMemoryPresence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bot_learning_new_user_normal_then_adapts() {
+        let repo = InMemoryRepo::new();
+        let user = Uuid::new_v4();
+        // New user: normal strength.
+        let fresh = repo.bot_profile(user, "hokm").await.unwrap();
+        assert_eq!(fresh.strength, 50);
+        assert_eq!(fresh.difficulty_level(), 1);
+        let players = serde_json::json!([user.to_string(), "bot", "bot", "bot"]);
+        let log = serde_json::json!([
+            {"seat": 1, "source": "bot", "action": {"ChooseTrump": {"seat": 1, "suit": "Spades"}}},
+            {"seat": 0, "source": "human", "action": {"PlayCard": {"seat": 0, "card": {"suit": "Spades", "rank": "Ace"}}}},
+        ]);
+        for _ in 0..8 {
+            repo.apply_bot_learning(
+                Uuid::new_v4(), "hokm", &players, 0,
+                &serde_json::json!([7, 2]), &log,
+            ).await.unwrap();
+        }
+        let learned = repo.bot_profile(user, "hokm").await.unwrap();
+        assert!(learned.strength > 60, "strength {}", learned.strength);
+        assert_eq!(learned.games, 8);
+        assert_eq!(learned.trump_played, 8);
+        // Idempotent on match id.
+        let mid = Uuid::new_v4();
+        repo.apply_bot_learning(mid, "hokm", &players, 0, &serde_json::json!([7,2]), &log).await.unwrap();
+        repo.apply_bot_learning(mid, "hokm", &players, 0, &serde_json::json!([7,2]), &log).await.unwrap();
+        assert_eq!(repo.bot_profile(user, "hokm").await.unwrap().games, 9);
+    }
 
     #[tokio::test]
     async fn shahi_purchase_charges_once_and_validates_balance() {
