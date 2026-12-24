@@ -39,6 +39,7 @@ impl PostgresRepo {
             include_str!("../migrations/0008_device.sql"),
             include_str!("../migrations/0009_admin.sql"),
             include_str!("../migrations/0010_client_logs.sql"),
+            include_str!("../migrations/0011_shop_catalog_seed.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -515,6 +516,13 @@ impl WalletRepository for PostgresRepo {
     }
 
     async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()> {
+        // inventory.item_id FK -> catalog_items: ensure row exists
+        // (missing seed caused purchase 503, 2026-12-24).
+        sqlx::query(
+            "INSERT INTO catalog_items (id, item_type, price_shahi, active) \
+             VALUES ($1, 'marker', 0, FALSE) ON CONFLICT (id) DO NOTHING",
+        ).bind(item_id).execute(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
         sqlx::query(
             "INSERT INTO inventory (user_id, item_id, acquired_at) VALUES ($1,$2,$3) \
              ON CONFLICT (user_id, item_id) DO NOTHING",
@@ -576,6 +584,12 @@ impl WalletRepository for PostgresRepo {
              VALUES ($1,$2,$3,$4,'shop_purchase',$5,$6)",
         ).bind(Uuid::new_v4()).bind(user_id).bind(-price_shahi).bind(balance)
         .bind(item_id).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO catalog_items (id, item_type, price_shahi, active) \
+             VALUES ($1, 'shop', $2, TRUE) \
+             ON CONFLICT (id) DO UPDATE SET price_shahi = EXCLUDED.price_shahi, active = TRUE",
+        ).bind(item_id).bind(price_shahi)
         .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
         sqlx::query(
             "INSERT INTO inventory (user_id, item_id, acquired_at) VALUES ($1,$2,$3) \

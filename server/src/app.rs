@@ -2247,7 +2247,11 @@ async fn shop_purchase(
                 "error": "insufficient_shahi", "message_fa": "شاهی کافی نداری"
             }))).into_response()
         }
-        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response(),
+        Err(err) => {
+            tracing::error!(%err, "shop purchase failed");
+            state.log_server_error("shop.purchase", &format!("shop purchase failed: {err}"));
+            (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response()
+        }
     }
 }
 
