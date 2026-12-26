@@ -1206,13 +1206,13 @@ async fn public_chat_closed_on_server_by_default() {
     assert_eq!(req["from"]["user_id"], id1.as_str());
 }
 
-/// Owner 2026-12-18 final timer rule, all three online games:
-/// 30s turn timer (300ms here), expiry 1 = warning/light off,
-/// expiry 2 = warning/light off, expiry 3 = out: bot owns the
-/// seat, user is spectator only (no kri, no moves). Also the
-/// chosen online target reaches the client in the state view.
+/// Owner 2026-12-27 timer rule, all three online games: each
+/// light is 15s (300ms here), expiry 1 = warning/light off,
+/// expiry 2 = warning/light off, expiry 3 = thrown out of the
+/// room completely (no spectator seat, bot owns the seat).
+/// Also the chosen online target reaches the client.
 #[tokio::test]
-async fn turn_timer_three_lights_then_spectator_all_games() {
+async fn turn_timer_three_lights_then_removed_all_games() {
     for (game, rules, target) in [
         (
             "hokm",
@@ -1255,16 +1255,20 @@ async fn turn_timer_three_lights_then_spectator_all_games() {
         client.recv_until(|m| m["type"] == "room_state").await;
         client.send(json!({"v":1,"type":"start_room"})).await;
 
-        // Never act. Watch warnings climb 1 -> 2 -> 3/spectator,
-        // and confirm the chosen target is in every state view.
+        // Never act. Watch warnings climb 1 -> 2, then the
+        // third expiry removes us from the room. Confirm the
+        // chosen target is in every state view meanwhile.
         let mut saw_warnings: Vec<u64> = Vec::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{game}: never became spectator; warnings seen {saw_warnings:?}"
+                "{game}: never removed; warnings seen {saw_warnings:?}"
             );
             let msg = client.recv().await;
+            if msg["type"] == "error" && msg["code"] == "removed_from_room" {
+                break;
+            }
             if msg["type"] != "state" {
                 continue;
             }
@@ -1286,38 +1290,32 @@ async fn turn_timer_three_lights_then_spectator_all_games() {
                     assert_eq!(seat["warnings"].as_u64().unwrap_or(0), 0);
                 }
             }
-            if msg["spectator"].as_bool() == Some(true) {
-                assert_eq!(warnings, 3, "{game}: spectator only at 3 lights off");
-                break;
-            }
-        }
-        assert_eq!(saw_warnings, vec![1, 2, 3], "{game}: light sequence");
-
-        // Spectator: kri/chat is dropped and moves are rejected.
-        client
-            .send(json!({"v":1,"type":"chat","text":"کری تماشاچی"}))
-            .await;
-        client
-            .send(json!({"v":1,"type":"quick_chat","phrase_id":"kot"}))
-            .await;
-        let seq = client
-            .act(json!({"kind":"play_card","card":{"suit":"Spades","rank":"Ace"}}))
-            .await;
-        let _ = seq;
-        let mut saw_spectator_error = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < deadline && !saw_spectator_error {
-            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv()).await;
-            let Ok(msg) = msg else { break };
             assert_ne!(
-                msg["type"], "chat",
-                "{game}: spectator kri/chat must not relay"
+                msg["spectator"].as_bool(),
+                Some(true),
+                "{game}: no spectator seat under the new rule"
             );
-            if msg["type"] == "error" && msg["code"] == "spectator" {
-                saw_spectator_error = true;
+        }
+        assert_eq!(saw_warnings, vec![1, 2], "{game}: light sequence");
+
+        // Removed: no seat anymore — moves are rejected as
+        // not_in_room and no further state/chat reaches us.
+        // (Registry cleanup is async; retry briefly.)
+        let mut saw_not_in_room = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline && !saw_not_in_room {
+            client
+                .act(json!({"kind":"play_card","card":{"suit":"Spades","rank":"Ace"}}))
+                .await;
+            let msg = tokio::time::timeout(Duration::from_secs(3), client.recv()).await;
+            let Ok(msg) = msg else { continue };
+            assert_ne!(msg["type"], "state", "{game}: removed player gets no state");
+            assert_ne!(msg["type"], "chat", "{game}: removed player gets no chat");
+            if msg["type"] == "error" && msg["code"] == "not_in_room" {
+                saw_not_in_room = true;
             }
         }
-        assert!(saw_spectator_error, "{game}: spectator move rejected");
+        assert!(saw_not_in_room, "{game}: removed move rejected");
     }
 }
 

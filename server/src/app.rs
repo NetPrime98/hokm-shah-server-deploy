@@ -606,18 +606,38 @@ impl AppState {
     /// and the message is sanitized before storage. Callers must
     /// not pass chat/کری text, hand cards or user identifiers.
     pub fn log_server_error(&self, category: &str, message: &str) {
+        self.log_server_level(category, "error", message, 10);
+    }
+
+    /// Warning variant with a longer throttle, for routine
+    /// mobile disconnects that are not server faults.
+    pub fn log_server_warn(&self, category: &str, message: &str) {
+        self.log_server_level(category, "warn", message, 60);
+    }
+
+    fn log_server_level(
+        &self,
+        category: &str,
+        level: &str,
+        message: &str,
+        throttle_secs: i64,
+    ) {
         let now = crate::repo::now_unix();
         {
             let mut last = self.server_log_last.lock().expect("server log lock");
             if last.len() > 256 {
                 last.clear();
             }
-            if last.get(category).map(|t| now - t < 10).unwrap_or(false) {
+            if last
+                .get(category)
+                .map(|t| now - t < throttle_secs)
+                .unwrap_or(false)
+            {
                 return;
             }
             last.insert(category.to_string(), now);
         }
-        self.log_server_record(server_record(category, "error", message));
+        self.log_server_record(server_record(category, level, message));
     }
 
     /// Stores one already-built server row (panic hook sink).
@@ -846,78 +866,48 @@ impl AppState {
                         }
                         tracing::info!(%room_id, game = %record.game, "match finished");
                     }
-                    ActorEvent::MatchAborted { room_id, players } => {
-                        // Player stayed away past the window:
-                        // refund every human entry, no rating,
-                        // free the seats (owner 2026-12-15).
-                        // Refund the fixed entry fee to every
-                        // human who actually paid it.
-                        let (paid_humans, paid_entry) = {
+                    ActorEvent::PlayerRemoved {
+                        room_id,
+                        seat,
+                        user_id,
+                        persona_idx,
+                    } => {
+                        // Thrown out completely (90s away or
+                        // third 15s light, owner 2026-12-27):
+                        // mark departed so they can never
+                        // re-enter this match, seat the same
+                        // persona the actor seated, free their
+                        // seat mapping, and drop them from
+                        // entry-paid tracking — no refund, no
+                        // prize/rating, same as voluntary
+                        // leaving. The match continues.
+                        {
                             let mut reg = state.registry.lock().expect("registry lock");
-                            reg.entry_paid
-                                .remove(&room_id)
-                                .unwrap_or_default()
-                        };
-                        let _ = &players;
-                        let paid_set: Vec<Uuid> = paid_humans.clone();
-                        for user_id in paid_humans {
-                            let reference =
-                                format!("match_abort_refund:{room_id}");
-                            let wallets = state.wallets.clone();
-                            let state = state.clone();
-                            tokio::spawn(async move {
-                                for attempt in 0..5 {
-                                    match wallets
-                                        .credit(
-                                            user_id,
-                                            paid_entry,
-                                            "match_abort_refund",
-                                            Some(&reference),
-                                        )
-                                        .await
-                                    {
-                                        Ok(_) => {
-                                            state.sync_wallet(user_id).await;
-                                            return;
-                                        }
-                                        Err(err) => {
-                                            tracing::error!(%err, attempt, "abort refund failed");
-                                            if attempt == 4 {
-                                                state.log_server_error(
-                                                    "abort_refund",
-                                                    &format!("abort refund failed after retries: {err}"),
-                                                );
-                                            }
-                                            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                        let freed = {
-                            let mut reg = state.registry.lock().expect("registry lock");
-                            let mut freed = Vec::new();
                             if let Some(room) = reg.rooms.get_mut(&room_id) {
-                                room.status = RoomStatus::Finished;
-                                room.table_tx = None;
-                                for occupant in room.seats.iter() {
-                                    if let Occupant::Human { user_id, .. } = occupant {
-                                        freed.push(*user_id);
-                                    }
+                                if !room.departed.contains(&user_id) {
+                                    room.departed.push(user_id);
+                                }
+                                if let Some(slot) =
+                                    room.seats.get_mut(seat as usize)
+                                {
+                                    *slot = Occupant::Bot(persona_idx);
                                 }
                             }
-                            for user_id in &freed {
-                                reg.user_seat.remove(user_id);
+                            if reg
+                                .user_seat
+                                .get(&user_id)
+                                .is_some_and(|(rid, _)| *rid == room_id)
+                            {
+                                reg.user_seat.remove(&user_id);
                             }
-                            freed
-                        };
-                        for user_id in freed {
-                            let _ = state.presence.clear_presence(user_id).await;
-                            if !paid_set.contains(&user_id) {
-                                state.spawn_sync_wallet(user_id);
+                            if let Some((paid, _)) =
+                                reg.entry_paid.get_mut(&room_id)
+                            {
+                                paid.retain(|u| *u != user_id);
                             }
                         }
-                        tracing::info!(%room_id, "match aborted (player away)");
+                        let _ = state.presence.clear_presence(user_id).await;
+                        tracing::info!(%room_id, %user_id, seat, "player removed from room");
                     }
                 }
             }
@@ -2994,12 +2984,29 @@ async fn ws_upgrade(
     };
     let claims = match verify_token(&state.config.jwt_secret, &token) {
         Ok(claims) => claims,
-        Err(_) => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+        Err(_) => {
+            // Distinct category so a JWT_SECRET mismatch between
+            // the two servers is visible in the logs instead of
+            // hiding inside generic disconnect rows.
+            state.log_server_error("ws_auth", "websocket token rejected");
+            return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+        }
     };
     // The user must exist (guest users are created at login).
+    // A repository error (secondary server cannot reach the
+    // primary) is NOT an auth failure: answering 401 made the
+    // client bounce between servers; 503 lets it retry cleanly.
     match state.users.get_user(claims.sub).await {
         Ok(Some(_)) => {}
-        _ => return (StatusCode::UNAUTHORIZED, "unknown user").into_response(),
+        Ok(None) => {
+            state.log_server_error("ws_auth", "websocket unknown user");
+            return (StatusCode::UNAUTHORIZED, "unknown user").into_response();
+        }
+        Err(_) => {
+            state.log_server_error("ws_auth", "websocket account lookup failed");
+            return (StatusCode::SERVICE_UNAVAILABLE, "account unavailable")
+                .into_response();
+        }
     }
     if let Some(admin) = state.admin_repo() {
         if admin.admin_is_banned(claims.sub).await.unwrap_or(false) {
@@ -3020,6 +3027,11 @@ async fn handle_socket(
 ) {
     let (mut sink, mut stream) = socket.split();
     let (tx, mut rx) = mpsc::channel::<String>(256);
+    // Protocol-level Pong replies travel on their own channel:
+    // answering a Ping with a text frame does not satisfy the
+    // client's ping deadline (OkHttp kills the socket), which
+    // showed up as "sent ping but didn't receive pong" drops.
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(16);
     let forward = tokio::spawn(async move {
         // Server heartbeat: a protocol Ping every 20s keeps
         // proxies/NAT (Altare, nginx, mobile carriers) from
@@ -3034,6 +3046,16 @@ async fn handle_socket(
                 frame = rx.recv() => {
                     let Some(frame) = frame else { break };
                     if sink.send(Message::Text(frame.into())).await.is_err() {
+                        break;
+                    }
+                }
+                payload = pong_rx.recv() => {
+                    let Some(payload) = payload else { break };
+                    if sink
+                        .send(Message::Pong(payload.into()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -3065,11 +3087,16 @@ async fn handle_socket(
         let frame = match frame {
             Ok(frame) => frame,
             Err(err) => {
-                // Abnormal drop (not a clean Close frame).
-                state.log_server_error(
-                    "ws_disconnect",
-                    &format!("websocket read error: {err}"),
-                );
+                // Abnormal drop (not a clean Close frame). A
+                // reset without handshake is the normal shape
+                // of a phone losing its network / switching
+                // apps, not a server fault: warn, throttled.
+                let message = format!("websocket read error: {err}");
+                if message.contains("Connection reset without closing handshake") {
+                    state.log_server_warn("ws_disconnect", &message);
+                } else {
+                    state.log_server_error("ws_disconnect", &message);
+                }
                 break;
             }
         };
@@ -3096,8 +3123,7 @@ async fn handle_socket(
                 }
             }
             Message::Ping(payload) => {
-                let _ = tx.try_send(ServerMsg::Pong.to_wire());
-                let _ = payload;
+                let _ = pong_tx.try_send(payload.to_vec());
             }
             Message::Close(_) => break,
             _ => {}
@@ -5676,7 +5702,7 @@ mod tests {
                     settings: RoomSettings {
                         bot_fill: true,
                         bot_fill_timeout_ms: 8_000,
-                        turn_timeout_ms: 30_000,
+                        turn_timeout_ms: 15_000,
                     },
                     host: Uuid::new_v4(),
                     seeded: false,
@@ -5745,7 +5771,7 @@ mod tests {
                     settings: RoomSettings {
                         bot_fill: true,
                         bot_fill_timeout_ms: 8_000,
-                        turn_timeout_ms: 30_000,
+                        turn_timeout_ms: 15_000,
                     },
                     host,
                     seeded: false,

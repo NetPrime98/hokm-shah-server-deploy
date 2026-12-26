@@ -470,9 +470,9 @@ pub struct SeatInfo {
     pub afk: bool,
     /// Turn-timer warnings used (0..=3): the client shows three
     /// lights above the avatar and one goes dark per expired
-    /// 30s turn timer; at 3 the seat passes to a bot and the
-    /// user is a spectator (owner 2026-12-18). Bots carry the
-    /// same lights and keep them lit by playing in time.
+    /// 15s turn timer (owner 2026-12-27); at 3 the player is
+    /// removed from the room and a bot takes the seat. Bots
+    /// carry the same lights and keep them lit by playing in time.
     #[serde(default)]
     pub warnings: u8,
 }

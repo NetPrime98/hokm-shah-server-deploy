@@ -51,8 +51,9 @@ pub enum TableCmd {
     },
     /// (Re)attach a socket to a seat; actor replies with full resync.
     Connect { seat: u8, tx: mpsc::Sender<String> },
-    /// Socket dropped; the match pauses for the reconnect
-    /// window, then closes (no bot takeover). Only honoured
+    /// Socket dropped; the match pauses for the 90s return
+    /// window, then the player is removed from the room and a
+    /// bot takes the seat. Only honoured
     /// when `tx` is still the seat's current socket — a late
     /// disconnect from an old socket must not cut the healthy
     /// seat a reconnect already reattached.
@@ -109,11 +110,18 @@ pub enum ActorEvent {
         room_id: Uuid,
         record: Box<MatchRecord>,
     },
-    /// A human stayed away/disconnected past the reconnect
-    /// window: match closed without a result, entries refunded.
-    MatchAborted {
+    /// A human was removed from the room completely: away /
+    /// disconnected past the 90s window, or third 15s light
+    /// expired (owner 2026-12-27). The actor seat is already
+    /// the persona; the registry must mark the user departed,
+    /// free their seat mapping, seat the same persona, and
+    /// drop them from entry-paid tracking (no refund, no
+    /// prize/rating — same as voluntary leaving).
+    PlayerRemoved {
         room_id: Uuid,
-        players: Vec<serde_json::Value>,
+        seat: u8,
+        user_id: Uuid,
+        persona_idx: usize,
     },
 }
 
@@ -610,8 +618,9 @@ impl ActorSeat {
         matches!(self.assignment, SeatAssignment::Bot(_))
     }
     /// Bot plays this seat right now (bot seat or AFK by turn
-    /// timeouts). A disconnected/away human is NEVER bot-played:
-    /// the match pauses instead (owner 2026-12-15).
+    /// timeouts). A disconnected/away human is NEVER bot-played
+    /// while absent: the match pauses, and only after the 90s
+    /// window is the seat converted to a bot (owner 2026-12-27).
     fn bot_controlled(&self) -> bool {
         self.is_bot() || self.afk || self.spectator
     }
@@ -768,7 +777,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     // Start grace covers the WHOLE opening ceremony/deal: the
     // engine has already drawn the first hakem/dealer before the
     // client animates the ace-draw, so a shorter grace both ate
-    // the hakem's 30s trump-choice clock and leaked who the
+    // the hakem's 15s trump-choice clock and leaked who the
     // hakem was via the ticking timer (owner 2026-12-24:
     // «در حال آس‌کشی ثانیه من در حال کم شدنه، مگه از قبل
     // مشخصه کی حاکم میشه؟»). Bots likewise must not move
@@ -778,7 +787,6 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     });
     let mut turn_since = Instant::now() + opening_grace;
     let mut current_turn = state.turn_seat();
-    let mut aborted = false;
     let mut move_no: u64 = 0;
     // Remaining turn-clock time frozen while any human is
     // absent. Reconnect/presence resume from the frozen
@@ -806,12 +814,13 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             current_turn = turn;
             turn_since = Instant::now();
         }
-        // Owner 2026-12-15: leaving the app must not let bots
-        // keep playing the match in the background. While ANY
-        // human is away/disconnected the whole match pauses
-        // (no bot moves, no turn clock); if they do not return
-        // within the reconnect window the match closes and
-        // entries are refunded — a bot never takes their seat.
+        // Owner 2026-12-15/27: leaving the app must not let
+        // bots keep playing the match in the background. While
+        // ANY human is away/disconnected the whole match pauses
+        // (no bot moves, no turn clock); return within 90s and
+        // the seat is theirs again, still absent at 90s and
+        // they are thrown out of the room completely — a bot
+        // takes the seat and the match continues for the rest.
         let absent_deadline = seats
             .iter()
             .filter_map(|s| s.absent_since())
@@ -878,6 +887,12 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 }
             }
             Some(TableCmd::Connect { seat, tx }) => {
+                // Removed seat (90s away / third light): it is a
+                // persona bot now. A late reconnect must not
+                // reattach to it or receive its hand.
+                if seats.get(seat as usize).map_or(true, |s| s.is_bot()) {
+                    continue;
+                }
                 if let Some(s) = seats.get_mut(seat as usize) {
                     s.tx = Some(tx);
                     s.connected = true;
@@ -1157,66 +1172,97 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 }
             }
             None => {
-                // Timer fired. If a human is still absent, the
-                // reconnect window expired: close the match
-                // (refund via supervisor) instead of letting
-                // bots play it out without them.
+                // Timer fired while a human is absent: their
+                // 90s window expired. Remove every expired
+                // absent player from the room completely (bot
+                // takes the seat, no re-entry, no refund); a
+                // later-absent player keeps their own deadline
+                // and the match stays paused for them.
                 if seats.iter().any(|s| s.absent_since().is_some()) {
-                    aborted = true;
-                    let msg = ServerMsg::error(
-                        "match_aborted_away",
-                        "بازی متوقف و بسته شد چون یکی از بازیکن‌ها برنگشت؛ ورودی‌ت برگشت",
-                    )
-                    .to_wire();
-                    for s in seats.iter() {
-                        if let Some(tx) = &s.tx {
-                            let _ = tx.try_send(msg.clone());
+                    let now = Instant::now();
+                    let expired: Vec<u8> = seats
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            s.absent_since().is_some_and(|t| {
+                                t + spawn.config.reconnect_window <= now
+                            })
+                        })
+                        .map(|(i, _)| i as u8)
+                        .collect();
+                    for seat in expired {
+                        remove_player_from_room(
+                            &spawn,
+                            &mut seats,
+                            seat,
+                            "۹۰ ثانیه برنگشتی؛ از این اتاق خارج شدی",
+                        )
+                        .await;
+                    }
+                    // If the turn seat was just converted to a
+                    // bot, do not make everyone wait out the
+                    // frozen human remainder: cap it at the
+                    // bot's normal think time.
+                    if let (Some(remaining), Some(turn)) =
+                        (paused_remaining, state.turn_seat())
+                    {
+                        if seats
+                            .get(turn.index())
+                            .map_or(false, |s| s.bot_controlled())
+                        {
+                            if let Some(dur) = turn_wake_duration(
+                                &state,
+                                &seats,
+                                turn_timeout,
+                                &spawn.config,
+                                move_no,
+                            ) {
+                                paused_remaining = Some(remaining.min(dur));
+                            }
                         }
                     }
-                    break;
+                    resume_clock(
+                        &mut paused_remaining,
+                        &state,
+                        &seats,
+                        &mut turn_since,
+                        turn_timeout,
+                        &spawn.config,
+                        move_no,
+                    );
+                    broadcast(&spawn, game, &state, &seats, serde_json::json!([]), None, turn_deadline_ms(&state, &seats, turn_since, turn_timeout));
+                    continue;
                 }
                 let Some(seat) = state.turn_seat() else {
                     continue;
                 };
                 let bot_controlled = seats.get(seat.index()).map_or(true, |s| s.bot_controlled());
                 if !bot_controlled {
-                    // Human turn timer expired (owner 2026-12-18,
-                    // final rule): before expiry the game never
-                    // plays for the user; at expiry a bot takes
-                    // the seat permanently, the user becomes a
-                    // spectator (watch/leave only, no kri, no
-                    // moves, no prize even if the bot wins), and
-                    // the match continues for everyone else.
-                    let s = &mut seats[seat.index()];
-                    s.consecutive_timeouts += 1;
-                    // 30s turn timer, three lights (owner
-                    // 2026-12-18): expiry 1 and 2 are warnings
-                    // (one light goes dark, a bot plays that one
-                    // move professionally so the game never
-                    // stalls); expiry 3 removes the user — bot
-                    // owns the seat, spectator only, no reward.
-                    if s.consecutive_timeouts >= 3 {
-                        s.spectator = true;
-                        s.afk = true;
-                    }
-                    if let Some(tx) = &s.tx {
-                        let (code, text) = if s.spectator {
-                            (
-                                "spectator",
-                                "هر سه چراغت خاموش شد؛ ربات جات بازی می‌کنه و تو فقط تماشاچی هستی، پاداشی هم نمی‌گیری",
-                            )
-                        } else if s.consecutive_timeouts == 1 {
-                            (
-                                "turn_warning",
-                                "اخطار اول: وقتت تموم شد و یه چراغت خاموش شد؛ ربات این حرکت رو جات زد",
-                            )
+                    // Human 15s turn timer expired (owner
+                    // 2026-12-27: each light is 15s). Expiry 1
+                    // and 2 darken one light and a bot plays
+                    // that one move so the game never stalls;
+                    // expiry 3 throws the player out of the
+                    // room completely — no spectator seat, a
+                    // persona bot owns the seat, no prize.
+                    seats[seat.index()].consecutive_timeouts += 1;
+                    let timeouts = seats[seat.index()].consecutive_timeouts;
+                    if timeouts >= 3 {
+                        remove_player_from_room(
+                            &spawn,
+                            &mut seats,
+                            seat.0,
+                            "هر سه چراغت خاموش شد؛ از این اتاق خارج شدی",
+                        )
+                        .await;
+                    } else if let Some(tx) = &seats[seat.index()].tx {
+                        let text = if timeouts == 1 {
+                            "اخطار اول: وقتت تموم شد و یه چراغت خاموش شد؛ ربات این حرکت رو جات زد"
                         } else {
-                            (
-                                "turn_warning",
-                                "اخطار دوم: یه چراغ دیگه خاموش شد؛ دفعه بعد از بازی خارج می‌شی",
-                            )
+                            "اخطار دوم: یه چراغ دیگه خاموش شد؛ دفعه بعد از اتاق خارج می‌شی"
                         };
-                        let _ = tx.try_send(ServerMsg::error(code, text).to_wire());
+                        let _ = tx
+                            .try_send(ServerMsg::error("turn_warning", text).to_wire());
                     }
                 }
                 let source = if bot_controlled { "bot" } else { "timeout" };
@@ -1295,27 +1341,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         }
     }
 
-    if aborted {
-        let players: Vec<serde_json::Value> = seats
-            .iter()
-            .map(|s| match &s.assignment {
-                SeatAssignment::Bot(_) => serde_json::json!("bot"),
-                SeatAssignment::Human { user_id, .. } if !s.spectator => {
-                    serde_json::json!(user_id)
-                }
-                // Spectator: recorded as a bot seat so no prize
-                // and no rating reward can reach them.
-                SeatAssignment::Human { .. } => serde_json::json!("bot"),
-            })
-            .collect();
-        let _ = spawn
-            .supervisor_tx
-            .send(ActorEvent::MatchAborted {
-                room_id: spawn.room_id,
-                players,
-            })
-            .await;
-    } else if state.is_over() {
+    if state.is_over() {
         let players: Vec<serde_json::Value> = seats
             .iter()
             .map(|s| match &s.assignment {
@@ -1351,6 +1377,60 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
             .await;
     }
     Ok(())
+}
+
+
+/// Persona not already seated at this table, so a converted
+/// seat never duplicates another persona (same rule as
+/// voluntary leaving in the registry).
+fn unused_persona(seats: &[ActorSeat]) -> usize {
+    let seated: Vec<usize> = seats.iter().filter_map(|s| s.persona()).collect();
+    (0..crate::personas::PERSONAS.len())
+        .find(|idx| !seated.contains(idx))
+        .unwrap_or(0)
+}
+
+/// Throws a human out of the room completely (owner
+/// 2026-12-27): short message to their socket, seat becomes an
+/// unused persona bot, and the supervisor is told so the
+/// registry marks them departed (no re-entry, no refund, no
+/// prize/rating). Play continues for everyone else.
+async fn remove_player_from_room(
+    spawn: &SpawnMeta,
+    seats: &mut [ActorSeat],
+    seat: u8,
+    message_fa: &str,
+) {
+    let Some(s) = seats.get_mut(seat as usize) else {
+        return;
+    };
+    let SeatAssignment::Human { user_id, .. } = s.assignment else {
+        return;
+    };
+    if let Some(tx) = &s.tx {
+        let _ = tx
+            .try_send(ServerMsg::error("removed_from_room", message_fa).to_wire());
+    }
+    let persona_idx = unused_persona(seats);
+    let s = &mut seats[seat as usize];
+    s.assignment = SeatAssignment::Bot(persona_idx);
+    s.spectator = false;
+    s.afk = false;
+    s.consecutive_timeouts = 0;
+    s.tx = None;
+    s.connected = true;
+    s.disconnected_at = None;
+    s.away_since = None;
+    s.muted.clear();
+    let _ = spawn
+        .supervisor_tx
+        .send(ActorEvent::PlayerRemoved {
+            room_id: spawn.room_id,
+            seat,
+            user_id,
+            persona_idx,
+        })
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1537,9 +1617,9 @@ fn send_to(seats: &[ActorSeat], seat: u8, msg: &ServerMsg) {
 /// Opening ceremony/deal duration on the client, plus a small
 /// buffer, before the first turn clock may start. Mirrors the
 /// Android animations: Hokm ace-draw = 1.4s explanation +
-/// (up to 2 flips/player x 0.8s) + 2s ace/crown pause; Shelem =
-/// 1.6s start text + packet deal (4 packets/player x 125ms);
-/// Haft = 1.6s start text + packet deal (4/player x 110ms).
+/// (2 flips/player × 0.8s) + 2s ace/crown pause; Shelem =
+/// 1.6s start text + packet deal (4 packets/player × 125ms);
+/// Haft = 1.6s start text + packet deal (4/player × 110ms).
 fn opening_ceremony_grace(game: GameKind, player_count: u8) -> Duration {
     let players = u64::from(player_count.max(1));
     let ms = match game {
@@ -1622,7 +1702,7 @@ fn resume_clock(
 }
 
 /// Absolute turn-timer deadline (unix ms) for the client countdown.
-/// Computed from when the turn actually began — never "now + 30s" on
+/// Computed from when the turn actually began — never "now + 15s" on
 /// every broadcast, which reset the visible ring on each presence /
 /// resync heartbeat so the countdown never ran down (owner
 /// 2026-12-18: «چرا تایمر نذاشتی که چراغا بسوزه»). None only
@@ -1846,16 +1926,17 @@ mod tests {
         }
     }
 
-    /// Owner 2026-12-18: online 30s turn timer + three lights in
-    /// every game. With a 50ms clock a silent human must collect
-    /// warning 1, then 2 (a bot plays each expired move), then 3 —
-    /// spectator, bot owns the seat. The broadcast deadline must
-    /// also be absolute (not reset to now+timeout per broadcast).
+    /// Owner 2026-12-27: each online light is 15s (50ms here).
+    /// A silent human collects warning 1, then 2 (a bot plays
+    /// each expired move), then the third expiry throws them
+    /// out of the room completely — no spectator seat. The
+    /// broadcast deadline must also be absolute (not reset to
+    /// now+timeout per broadcast).
     #[tokio::test]
-    async fn turn_timer_burns_three_lights_then_spectator_all_games() {
+    async fn turn_timer_burns_three_lights_then_removed_all_games() {
         for game in [GameKind::Hokm, GameKind::Shelem, GameKind::Haft] {
             let (tx, mut rx) = mpsc::channel::<String>(1024);
-            let (sup_tx, _sup_rx) = mpsc::channel::<ActorEvent>(16);
+            let (sup_tx, mut sup_rx) = mpsc::channel::<ActorEvent>(16);
             let mut config = ServerConfig::default();
             config.bot_delay = Duration::from_millis(5);
             config.opening_grace_override = Some(Duration::ZERO);
@@ -1882,13 +1963,13 @@ mod tests {
                 initial_tx: vec![Some(tx), None, None, None],
                 config,
                 supervisor_tx: sup_tx,
-                bot_profile: BotProfile::new(),
+            bot_profile: BotProfile::new(),
             });
             let mut seen_warnings: Vec<u64> = Vec::new();
-            let mut spectator = false;
+            let mut removed = false;
             let mut first_deadline: Option<i64> = None;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            while tokio::time::Instant::now() < deadline && !spectator {
+            while tokio::time::Instant::now() < deadline && !removed {
                 let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
                     .await
                     .expect("table keeps sending state")
@@ -1897,12 +1978,12 @@ mod tests {
                 if v["type"] == "state" {
                     if let Some(d) = v["turn_deadline_ms"].as_i64() {
                         // Absolute deadline: never more than the
-                        // 50ms clock (+ start grace) ahead of now.
+                        // 50ms clock ahead of now (grace overridden to zero here).
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap()
                             .as_millis() as i64;
-                        assert!(d - now_ms <= 2_600, "{game:?} deadline reset: {d} vs {now_ms}");
+                        assert!(d - now_ms <= 100, "{game:?} deadline reset: {d} vs {now_ms}");
                         first_deadline.get_or_insert(d);
                     }
                     if let Some(w) = v["seats"][0]["warnings"].as_u64() {
@@ -1910,18 +1991,25 @@ mod tests {
                             seen_warnings.push(w);
                         }
                     }
-                    spectator = v["spectator"].as_bool().unwrap_or(false);
-                    if spectator {
-                        // Spectator must never be told it is
-                        // their turn, even when the bot playing
-                        // their seat is on turn.
-                        assert_eq!(v["your_turn"], false, "{game:?} spectator your_turn");
-                        assert!(v.get("turn_deadline_ms").is_none(), "{game:?} spectator deadline");
-                    }
+                    assert_eq!(
+                        v["spectator"].as_bool().unwrap_or(false),
+                        false,
+                        "{game:?} no spectator seat under the new rule"
+                    );
+                } else if v["type"] == "error" && v["code"] == "removed_from_room" {
+                    removed = true;
                 }
             }
-            assert_eq!(seen_warnings, vec![1, 2, 3], "{game:?} lights burn in order");
-            assert!(spectator, "{game:?} third expiry makes spectator");
+            assert_eq!(seen_warnings, vec![1, 2], "{game:?} first two lights burn in order");
+            assert!(removed, "{game:?} third expiry removes from room");
+            let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+                .await
+                .expect("supervisor event")
+                .expect("channel open");
+            assert!(
+                matches!(event, ActorEvent::PlayerRemoved { seat: 0, .. }),
+                "{game:?} supervisor told of removal, got {event:?}"
+            );
         }
     }
 
@@ -2080,11 +2168,12 @@ mod tests {
     }
 
     /// A human seat spawned without a live socket (dropped in
-    /// the queue / at the start moment) pauses the match and
-    /// aborts after the reconnect window — it never burns
-    /// turn lights as a dead seat.
+    /// the queue / at the start moment) pauses the match, then
+    /// is removed from the room after the return window (90s
+    /// in production) — it never burns turn lights as a dead
+    /// seat, and the match continues for everyone else.
     #[tokio::test]
-    async fn dead_seat_at_spawn_pauses_and_aborts_without_burning_lights() {
+    async fn dead_seat_at_spawn_pauses_then_removed_without_burning_lights() {
         let (tx, mut rx) = mpsc::channel::<String>(1024);
         let (sup_tx, mut sup_rx) = mpsc::channel::<ActorEvent>(16);
         let mut config = ServerConfig::default();
@@ -2129,14 +2218,94 @@ mod tests {
         assert_eq!(v["type"], "state");
         assert_eq!(v["seats"][0]["connected"], false);
         assert_eq!(v["seats"][0]["warnings"], 0);
-        // Past several 50ms turn clocks: abort, not spectator.
+        // Past several 50ms turn clocks: removal, not spectator
+        // and not a whole-match abort.
         let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
             .await
             .expect("supervisor event")
             .expect("channel open");
         assert!(
-            matches!(event, ActorEvent::MatchAborted { .. }),
-            "dead seat aborts after reconnect window, got {event:?}"
+            matches!(event, ActorEvent::PlayerRemoved { seat: 0, .. }),
+            "dead seat removed after return window, got {event:?}"
         );
+        // Observer's match continues with a persona in seat 0.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut continued = false;
+        while tokio::time::Instant::now() < deadline && !continued {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("match continues")
+                .expect("channel open");
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            if v["type"] == "state"
+                && v["seats"][0]["connected"] == true
+                && v["seats"][0]["display_name"] != "قطع‌شده"
+            {
+                assert_eq!(v["seats"][0]["warnings"], 0);
+                continued = true;
+            }
+        }
+        assert!(continued, "match continues after removal");
+    }
+
+    /// Owner 2026-12-27 defaults: 90s to return from another
+    /// app, 15s per turn light.
+    #[test]
+    fn online_away_and_light_defaults() {
+        let config = ServerConfig::default();
+        assert_eq!(config.reconnect_window, Duration::from_secs(90));
+        assert_eq!(config.default_turn_timeout, Duration::from_secs(15));
+    }
+
+    /// Backgrounded (presence away) past the window: removed
+    /// from the room. Back inside the window: seat kept.
+    #[tokio::test]
+    async fn away_past_window_removed_back_inside_keeps_seat() {
+        // Still away at expiry -> removed.
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) =
+            spawn_human_table(50, Duration::from_millis(400), vec![Some(tx.clone()), None, None, None]);
+        cmd.send(TableCmd::Presence { seat: 0, away: true, tx: tx.clone() })
+            .await
+            .unwrap();
+        let mut removed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !removed {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("table keeps sending")
+                .expect("channel open");
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            removed = v["type"] == "error" && v["code"] == "removed_from_room";
+        }
+        assert!(removed, "away past window is removed");
+        let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+            .await
+            .expect("supervisor event")
+            .expect("channel open");
+        assert!(matches!(event, ActorEvent::PlayerRemoved { seat: 0, .. }));
+
+        // Back inside the window -> no removal.
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) =
+            spawn_human_table(600, Duration::from_millis(400), vec![Some(tx.clone()), None, None, None]);
+        cmd.send(TableCmd::Presence { seat: 0, away: true, tx: tx.clone() })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cmd.send(TableCmd::Presence { seat: 0, away: false, tx: tx.clone() })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            sup_rx.try_recv().is_err(),
+            "return inside the window must not remove the player"
+        );
+        cmd.send(TableCmd::Resync { seat: 0, tx: tx.clone() })
+            .await
+            .unwrap();
+        let (state, _remaining) = recv_state_with_deadline(&mut rx).await;
+        assert_eq!(state["seats"][0]["connected"], true);
+        assert_eq!(state["seats"][0]["display_name"], "مهران");
     }
 }

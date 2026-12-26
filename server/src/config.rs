@@ -16,8 +16,9 @@ pub struct ServerConfig {
     pub default_turn_timeout: Duration,
     /// Delay before a bot / AFK / disconnected seat moves.
     pub bot_delay: Duration,
-    /// How long a disconnected player may reconnect before the seat is
-    /// treated as AFK for the rest of the match.
+    /// How long a backgrounded/disconnected player may return
+    /// before being removed from the room completely (owner
+    /// 2026-12-27: 90s, then thrown out — no spectator seat).
     pub reconnect_window: Duration,
     /// Consecutive turn timeouts before a seat is marked AFK.
     pub max_consecutive_timeouts: u32,
@@ -28,7 +29,7 @@ pub struct ServerConfig {
     /// Test override for the opening ceremony grace before the
     /// first turn clock starts. `None` in production: the grace
     /// is derived from the game/player count so the ace-draw /
-    /// dealing animation never consumes the 30s turn timer.
+    /// dealing animation never consumes the 15s turn timer.
     pub opening_grace_override: Option<Duration>,
     /// Per-user WebSocket message bucket: (burst capacity, refill/sec).
     pub user_rate: (f64, f64),
@@ -78,9 +79,9 @@ impl Default for ServerConfig {
             bind_addr: "0.0.0.0:8080".to_string(),
             jwt_secret: "dev-only-secret-change-me".to_string(),
             jwt_ttl: Duration::from_secs(30 * 24 * 3600),
-            default_turn_timeout: Duration::from_secs(30),
+            default_turn_timeout: Duration::from_secs(15),
             bot_delay: Duration::from_millis(1200),
-            reconnect_window: Duration::from_secs(60),
+            reconnect_window: Duration::from_secs(90),
             max_consecutive_timeouts: 3,
             fixed_seed: None,
             opening_grace_override: None,
