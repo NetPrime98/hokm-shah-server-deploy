@@ -3,90 +3,240 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>مدیریت حکم شاه</title>
 <style>
-body{font-family:Tahoma,system-ui,sans-serif;background:#0b2e35;color:#f5ecd7;margin:0;padding:16px}
-h1{color:#e8c15a;font-size:22px} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.card{background:#11424d;border:1px solid #1f6a7a;border-radius:12px;padding:14px}
-.card b{font-size:26px;color:#fff;display:block}.card span{color:#bcd8dd;font-size:13px}
-input,button,textarea{padding:9px;border-radius:8px;border:1px solid #1f6a7a;font-family:inherit}
-button{background:#e8c15a;color:#123;font-weight:bold;cursor:pointer}
-table{width:100%;border-collapse:collapse;margin-top:12px;background:#11424d}
-th,td{padding:8px;border-bottom:1px solid #1f6a7a;text-align:right;font-size:13px}
-.ban{background:#c0392b;color:#fff}.ok{background:#2e8b57;color:#fff}
+*{box-sizing:border-box}body{font-family:Tahoma,system-ui,sans-serif;background:#08262e;color:#f5ecd7;margin:0;padding:14px}
+h1{color:#e8c15a;font-size:22px;margin:6px 0}h2{color:#e8c15a;font-size:17px;margin:18px 0 8px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}
+.card{background:#0f3d49;border:1px solid #1f6a7a;border-radius:14px;padding:14px;box-shadow:0 4px 14px #0006}
+.card b{font-size:25px;color:#fff;display:block}.card span{color:#bcd8dd;font-size:13px}
+input,button,textarea,select{padding:9px;border-radius:9px;border:1px solid #1f6a7a;font-family:inherit;background:#0b3540;color:#f5ecd7}
+button{background:#e8c15a;color:#123;font-weight:bold;cursor:pointer;border:none}
+button.ghost{background:#155263;color:#f5ecd7}button.ban{background:#c0392b;color:#fff}button.ok{background:#2e8b57;color:#fff}
+table{width:100%;border-collapse:collapse;margin-top:10px;background:#0f3d49;border-radius:12px;overflow:hidden}
+th,td{padding:8px;border-bottom:1px solid #1f6a7a;text-align:right;font-size:13px;vertical-align:top}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:12px 0}.tabs button{background:#155263;color:#f5ecd7}
+.tabs button.on{background:#e8c15a;color:#123}
 #login{max-width:360px;margin:60px auto}.muted{color:#9fc3ca;font-size:12px}
+.badge{background:#c0392b;color:#fff;border-radius:20px;padding:1px 8px;font-size:11px}
+.badge.gold{background:#e8c15a;color:#123}.badge.green{background:#2e8b57}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+canvas{width:100%;height:180px;background:#0b3540;border-radius:12px}
+dialog{background:#0f3d49;color:#f5ecd7;border:1px solid #e8c15a;border-radius:16px;max-width:92vw;width:640px;max-height:88vh;overflow:auto}
+dialog::backdrop{background:#000a}
+.preview{border:1px dashed #e8c15a;border-radius:12px;padding:12px;background:#0b3540}
+@media(max-width:640px){th:nth-child(4),td:nth-child(4){display:none}.card b{font-size:20px}}
 </style></head><body>
 <div id="login" class="card"><h1>مدیریت حکم شاه 👑</h1>
 <p class="muted">رمز مدیریت را وارد کن.</p>
 <input id="token" type="password" placeholder="رمز مدیریت" style="width:92%">
 <p><button onclick="enter()">ورود</button></p><p id="err" style="color:#ff9c9c"></p></div>
 <div id="panel" style="display:none">
-<h1>مدیریت حکم شاه 👑 <button onclick="load()" style="float:left">تازه‌سازی</button></h1>
+<h1>مدیریت حکم شاه 👑 <button class="ghost" onclick="loadAll()" style="float:left">تازه‌سازی</button></h1>
+<div class="tabs" id="tabs"></div>
+
+<section id="tab-dash">
 <div class="grid" id="stats"></div>
-<p class="muted">نصب فعال = دستگاه‌هایی که در ۳۰ روز اخیر وارد بازی شده‌اند. آمار بازی‌های این سرور است؛ بازی‌های سرور دیگر جدا شمرده می‌شوند.</p>
-<h2>خبرها ✉️</h2>
-<div class="card">
-<input id="newsTitle" placeholder="عنوان خبر" maxlength="120" style="width:92%"><br><br>
-<textarea id="newsBody" placeholder="متن خبر برای کاربران" maxlength="2000" rows="4" style="width:92%"></textarea>
-<p><button onclick="sendNews()">بفرست برای کاربران</button> <span id="newsMsg" class="muted"></span></p>
-<div id="newsList"></div>
-</div>
-<h2>کاربران</h2>
-<input id="q" placeholder="جست‌وجو: نام کاربری، نام یا ایمیل" style="width:60%">
+<h2>روند ۱۴ روز اخیر 📈</h2>
+<div class="row"><select id="trendKind" onchange="drawTrend()">
+<option value="new_users">کاربر تازه</option><option value="matches">بازی تمام‌شده</option>
+<option value="shahi_issued">شاهی داده‌شده</option></select></div>
+<canvas id="trend" width="900" height="220"></canvas>
+<h2>اقتصاد شاهی 🪙</h2><div class="grid" id="economy"></div>
+<h2>شاهی همگانی</h2><div class="card">
+<div class="row"><input id="bulkDelta" type="number" placeholder="مقدار (+ یا -)" style="width:130px">
+<select id="bulkAudience"><option value="all">همه کاربران</option>
+<option value="registered">فقط ثبت‌نام‌شده‌ها</option><option value="active7">فعال‌های ۷ روز</option></select>
+<input id="bulkNote" placeholder="دلیل (مثلاً جایزه جشنواره)" style="flex:1;min-width:160px">
+<button onclick="bulkShahi()">بفرست</button><span id="bulkMsg" class="muted"></span></div>
+<p class="muted">به مسدودها داده نمی‌شود؛ همه در سابقه مدیریت ثبت می‌شود.</p></div>
+</section>
+
+<section id="tab-users" style="display:none">
+<div class="row"><input id="q" placeholder="جست‌وجو: نام کاربری، نام یا ایمیل" style="flex:1;min-width:180px">
+<select id="filter"><option value="all">همه</option><option value="registered">ثبت‌نام‌شده</option>
+<option value="guest">مهمان</option><option value="active7">فعال ۷ روز</option><option value="banned">مسدود</option></select>
+<select id="sort"><option value="newest">تازه‌ترین</option><option value="oldest">قدیمی‌ترین</option>
+<option value="last_seen">آخرین ورود</option><option value="shahi">بیشترین شاهی</option>
+<option value="points">بیشترین امتیاز</option><option value="wins">بیشترین برد</option></select>
 <button onclick="users()">جست‌وجو</button>
+<button class="ghost" onclick="exportCsv()">خروجی اکسل (CSV)</button></div>
 <table><thead><tr><th>نام کاربری</th><th>نام</th><th>شاهی</th><th>امتیاز</th><th>برد/باخت</th><th>عضویت</th><th>آخرین ورود</th><th>مدیریت</th></tr></thead>
 <tbody id="rows"></tbody></table>
+<div class="row"><button class="ghost" onclick="page(-1)">قبلی</button>
+<span id="pageInfo" class="muted"></span><button class="ghost" onclick="page(1)">بعدی</button></div>
+</section>
+
+<section id="tab-news" style="display:none">
+<h2>نامه‌ها ✉️</h2><div class="card">
+<input id="newsTitle" placeholder="عنوان خبر" maxlength="120" style="width:96%"><br><br>
+<textarea id="newsBody" placeholder="متن خبر برای کاربران" maxlength="2000" rows="4" style="width:96%"></textarea>
+<div class="row"><label class="muted">انتشار بعد از (ساعت، خالی=الان)</label>
+<input id="newsDelay" type="number" min="0" style="width:90px">
+<label class="muted">حذف خودکار بعد از (روز، خالی=همیشگی)</label>
+<input id="newsExpire" type="number" min="0" style="width:90px"></div>
+<h3>پیش‌نمایش نامه</h3><div class="preview"><b id="pvTitle">عنوان خبر</b><p id="pvBody" class="muted">متن خبر…</p></div>
+<p><button onclick="sendNews()">بفرست برای کاربران</button> <span id="newsMsg" class="muted"></span></p>
+<div id="newsList"></div></div>
+</section>
+
+<section id="tab-reports" style="display:none"><h2>گزارش‌های کاربران 🚩</h2><div id="reports"></div></section>
+
+<section id="tab-live" style="display:none"><h2>الان توی بازی 🟢</h2>
+<div class="grid" id="liveStats"></div><h2>آنلاین‌ها</h2><div id="onlineList"></div>
+<h2>اتاق‌ها</h2><div id="roomList"></div></section>
+
+<section id="tab-logs" style="display:none"><h2>لاگ خطاهای بازی 🐞</h2>
+<div class="row"><input id="logQ" placeholder="جست‌وجو در لاگ" style="flex:1">
+<button onclick="logs()">تازه‌سازی</button></div><div id="logList"></div></section>
+
+<section id="tab-audit" style="display:none"><h2>سابقه کارهای مدیریت 🧾</h2><div id="auditList"></div></section>
 </div>
+
+<dialog id="detail"><button class="ghost" onclick="detail.close()" style="float:left">بستن</button>
+<div id="detailBody"></div></dialog>
+
 <script>
-let T=sessionStorage.getItem('admin_token')||'';
+let T=sessionStorage.getItem('admin_token')||'',offset=0,trendData=[];
+const $=id=>document.getElementById(id);
 const fa=n=>Number(n||0).toLocaleString('fa-IR');
-const dt=t=>t?new Date(t*1000).toLocaleDateString('fa-IR'):'—';
-async function api(path,opt={}){opt.headers={...(opt.headers||{}),'x-admin-token':encodeURIComponent(T),'content-type':'application/json'};
- const r=await fetch(path,opt); if(!r.ok) throw new Error(r.status); return r.json();}
-async function enter(){T=document.getElementById('token').value.trim();
- try{await api('/admin/api/stats');sessionStorage.setItem('admin_token',T);show();}
- catch(e){document.getElementById('err').textContent=
-  e.message==='401'?'رمز درست نیست.':'سرور جواب نداد؛ چند لحظه دیگر دوباره بزن.';}}
-function show(){document.getElementById('login').style.display='none';
- document.getElementById('panel').style.display='block';load();}
-async function load(){let s;try{s=await api('/admin/api/stats');}
- catch(e){sessionStorage.removeItem('admin_token');T='';
-  document.getElementById('panel').style.display='none';
-  document.getElementById('login').style.display='block';return;}
- const items=[['نصب فعال (۳۰ روز)',s.active_30d],['فعال ۷ روز',s.active_7d],
- ['کل نصب‌ها',s.device_installs],['کل کاربران',s.total_users],
- ['کاربر ثبت‌نام‌شده',s.registered_users],['کاربر امروز',s.new_today],
- ['آنلاین الان',s.online_now],['کل بازی‌ها',s.total_matches],
- ['بازی امروز',s.matches_today],['حکم',s.matches_hokm],['شلم',s.matches_shelem],
- ['هفت‌وچهار',s.matches_haft],['کل شاهی کاربران',s.total_shahi],
- ['مسدودشده',s.banned_users],['گزارش‌ها',s.reports]];
- document.getElementById('stats').innerHTML=items.map(([k,v])=>
-  `<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');users();news();}
+const dt=t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—';
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-async function users(){const q=encodeURIComponent(document.getElementById('q').value);
- const d=await api('/admin/api/users?q='+q+'&limit=100');
- document.getElementById('rows').innerHTML=d.users.map(u=>`<tr>
- <td>${esc(u.username||'—')}${u.banned?' 🚫':''}</td><td>${esc(u.display_name)}</td>
- <td>${fa(u.balance_shahi)}</td><td>${fa(u.points)}</td><td>${fa(u.wins)}/${fa(u.losses)}</td>
- <td>${dt(u.created_at)}</td><td>${dt(u.last_seen_at)}</td>
- <td><button onclick="shahi('${u.id}')">شاهی ±</button>
+async function api(path,opt={}){opt.headers={...(opt.headers||{}),'x-admin-token':encodeURIComponent(T),'content-type':'application/json'};
+ const r=await fetch(path,opt);if(!r.ok)throw new Error(r.status);return r.json();}
+const TABS=[['dash','داشبورد 📊'],['users','کاربران 👥'],['news','نامه‌ها ✉️'],['reports','گزارش‌ها 🚩'],['live','زنده 🟢'],['logs','لاگ‌ها 🐞'],['audit','سابقه 🧾']];
+$('tabs').innerHTML=TABS.map(([k,v])=>`<button data-t="${k}" onclick="showTab('${k}')">${v}</button>`).join('');
+function showTab(k){TABS.forEach(([x])=>$('tab-'+x).style.display=x===k?'block':'none');
+ document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===k));
+ if(k==='reports')reports();if(k==='live')live();if(k==='logs')logs();if(k==='audit')audit();if(k==='news')news();}
+async function enter(){T=$('token').value.trim();
+ try{await api('/admin/api/stats');sessionStorage.setItem('admin_token',T);show();}
+ catch(e){$('err').textContent=e.message==='401'?'رمز درست نیست.':'سرور جواب نداد؛ چند لحظه دیگر دوباره بزن.';}}
+function show(){$('login').style.display='none';$('panel').style.display='block';showTab('dash');loadAll();}
+async function loadAll(){let s;try{s=await api('/admin/api/stats');}
+ catch(e){sessionStorage.removeItem('admin_token');location.reload();return;}
+ const items=[['آنلاین الان',s.online_now],['فعال امروز',s.active_today],
+ ['نصب فعال (۳۰ روز)',s.active_30d],['فعال ۷ روز',s.active_7d],
+ ['کل نصب‌ها',s.device_installs],['کل کاربران',s.total_users],
+ ['ثبت‌نام‌شده',s.registered_users],['کاربر امروز',s.new_today],
+ ['تازه ۷ روز',s.new_7d],['تازه ۳۰ روز',s.new_30d],
+ ['کل بازی‌ها',s.total_matches],['بازی امروز',s.matches_today],
+ ['بازی ۷ روز',s.matches_7d],['حکم',s.matches_hokm],['شلم',s.matches_shelem],
+ ['هفت‌وچهار',s.matches_haft],['دوستی‌ها',s.friendships],
+ ['نامه‌ها',s.news_count],['گزارش باز',s.reports_open],['مسدودشده',s.banned_users]];
+ $('stats').innerHTML=items.map(([k,v])=>`<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');
+ const eco=[['کل شاهی کاربران',s.total_shahi],['شاهی داده‌شده',s.shahi_issued],
+ ['شاهی خرج‌شده',s.shahi_spent],['دعوت موفق',s.referrals],['خرید فروشگاه',s.purchases]];
+ $('economy').innerHTML=eco.map(([k,v])=>`<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');
+ try{trendData=(await api('/admin/api/trends?days=14')).days;drawTrend();}catch(e){}
+ users();news();}
+function drawTrend(){const c=$('trend'),x=c.getContext('2d'),kind=$('trendKind').value;
+ x.clearRect(0,0,c.width,c.height);if(!trendData.length)return;
+ const max=Math.max(1,...trendData.map(d=>d[kind])),w=c.width/trendData.length;
+ trendData.forEach((d,i)=>{const h=(d[kind]/max)*160;
+  x.fillStyle='#e8c15a';x.fillRect(i*w+6,190-h,w-12,h);
+  x.fillStyle='#f5ecd7';x.font='13px Tahoma';x.textAlign='center';
+  x.fillText(fa(d[kind]),i*w+w/2,182-h);
+  x.fillStyle='#9fc3ca';x.fillText(new Date(d.day*1000).toLocaleDateString('fa-IR',{day:'numeric',month:'numeric'}),i*w+w/2,210);});}
+async function users(){const q=encodeURIComponent($('q').value);
+ const d=await api(`/admin/api/users?q=${q}&limit=50&offset=${offset}&sort=${$('sort').value}&filter=${$('filter').value}`);
+ $('pageInfo').textContent=`از ${fa(offset+1)} تا ${fa(offset+d.users.length)}`;
+ $('rows').innerHTML=d.users.map(u=>`<tr>
+ <td>${esc(u.username||'—')}${u.banned?' <span class="badge">مسدود</span>':''}</td>
+ <td>${esc(u.display_name)}<br><span class="muted">${esc(u.email||'')} ${u.gender==='male'?'مرد':u.gender==='female'?'بانو':''}</span></td>
+ <td>${fa(u.balance_shahi)}</td><td>${fa(u.points)}</td>
+ <td>${fa(u.wins)}/${fa(u.losses)}</td><td>${dt(u.created_at)}</td><td>${dt(u.last_seen_at)}</td>
+ <td><button class="ghost" onclick="detailUser('${u.id}')">جزئیات</button>
+ <button onclick="shahi('${u.id}')">شاهی ±</button>
  <button class="${u.banned?'ok':'ban'}" onclick="ban('${u.id}',${!u.banned})">${u.banned?'رفع مسدودی':'مسدود'}</button></td></tr>`).join('');}
+function page(d){offset=Math.max(0,offset+d*50);users();}
+async function detailUser(id){const d=await api('/admin/api/users/'+id),u=d.user;
+ const gameFa={hokm:'حکم',shelem:'شلم',haft:'هفت‌وچهار'};
+ $('detailBody').innerHTML=`<h2>${esc(u.username||u.display_name)}</h2>
+ <p>نام: ${esc(u.display_name)} | ایمیل: ${esc(u.email||'—')} | ${u.gender==='male'?'مرد':u.gender==='female'?'بانو':'نامشخص'}<br>
+ شاهی: ${fa(u.balance_shahi)} | امتیاز: ${fa(u.points)} | برد/باخت: ${fa(u.wins)}/${fa(u.losses)}<br>
+ زنجیره برد: ${fa(u.streak)} (بهترین ${fa(u.best_streak)}) | دوست: ${fa(u.friends_count)} |
+ آیتم فروشگاه: ${fa(u.inventory_count)} | گزارش علیه او: ${fa(u.reports_against)}<br>
+ عضویت: ${dt(u.created_at)} | آخرین ورود: ${dt(u.last_seen_at)}
+ ${u.banned?`<br><span class="badge">مسدود</span> ${esc(u.ban_reason||'')} ${u.ban_until?'تا '+dt(u.ban_until):'همیشگی'}`:''}</p>
+ <h3>آیتم‌ها</h3><p>${d.inventory.map(esc).join('، ')||'—'}</p>
+ <h3>آخرین بازی‌ها</h3>${d.recent_matches.map(m=>`<p>${gameFa[m.game]||esc(m.game)} — ${dt(m.finished_at)} — نتیجه ${esc(JSON.stringify(m.scores))}</p>`).join('')||'<p class="muted">بازی ثبت‌شده‌ای نیست.</p>'}
+ <h3>دفتر شاهی</h3><table><tr><th>مقدار</th><th>دلیل</th><th>موجودی بعدش</th><th>وقت</th></tr>
+ ${d.ledger.map(e=>`<tr><td>${fa(e.delta_shahi)}</td><td>${esc(e.reason)}</td><td>${fa(e.balance_after)}</td><td>${dt(e.created_at)}</td></tr>`).join('')}</table>`;
+ $('detail').showModal();}
 async function shahi(id){const v=prompt('چقدر شاهی؟ مثبت یعنی بده، منفی یعنی کم کن');if(!v)return;
- await api('/admin/api/users/'+id+'/shahi',{method:'POST',body:JSON.stringify({delta:parseInt(v)})});load();}
-async function ban(id,b){if(!confirm(b?'این کاربر مسدود شود؟':'مسدودی برداشته شود؟'))return;
- await api('/admin/api/users/'+id+'/ban',{method:'POST',body:JSON.stringify({banned:b})});users();}
-async function news(){try{const d=await api('/admin/api/news');
- document.getElementById('newsList').innerHTML=d.news.length?d.news.map(n=>
- `<p><b>${esc(n.title)}</b> <span class="muted">${dt(n.created_at)}</span><br>${esc(n.body)}<br>
- <button class="ban" onclick="delNews('${n.id}')">حذف خبر</button></p>`).join('')
+ const note=prompt('دلیلش چیه؟ (اختیاری)')||'';
+ await api('/admin/api/users/'+id+'/shahi',{method:'POST',body:JSON.stringify({delta:parseInt(v),note})});loadAll();}
+async function bulkShahi(){const delta=parseInt($('bulkDelta').value);
+ if(!delta||!confirm(`به این گروه ${fa(delta)} شاهی داده شود؟`))return;
+ $('bulkMsg').textContent='در حال انجام…';
+ try{const r=await api('/admin/api/bulk-shahi',{method:'POST',body:JSON.stringify(
+  {delta,audience:$('bulkAudience').value,note:$('bulkNote').value})});
+  $('bulkMsg').textContent=`انجام شد: ${fa(r.done)} نفر، رد شد: ${fa(r.skipped)}`;loadAll();}
+ catch(e){$('bulkMsg').textContent='نشد؛ دوباره امتحان کن.';}}
+async function ban(id,banned){let reason='',days=null;
+ if(banned){reason=prompt('دلیل مسدودی؟')||'';
+  const d=prompt('چند روز؟ خالی یعنی همیشگی');days=d?parseInt(d):null;}
+ if(!confirm(banned?'این کاربر مسدود شود؟':'مسدودی برداشته شود؟'))return;
+ await api('/admin/api/users/'+id+'/ban',{method:'POST',body:JSON.stringify({banned,reason,days})});loadAll();}
+async function exportCsv(){const r=await fetch('/admin/api/export/users.csv',
+ {headers:{'x-admin-token':encodeURIComponent(T)}});if(!r.ok){alert('خروجی نشد');return;}
+ const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());
+ a.download='users.csv';a.click();}
+$('newsTitle').oninput=e=>$('pvTitle').textContent=e.target.value||'عنوان خبر';
+$('newsBody').oninput=e=>$('pvBody').textContent=e.target.value||'متن خبر…';
+async function news(){try{const d=await api('/admin/api/news'),now=Date.now()/1000;
+ $('newsList').innerHTML=d.news.length?d.news.map(n=>{
+  const state=n.expires_at&&n.expires_at<now?'<span class="badge">تمام‌شده</span>'
+   :n.publish_at&&n.publish_at>now?'<span class="badge gold">زمان‌بندی‌شده</span>'
+   :'<span class="badge green">زنده</span>';
+  return `<p><b>${esc(n.title)}</b> ${state} <span class="muted">${dt(n.created_at)}
+  ${n.publish_at?'| انتشار '+dt(n.publish_at):''}${n.expires_at?'| پایان '+dt(n.expires_at):''}</span><br>
+  ${esc(n.body)}<br><button class="ban" onclick="delNews('${n.id}')">حذف خبر</button></p>`;}).join('')
  :'<p class="muted">هنوز خبری نفرستادی.</p>';}catch(e){}}
-async function sendNews(){const title=document.getElementById('newsTitle').value.trim();
- const body=document.getElementById('newsBody').value.trim();
- const msg=document.getElementById('newsMsg');
- if(!title||!body){msg.textContent='عنوان و متن خبر رو بنویس.';return;}
- try{await api('/admin/api/news',{method:'POST',body:JSON.stringify({title,body})});
- document.getElementById('newsTitle').value='';document.getElementById('newsBody').value='';
- msg.textContent='خبر رفت برای کاربران ✅';news();}
- catch(e){msg.textContent='نشد؛ دوباره امتحان کن.';}}
+async function sendNews(){const title=$('newsTitle').value.trim(),body=$('newsBody').value.trim();
+ if(!title||!body){$('newsMsg').textContent='عنوان و متن را بنویس.';return;}
+ try{await api('/admin/api/news',{method:'POST',body:JSON.stringify({title,body,
+   publish_in_hours:parseInt($('newsDelay').value)||null,
+   expires_in_days:parseInt($('newsExpire').value)||null})});
+  $('newsMsg').textContent='خبر رفت برای کاربران ✅';
+  $('newsTitle').value='';$('newsBody').value='';news();}
+ catch(e){$('newsMsg').textContent='فرستادن خبر نشد.';}}
 async function delNews(id){if(!confirm('این خبر حذف شود؟'))return;
  await api('/admin/api/news/'+id,{method:'DELETE'});news();}
+async function reports(){const d=await api('/admin/api/reports');
+ const st={open:'<span class="badge">باز</span>',resolved:'<span class="badge green">رسیدگی شد</span>',dismissed:'<span class="badge gold">رد شد</span>'};
+ $('reports').innerHTML=d.reports.length?`<table><tr><th>گزارش‌دهنده</th><th>گزارش‌شده</th><th>دلیل</th><th>وقت</th><th>وضعیت</th><th></th></tr>
+ ${d.reports.map(r=>`<tr><td>${esc(r.reporter_name)}</td><td>${esc(r.reported_name||'—')}</td>
+ <td>${esc(r.reason||'—')}</td><td>${dt(r.created_at)}</td><td>${st[r.status]||esc(r.status)}</td>
+ <td><button class="ok" onclick="reportStatus('${r.id}','resolved')">رسیدگی شد</button>
+ <button class="ghost" onclick="reportStatus('${r.id}','dismissed')">رد کن</button></td></tr>`).join('')}</table>`
+ :'<p class="muted">گزارشی نیست 🎉</p>';}
+async function reportStatus(id,status){await api('/admin/api/reports/'+id,
+ {method:'POST',body:JSON.stringify({status})});reports();loadAll();}
+async function live(){const d=await api('/admin/api/live');
+ const playing=d.rooms.filter(r=>r.status==='playing').length;
+ $('liveStats').innerHTML=[['آنلاین',d.online.length],['اتاق‌ها',d.rooms.length],
+ ['در حال بازی',playing],['در صف',d.queued]]
+ .map(([k,v])=>`<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');
+ $('onlineList').innerHTML=d.online.length?d.online.map(u=>`<span class="badge gold">${esc(u.name)}</span> `).join('')
+ :'<p class="muted">کسی آنلاین نیست.</p>';
+ const gameFa={hokm:'حکم',shelem:'شلم',haft:'هفت‌وچهار'};
+ $('roomList').innerHTML=d.rooms.length?`<table><tr><th>بازی</th><th>وضعیت</th><th>آدم</th><th>ربات</th><th>ورودی</th><th>کد</th></tr>
+ ${d.rooms.map(r=>`<tr><td>${gameFa[r.game]||esc(r.game)}</td>
+ <td>${r.status==='playing'?'در حال بازی':r.status==='waiting'?'در انتظار':'تمام‌شده'}</td>
+ <td>${fa(r.humans)}</td><td>${fa(r.bots)}</td><td>${fa(r.stake_entry)}</td><td>${esc(r.code||'—')}</td></tr>`).join('')}</table>`
+ :'<p class="muted">اتاقی نیست.</p>';}
+async function logs(){try{const d=await api('/admin/api/logs?limit=100');
+ const rows=d.logs||d.items||d||[];const q=$('logQ').value.trim();
+ const shown=rows.filter(l=>!q||JSON.stringify(l).includes(q));
+ $('logList').innerHTML=shown.length?shown.map(l=>`<div class="card" style="margin:8px 0">
+  <b style="font-size:14px">${esc(l.category||'')} — ${esc(l.level||'')}</b>
+  <span class="muted">${dt(l.created_at)} ${esc(l.app_version||'')} ${esc(l.device_model||'')}</span>
+  <p>${esc(l.message||'')}</p></div>`).join('')
+ :'<p class="muted">لاگی نیست 🎉</p>';}
+ catch(e){$('logList').innerHTML='<p class="muted">لاگ روی این سرور در دسترس نیست.</p>';}}
+async function audit(){const d=await api('/admin/api/audit');
+ $('auditList').innerHTML=d.audit.length?`<table><tr><th>کار</th><th>جزئیات</th><th>وقت</th></tr>
+ ${d.audit.map(a=>`<tr><td>${esc(a.action)}</td><td>${esc(a.detail)}</td><td>${dt(a.created_at)}</td></tr>`).join('')}</table>`
+ :'<p class="muted">هنوز کاری ثبت نشده.</p>';}
 if(T)show();
 </script></body></html>

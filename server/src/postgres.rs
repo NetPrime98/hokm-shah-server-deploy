@@ -4,7 +4,7 @@
 
 use crate::client_logs::{LogRecord, LogRepository, MAX_LIST_LIMIT, MAX_ROWS, RETENTION_SECS};
 use crate::repo::{
-    AdminRepository, AdminStats, AdminUser, MatchRecord, MatchRepository, RepoError,
+    AdminAudit, AdminMatch, AdminReport, AdminRepository, AdminStats, AdminTrendDay, AdminUser, AdminUserDetail, MatchRecord, MatchRepository, RepoError,
     NewsItem, RepoResult, UserRecord, UserRepository,
 };
 use async_trait::async_trait;
@@ -42,6 +42,7 @@ impl PostgresRepo {
             include_str!("../migrations/0011_shop_catalog_seed.sql"),
             include_str!("../migrations/0012_bot_learning.sql"),
             include_str!("../migrations/0013_news.sql"),
+            include_str!("../migrations/0014_admin_pro.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -977,16 +978,28 @@ impl AdminRepository for PostgresRepo {
              (SELECT COUNT(*) FROM users WHERE last_seen_at >= $1) AS active_7d, \
              (SELECT COUNT(*) FROM users WHERE last_seen_at >= $2) AS active_30d, \
              (SELECT COUNT(*) FROM users WHERE created_at >= $3) AS new_today, \
-             (SELECT COUNT(*) FROM users WHERE banned_at IS NOT NULL) AS banned_users, \
+             (SELECT COUNT(*) FROM users WHERE banned_at IS NOT NULL AND (ban_until IS NULL OR ban_until > $4)) AS banned_users, \
              (SELECT COUNT(*) FROM matches) AS total_matches, \
              (SELECT COUNT(*) FROM matches WHERE finished_at >= $3) AS matches_today, \
              (SELECT COUNT(*) FROM matches WHERE game='hokm') AS matches_hokm, \
              (SELECT COUNT(*) FROM matches WHERE game='shelem') AS matches_shelem, \
              (SELECT COUNT(*) FROM matches WHERE game='haft') AS matches_haft, \
              (SELECT COALESCE(SUM(balance_shahi),0)::bigint FROM wallets) AS total_shahi, \
-             (SELECT COUNT(*) FROM reports) AS reports",
+             (SELECT COUNT(*) FROM reports) AS reports, \
+             (SELECT COUNT(*) FROM users WHERE last_seen_at >= $3) AS active_today, \
+             (SELECT COUNT(*) FROM users WHERE created_at >= $1) AS new_7d, \
+             (SELECT COUNT(*) FROM users WHERE created_at >= $2) AS new_30d, \
+             (SELECT COUNT(*) FROM matches WHERE finished_at >= $1) AS matches_7d, \
+             (SELECT COUNT(*) FROM matches WHERE finished_at >= $2) AS matches_30d, \
+             (SELECT COALESCE(SUM(delta_shahi),0)::bigint FROM wallet_ledger WHERE delta_shahi > 0) AS shahi_issued, \
+             (SELECT COALESCE(SUM(-delta_shahi),0)::bigint FROM wallet_ledger WHERE delta_shahi < 0) AS shahi_spent, \
+             (SELECT COUNT(*) FROM wallet_ledger WHERE reason='referral') AS referrals, \
+             (SELECT COUNT(*) FROM wallet_ledger WHERE reason='shop_purchase') AS purchases, \
+             (SELECT COUNT(*) FROM friendships) AS friendships, \
+             (SELECT COUNT(*) FROM news) AS news_count, \
+             (SELECT COUNT(*) FROM reports WHERE COALESCE(status,'open')='open') AS reports_open",
         )
-        .bind(now - 7 * 86_400).bind(now - 30 * 86_400).bind(day)
+        .bind(now - 7 * 86_400).bind(now - 30 * 86_400).bind(day).bind(now)
         .fetch_one(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         Ok(AdminStats {
             total_users: row.get("total_users"),
@@ -1003,26 +1016,60 @@ impl AdminRepository for PostgresRepo {
             matches_haft: row.get("matches_haft"),
             total_shahi: row.get("total_shahi"),
             reports: row.get("reports"),
+            active_today: row.get("active_today"),
+            new_7d: row.get("new_7d"),
+            new_30d: row.get("new_30d"),
+            matches_7d: row.get("matches_7d"),
+            matches_30d: row.get("matches_30d"),
+            shahi_issued: row.get("shahi_issued"),
+            shahi_spent: row.get("shahi_spent"),
+            referrals: row.get("referrals"),
+            purchases: row.get("purchases"),
+            friendships: row.get("friendships"),
+            news_count: row.get("news_count"),
+            reports_open: row.get("reports_open"),
         })
     }
-    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64)
+    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64, sort: &str, filter: &str)
         -> RepoResult<Vec<AdminUser>> {
         let pattern = format!("%{}%", query.to_lowercase());
-        let rows = sqlx::query(
+        let order = match sort {
+            "shahi" => "balance_shahi DESC",
+            "points" => "points DESC",
+            "wins" => "wins DESC",
+            "last_seen" => "u.last_seen_at DESC NULLS LAST",
+            "oldest" => "u.created_at ASC",
+            _ => "u.created_at DESC",
+        };
+        let now = crate::repo::now_unix();
+        let sql = format!(
             "SELECT u.id, u.username, u.display_name, u.email, u.avatar_id, \
-             u.created_at, u.last_seen_at, (u.banned_at IS NOT NULL) AS banned, \
+             u.created_at, u.last_seen_at, \
+             (u.banned_at IS NOT NULL AND (u.ban_until IS NULL OR u.ban_until > {now})) AS banned, \
+             u.ban_reason, u.ban_until, \
              COALESCE(w.balance_shahi,0) AS balance_shahi, \
              COALESCE(r.points,1000) AS points, COALESCE(r.wins,0) AS wins, \
-             COALESCE(r.losses,0) AS losses \
+             COALESCE(r.losses,0) AS losses, COALESCE(r.streak,0) AS streak, \
+             COALESCE(r.best_streak,0) AS best_streak, \
+             (SELECT COUNT(*) FROM inventory i WHERE i.user_id = u.id) AS inventory_count, \
+             (SELECT COUNT(*) FROM friendships f WHERE f.user_a = u.id OR f.user_b = u.id) AS friends_count, \
+             (SELECT COUNT(*) FROM reports rp WHERE rp.reported_user_id = u.id) AS reports_against \
              FROM users u \
              LEFT JOIN wallets w ON w.user_id = u.id \
              LEFT JOIN player_ratings r ON r.user_id = u.id \
-             WHERE $1 = '%%' OR lower(COALESCE(u.username,'')) LIKE $1 \
+             WHERE ($1 = '%%' OR lower(COALESCE(u.username,'')) LIKE $1 \
                 OR lower(u.display_name) LIKE $1 \
-                OR lower(COALESCE(u.email,'')) LIKE $1 \
-             ORDER BY u.created_at DESC LIMIT $2 OFFSET $3",
-        )
-        .bind(pattern).bind(limit.clamp(1, 200)).bind(offset.max(0))
+                OR lower(COALESCE(u.email,'')) LIKE $1) \
+             AND CASE $4 \
+                WHEN 'registered' THEN u.username IS NOT NULL \
+                WHEN 'guest' THEN u.username IS NULL \
+                WHEN 'banned' THEN u.banned_at IS NOT NULL \
+                WHEN 'active7' THEN u.last_seen_at >= {active7} \
+                ELSE TRUE END \
+             ORDER BY {order} LIMIT $2 OFFSET $3",
+            active7 = now - 7 * 86_400);
+        let rows = sqlx::query(&sql)
+        .bind(pattern).bind(limit.clamp(1, 5000)).bind(offset.max(0)).bind(filter)
         .fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         Ok(rows.iter().map(|row| AdminUser {
             id: row.get("id"), username: row.get("username"),
@@ -1033,19 +1080,119 @@ impl AdminRepository for PostgresRepo {
             balance_shahi: row.get("balance_shahi"),
             points: row.get("points"), wins: row.get("wins"),
             losses: row.get("losses"),
+            gender: crate::repo::avatar_gender(row.get("avatar_id")).map(|g| g.to_string()),
+            streak: row.get("streak"), best_streak: row.get("best_streak"),
+            ban_reason: row.try_get("ban_reason").ok().flatten(),
+            ban_until: row.try_get("ban_until").ok().flatten(),
+            inventory_count: row.get("inventory_count"),
+            friends_count: row.get("friends_count"),
+            reports_against: row.get("reports_against"),
         }).collect())
     }
-    async fn admin_set_banned(&self, id: Uuid, banned: bool) -> RepoResult<bool> {
+    async fn admin_trends(&self, now: i64, days: i64) -> RepoResult<Vec<AdminTrendDay>> {
+        let days = days.clamp(1, 90);
+        let today = now - now.rem_euclid(86_400);
+        let mut out = Vec::new();
+        for i in (0..days).rev() {
+            let day = today - i * 86_400;
+            let row = sqlx::query(
+                "SELECT (SELECT COUNT(*) FROM users WHERE created_at >= $1 AND created_at < $2) AS new_users, \
+                 (SELECT COUNT(*) FROM matches WHERE finished_at >= $1 AND finished_at < $2) AS matches, \
+                 (SELECT COALESCE(SUM(delta_shahi),0)::bigint FROM wallet_ledger \
+                  WHERE delta_shahi > 0 AND created_at >= $1 AND created_at < $2) AS shahi_issued",
+            ).bind(day).bind(day + 86_400)
+            .fetch_one(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+            out.push(AdminTrendDay { day, new_users: row.get("new_users"),
+                matches: row.get("matches"), shahi_issued: row.get("shahi_issued") });
+        }
+        Ok(out)
+    }
+    async fn admin_user_detail(&self, id: Uuid) -> RepoResult<Option<AdminUserDetail>> {
+        let users = self.admin_list_users("", 5000, 0, "newest", "all").await?;
+        let Some(user) = users.into_iter().find(|u| u.id == id) else { return Ok(None) };
+        let ledger_rows = sqlx::query(
+            "SELECT id, user_id, delta_shahi, balance_after, reason, reference, created_at \
+             FROM wallet_ledger WHERE user_id = $1 ORDER BY created_at DESC LIMIT 50",
+        ).bind(id).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        let ledger = ledger_rows.iter().map(|row| crate::repo::LedgerEntry {
+            id: row.get("id"), user_id: row.get("user_id"),
+            delta_shahi: row.get("delta_shahi"), balance_after: row.get("balance_after"),
+            reason: row.get("reason"), reference: row.try_get("reference").ok().flatten(),
+            created_at: row.get("created_at"),
+        }).collect();
+        let inv_rows = sqlx::query("SELECT item_id FROM inventory WHERE user_id = $1 ORDER BY acquired_at")
+            .bind(id).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        let inventory = inv_rows.iter().map(|r| r.get::<String, _>("item_id")).collect();
+        let match_rows = sqlx::query(
+            "SELECT id, game, winner_team, scores, started_at, finished_at FROM matches \
+             WHERE players::text LIKE $1 ORDER BY finished_at DESC LIMIT 20",
+        ).bind(format!("%{id}%")).fetch_all(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        let recent_matches = match_rows.iter().map(|row| AdminMatch {
+            id: row.get("id"), game: row.get("game"),
+            winner_team: row.try_get("winner_team").ok().flatten(),
+            scores: row.get("scores"), started_at: row.get("started_at"),
+            finished_at: row.get("finished_at"),
+        }).collect();
+        Ok(Some(AdminUserDetail { user, ledger, inventory, recent_matches }))
+    }
+    async fn admin_reports(&self, limit: i64) -> RepoResult<Vec<AdminReport>> {
+        let rows = sqlx::query(
+            "SELECT r.id, r.reporter_user_id, r.reported_user_id, r.reason, \
+             COALESCE(r.status,'open') AS status, r.created_at, \
+             COALESCE(ru.username, ru.display_name, '') AS reporter_name, \
+             COALESCE(tu.username, tu.display_name) AS reported_name \
+             FROM reports r \
+             LEFT JOIN users ru ON ru.id = r.reporter_user_id \
+             LEFT JOIN users tu ON tu.id = r.reported_user_id \
+             ORDER BY r.created_at DESC LIMIT $1",
+        ).bind(limit.clamp(1, 500)).fetch_all(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|row| AdminReport {
+            id: row.get("id"), reporter_user_id: row.get("reporter_user_id"),
+            reporter_name: row.get("reporter_name"),
+            reported_user_id: row.try_get("reported_user_id").ok().flatten(),
+            reported_name: row.try_get("reported_name").ok().flatten(),
+            reason: row.try_get("reason").ok().flatten(),
+            status: row.get("status"), created_at: row.get("created_at"),
+        }).collect())
+    }
+    async fn admin_set_report_status(&self, id: Uuid, status: &str) -> RepoResult<bool> {
+        let res = sqlx::query("UPDATE reports SET status = $2 WHERE id = $1")
+            .bind(id).bind(status).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn admin_audit_list(&self, limit: i64) -> RepoResult<Vec<AdminAudit>> {
+        let rows = sqlx::query(
+            "SELECT id, action, detail, created_at FROM admin_audit ORDER BY created_at DESC LIMIT $1",
+        ).bind(limit.clamp(1, 500)).fetch_all(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|row| AdminAudit {
+            id: row.get("id"), action: row.get("action"),
+            detail: row.get("detail"), created_at: row.get("created_at"),
+        }).collect())
+    }
+    async fn admin_audit_add(&self, action: &str, detail: &str) -> RepoResult<()> {
+        sqlx::query("INSERT INTO admin_audit (id, action, detail, created_at) VALUES ($1,$2,$3,$4)")
+            .bind(Uuid::new_v4()).bind(action).bind(detail).bind(crate::repo::now_unix())
+            .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn admin_set_banned(&self, id: Uuid, banned: bool, reason: Option<&str>, until: Option<i64>) -> RepoResult<bool> {
         let res = sqlx::query(
-            "UPDATE users SET banned_at = CASE WHEN $2 THEN $3 ELSE NULL END WHERE id = $1",
-        ).bind(id).bind(banned).bind(crate::repo::now_unix())
+            "UPDATE users SET banned_at = CASE WHEN $2 THEN $3 ELSE NULL END, \
+             ban_reason = CASE WHEN $2 THEN $4 ELSE NULL END, \
+             ban_until = CASE WHEN $2 THEN $5 ELSE NULL END WHERE id = $1",
+        ).bind(id).bind(banned).bind(crate::repo::now_unix()).bind(reason).bind(until)
         .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         Ok(res.rows_affected() > 0)
     }
     async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool> {
         let row = sqlx::query(
-            "SELECT (banned_at IS NOT NULL) AS banned FROM users WHERE id = $1",
-        ).bind(id).fetch_optional(&self.pool).await
+            "SELECT (banned_at IS NOT NULL AND (ban_until IS NULL OR ban_until > $2)) AS banned \
+             FROM users WHERE id = $1",
+        ).bind(id).bind(crate::repo::now_unix()).fetch_optional(&self.pool).await
         .map_err(|e| RepoError(e.to_string()))?;
         Ok(row.map(|r| r.get::<bool, _>("banned")).unwrap_or(false))
     }
@@ -1056,8 +1203,25 @@ impl AdminRepository for PostgresRepo {
         Ok(())
     }
     async fn list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>> {
+        let now = crate::repo::now_unix();
         let rows = sqlx::query(
-            "SELECT id, title, body, created_at FROM news \
+            "SELECT id, title, body, created_at, publish_at, expires_at FROM news \
+             WHERE COALESCE(publish_at, created_at) <= $2 \
+               AND (expires_at IS NULL OR expires_at > $2) \
+             ORDER BY created_at DESC LIMIT $1",
+        )
+        .bind(limit.clamp(1, 100)).bind(now)
+        .fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|row| NewsItem {
+            id: row.get("id"), title: row.get("title"),
+            body: row.get("body"), created_at: row.get("created_at"),
+            publish_at: row.try_get("publish_at").ok().flatten(),
+            expires_at: row.try_get("expires_at").ok().flatten(),
+        }).collect())
+    }
+    async fn admin_list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>> {
+        let rows = sqlx::query(
+            "SELECT id, title, body, created_at, publish_at, expires_at FROM news \
              ORDER BY created_at DESC LIMIT $1",
         )
         .bind(limit.clamp(1, 100))
@@ -1065,19 +1229,24 @@ impl AdminRepository for PostgresRepo {
         Ok(rows.iter().map(|row| NewsItem {
             id: row.get("id"), title: row.get("title"),
             body: row.get("body"), created_at: row.get("created_at"),
+            publish_at: row.try_get("publish_at").ok().flatten(),
+            expires_at: row.try_get("expires_at").ok().flatten(),
         }).collect())
     }
-    async fn create_news(&self, title: &str, body: &str) -> RepoResult<NewsItem> {
+    async fn create_news(&self, title: &str, body: &str, publish_at: Option<i64>, expires_at: Option<i64>) -> RepoResult<NewsItem> {
         let item = NewsItem {
             id: Uuid::new_v4(),
             title: title.to_string(),
             body: body.to_string(),
             created_at: crate::repo::now_unix(),
+            publish_at, expires_at,
         };
         sqlx::query(
-            "INSERT INTO news (id, title, body, created_at) VALUES ($1, $2, $3, $4)",
+            "INSERT INTO news (id, title, body, created_at, publish_at, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(item.id).bind(&item.title).bind(&item.body).bind(item.created_at)
+        .bind(item.publish_at).bind(item.expires_at)
         .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         Ok(item)
     }

@@ -416,6 +416,18 @@ pub struct AdminStats {
     pub matches_haft: i64,
     pub total_shahi: i64,
     pub reports: i64,
+    pub active_today: i64,
+    pub new_7d: i64,
+    pub new_30d: i64,
+    pub matches_7d: i64,
+    pub matches_30d: i64,
+    pub shahi_issued: i64,
+    pub shahi_spent: i64,
+    pub referrals: i64,
+    pub purchases: i64,
+    pub friendships: i64,
+    pub news_count: i64,
+    pub reports_open: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +444,35 @@ pub struct AdminUser {
     pub points: i64,
     pub wins: i64,
     pub losses: i64,
+    pub gender: Option<String>,
+    pub streak: i64,
+    pub best_streak: i64,
+    pub ban_reason: Option<String>,
+    pub ban_until: Option<i64>,
+    pub inventory_count: i64,
+    pub friends_count: i64,
+    pub reports_against: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminTrendDay { pub day: i64, pub new_users: i64, pub matches: i64, pub shahi_issued: i64 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminReport {
+    pub id: Uuid, pub reporter_user_id: Uuid, pub reporter_name: String,
+    pub reported_user_id: Option<Uuid>, pub reported_name: Option<String>,
+    pub reason: Option<String>, pub status: String, pub created_at: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminAudit { pub id: Uuid, pub action: String, pub detail: String, pub created_at: i64 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminMatch {
+    pub id: Uuid, pub game: String, pub winner_team: Option<i16>,
+    pub scores: serde_json::Value, pub started_at: i64, pub finished_at: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminUserDetail {
+    pub user: AdminUser, pub ledger: Vec<LedgerEntry>,
+    pub inventory: Vec<String>, pub recent_matches: Vec<AdminMatch>,
 }
 
 /// One announcement in the news inbox (owner 2026-12-27).
@@ -441,18 +482,27 @@ pub struct NewsItem {
     pub title: String,
     pub body: String,
     pub created_at: i64,
+    pub publish_at: Option<i64>,
+    pub expires_at: Option<i64>,
 }
 
 #[async_trait]
 pub trait AdminRepository: Send + Sync {
     async fn admin_stats(&self, now: i64) -> RepoResult<AdminStats>;
-    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64)
+    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64, sort: &str, filter: &str)
         -> RepoResult<Vec<AdminUser>>;
-    async fn admin_set_banned(&self, id: Uuid, banned: bool) -> RepoResult<bool>;
+    async fn admin_trends(&self, now: i64, days: i64) -> RepoResult<Vec<AdminTrendDay>>;
+    async fn admin_user_detail(&self, id: Uuid) -> RepoResult<Option<AdminUserDetail>>;
+    async fn admin_reports(&self, limit: i64) -> RepoResult<Vec<AdminReport>>;
+    async fn admin_set_report_status(&self, id: Uuid, status: &str) -> RepoResult<bool>;
+    async fn admin_audit_list(&self, limit: i64) -> RepoResult<Vec<AdminAudit>>;
+    async fn admin_audit_add(&self, action: &str, detail: &str) -> RepoResult<()>;
+    async fn admin_set_banned(&self, id: Uuid, banned: bool, reason: Option<&str>, until: Option<i64>) -> RepoResult<bool>;
     async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool>;
     async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()>;
     async fn list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>>;
-    async fn create_news(&self, title: &str, body: &str) -> RepoResult<NewsItem>;
+    async fn admin_list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>>;
+    async fn create_news(&self, title: &str, body: &str, publish_at: Option<i64>, expires_at: Option<i64>) -> RepoResult<NewsItem>;
     async fn delete_news(&self, id: Uuid) -> RepoResult<bool>;
 }
 
@@ -483,6 +533,9 @@ pub struct InMemoryRepo {
     bot_learning_applied: Mutex<std::collections::HashSet<Uuid>>,
     last_seen: Mutex<HashMap<Uuid, i64>>,
     banned: Mutex<std::collections::HashSet<Uuid>>,
+    ban_info: Mutex<HashMap<Uuid, (Option<String>, Option<i64>)>>,
+    report_status: Mutex<HashMap<Uuid, String>>,
+    audit: Mutex<Vec<AdminAudit>>,
     news: Mutex<Vec<NewsItem>>,
 }
 
@@ -1015,8 +1068,12 @@ impl AdminRepository for InMemoryRepo {
         let users = self.users.lock().expect("repo lock");
         let matches = self.matches.lock().expect("repo lock");
         let last = self.last_seen.lock().expect("repo lock");
+        let ledger = self.ledger.lock().expect("repo lock");
         let day = now - now.rem_euclid(86_400);
         let count_game = |g: &str| matches.values().filter(|m| m.game == g).count() as i64;
+        let banned_now = self.banned.lock().expect("repo lock").iter()
+            .filter(|id| self.ban_info.lock().expect("repo lock").get(id)
+                .and_then(|(_, u)| *u).map(|u| u > now).unwrap_or(true)).count() as i64;
         Ok(AdminStats {
             total_users: users.len() as i64,
             registered_users: users.values().filter(|u| u.username.is_some()).count() as i64,
@@ -1024,7 +1081,7 @@ impl AdminRepository for InMemoryRepo {
             active_7d: last.values().filter(|&&t| t >= now - 7 * 86_400).count() as i64,
             active_30d: last.values().filter(|&&t| t >= now - 30 * 86_400).count() as i64,
             new_today: users.values().filter(|u| u.created_at >= day).count() as i64,
-            banned_users: self.banned.lock().expect("repo lock").len() as i64,
+            banned_users: banned_now,
             total_matches: matches.len() as i64,
             matches_today: matches.values().filter(|m| m.finished_at >= day).count() as i64,
             matches_hokm: count_game("hokm"),
@@ -1032,64 +1089,195 @@ impl AdminRepository for InMemoryRepo {
             matches_haft: count_game("haft"),
             total_shahi: self.wallets.lock().expect("repo lock").values().sum(),
             reports: self.reports.lock().expect("repo lock").len() as i64,
+            active_today: last.values().filter(|&&t| t >= day).count() as i64,
+            new_7d: users.values().filter(|u| u.created_at >= now - 7 * 86_400).count() as i64,
+            new_30d: users.values().filter(|u| u.created_at >= now - 30 * 86_400).count() as i64,
+            matches_7d: matches.values().filter(|m| m.finished_at >= now - 7 * 86_400).count() as i64,
+            matches_30d: matches.values().filter(|m| m.finished_at >= now - 30 * 86_400).count() as i64,
+            shahi_issued: ledger.iter().filter(|e| e.delta_shahi > 0).map(|e| e.delta_shahi).sum(),
+            shahi_spent: ledger.iter().filter(|e| e.delta_shahi < 0).map(|e| -e.delta_shahi).sum(),
+            referrals: ledger.iter().filter(|e| e.reason == "referral").count() as i64,
+            purchases: ledger.iter().filter(|e| e.reason == "shop_purchase").count() as i64,
+            friendships: 0,
+            news_count: self.news.lock().expect("repo lock").len() as i64,
+            reports_open: self.reports.lock().expect("repo lock").iter()
+                .filter(|r| self.report_status.lock().expect("repo lock").get(&r.id)
+                    .map(|s| s == "open").unwrap_or(true)).count() as i64,
         })
     }
-    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64)
+    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64, sort: &str, filter: &str)
         -> RepoResult<Vec<AdminUser>> {
         let q = query.to_lowercase();
+        let now = now_unix();
         let users = self.users.lock().expect("repo lock");
         let wallets = self.wallets.lock().expect("repo lock");
         let ratings = self.ratings.lock().expect("repo lock");
         let last = self.last_seen.lock().expect("repo lock");
         let banned = self.banned.lock().expect("repo lock");
+        let ban_info = self.ban_info.lock().expect("repo lock");
+        let inventory = self.inventory.lock().expect("repo lock");
+        let reports = self.reports.lock().expect("repo lock");
         let mut rows: Vec<AdminUser> = users.values()
             .filter(|u| q.is_empty()
                 || u.username.as_deref().unwrap_or("").to_lowercase().contains(&q)
                 || u.display_name.to_lowercase().contains(&q)
                 || u.email.as_deref().unwrap_or("").to_lowercase().contains(&q))
+            .filter(|u| match filter {
+                "registered" => u.username.is_some(),
+                "guest" => u.username.is_none(),
+                "banned" => banned.contains(&u.id),
+                "active7" => last.get(&u.id).map(|&t| t >= now - 7 * 86_400).unwrap_or(false),
+                _ => true,
+            })
             .map(|u| {
                 let r = ratings.get(&u.id);
+                let (ban_reason, ban_until) = ban_info.get(&u.id).cloned().unwrap_or((None, None));
                 AdminUser {
                     id: u.id, username: u.username.clone(),
                     display_name: u.display_name.clone(), email: u.email.clone(),
                     avatar_id: u.avatar_id, created_at: u.created_at,
                     last_seen_at: last.get(&u.id).copied(),
-                    banned: banned.contains(&u.id),
+                    banned: banned.contains(&u.id)
+                        && ban_until.map(|t| t > now).unwrap_or(true),
                     balance_shahi: wallets.get(&u.id).copied().unwrap_or(0),
                     points: r.map(|r| r.points).unwrap_or(1000),
                     wins: r.map(|r| r.wins).unwrap_or(0),
                     losses: r.map(|r| r.losses).unwrap_or(0),
+                    gender: avatar_gender(u.avatar_id).map(|g| g.to_string()),
+                    streak: r.map(|r| r.streak).unwrap_or(0),
+                    best_streak: r.map(|r| r.best_streak).unwrap_or(0),
+                    ban_reason, ban_until,
+                    inventory_count: inventory.get(&u.id).map(|v| v.len() as i64).unwrap_or(0),
+                    friends_count: 0,
+                    reports_against: reports.iter()
+                        .filter(|x| x.reported_user_id == Some(u.id)).count() as i64,
                 }
             }).collect();
-        rows.sort_by_key(|r| -r.created_at);
+        match sort {
+            "shahi" => rows.sort_by_key(|r| -r.balance_shahi),
+            "points" => rows.sort_by_key(|r| -r.points),
+            "wins" => rows.sort_by_key(|r| -r.wins),
+            "last_seen" => rows.sort_by_key(|r| -r.last_seen_at.unwrap_or(0)),
+            "oldest" => rows.sort_by_key(|r| r.created_at),
+            _ => rows.sort_by_key(|r| -r.created_at),
+        }
         Ok(rows.into_iter().skip(offset.max(0) as usize)
-            .take(limit.clamp(1, 200) as usize).collect())
+            .take(limit.clamp(1, 5000) as usize).collect())
     }
-    async fn admin_set_banned(&self, id: Uuid, banned: bool) -> RepoResult<bool> {
+    async fn admin_trends(&self, now: i64, days: i64) -> RepoResult<Vec<AdminTrendDay>> {
+        let days = days.clamp(1, 90);
+        let today = now - now.rem_euclid(86_400);
+        let users = self.users.lock().expect("repo lock");
+        let matches = self.matches.lock().expect("repo lock");
+        let ledger = self.ledger.lock().expect("repo lock");
+        Ok((0..days).rev().map(|i| {
+            let day = today - i * 86_400;
+            AdminTrendDay {
+                day,
+                new_users: users.values().filter(|u| u.created_at >= day && u.created_at < day + 86_400).count() as i64,
+                matches: matches.values().filter(|m| m.finished_at >= day && m.finished_at < day + 86_400).count() as i64,
+                shahi_issued: ledger.iter().filter(|e| e.delta_shahi > 0 && e.created_at >= day && e.created_at < day + 86_400).map(|e| e.delta_shahi).sum(),
+            }
+        }).collect())
+    }
+    async fn admin_user_detail(&self, id: Uuid) -> RepoResult<Option<AdminUserDetail>> {
+        let users = self.admin_list_users("", 5000, 0, "newest", "all").await?;
+        let Some(user) = users.into_iter().find(|u| u.id == id) else { return Ok(None) };
+        let mut ledger: Vec<LedgerEntry> = self.ledger.lock().expect("repo lock").iter()
+            .filter(|e| e.user_id == id).cloned().collect();
+        ledger.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        ledger.truncate(50);
+        let mut recent: Vec<AdminMatch> = self.matches.lock().expect("repo lock").values()
+            .filter(|m| human_seats(&m.players).iter().any(|(_, u)| *u == id))
+            .map(|m| AdminMatch { id: m.id, game: m.game.clone(), winner_team: m.winner_team,
+                scores: m.scores.clone(), started_at: m.started_at, finished_at: m.finished_at })
+            .collect();
+        recent.sort_by(|a, b| b.finished_at.cmp(&a.finished_at));
+        recent.truncate(20);
+        Ok(Some(AdminUserDetail {
+            user, ledger,
+            inventory: self.inventory.lock().expect("repo lock").get(&id).cloned().unwrap_or_default(),
+            recent_matches: recent,
+        }))
+    }
+    async fn admin_reports(&self, limit: i64) -> RepoResult<Vec<AdminReport>> {
+        let users = self.users.lock().expect("repo lock");
+        let name = |id: Option<Uuid>| id.and_then(|i| users.get(&i))
+            .map(|u| u.username.clone().unwrap_or_else(|| u.display_name.clone()));
+        let mut rows: Vec<AdminReport> = self.reports.lock().expect("repo lock").iter().map(|r| AdminReport {
+            id: r.id, reporter_user_id: r.reporter_user_id,
+            reporter_name: name(Some(r.reporter_user_id)).unwrap_or_default(),
+            reported_user_id: r.reported_user_id, reported_name: name(r.reported_user_id),
+            reason: r.reason.clone(),
+            status: self.report_status.lock().expect("repo lock").get(&r.id).cloned().unwrap_or_else(|| "open".into()),
+            created_at: r.created_at,
+        }).collect();
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        rows.truncate(limit.clamp(1, 500) as usize);
+        Ok(rows)
+    }
+    async fn admin_set_report_status(&self, id: Uuid, status: &str) -> RepoResult<bool> {
+        if !self.reports.lock().expect("repo lock").iter().any(|r| r.id == id) { return Ok(false); }
+        self.report_status.lock().expect("repo lock").insert(id, status.to_string());
+        Ok(true)
+    }
+    async fn admin_audit_list(&self, limit: i64) -> RepoResult<Vec<AdminAudit>> {
+        let mut rows = self.audit.lock().expect("repo lock").clone();
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        rows.truncate(limit.clamp(1, 500) as usize);
+        Ok(rows)
+    }
+    async fn admin_audit_add(&self, action: &str, detail: &str) -> RepoResult<()> {
+        self.audit.lock().expect("repo lock").push(AdminAudit {
+            id: Uuid::new_v4(), action: action.into(), detail: detail.into(), created_at: now_unix(),
+        });
+        Ok(())
+    }
+    async fn admin_set_banned(&self, id: Uuid, banned: bool, reason: Option<&str>, until: Option<i64>) -> RepoResult<bool> {
         if !self.users.lock().expect("repo lock").contains_key(&id) { return Ok(false); }
         let mut set = self.banned.lock().expect("repo lock");
-        if banned { set.insert(id); } else { set.remove(&id); }
+        if banned {
+            set.insert(id);
+            self.ban_info.lock().expect("repo lock")
+                .insert(id, (reason.map(|r| r.to_string()), until));
+        } else {
+            set.remove(&id);
+            self.ban_info.lock().expect("repo lock").remove(&id);
+        }
         Ok(true)
     }
     async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool> {
-        Ok(self.banned.lock().expect("repo lock").contains(&id))
+        if !self.banned.lock().expect("repo lock").contains(&id) { return Ok(false); }
+        Ok(self.ban_info.lock().expect("repo lock").get(&id)
+            .and_then(|(_, u)| *u).map(|u| u > now_unix()).unwrap_or(true))
     }
     async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()> {
         self.last_seen.lock().expect("repo lock").insert(id, now);
         Ok(())
     }
     async fn list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>> {
+        let now = now_unix();
+        let mut rows: Vec<NewsItem> = self.news.lock().expect("repo lock").iter()
+            .filter(|n| n.publish_at.unwrap_or(n.created_at) <= now
+                && n.expires_at.map(|e| e > now).unwrap_or(true))
+            .cloned().collect();
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        rows.truncate(limit.clamp(1, 100) as usize);
+        Ok(rows)
+    }
+    async fn admin_list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>> {
         let mut rows = self.news.lock().expect("repo lock").clone();
         rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         rows.truncate(limit.clamp(1, 100) as usize);
         Ok(rows)
     }
-    async fn create_news(&self, title: &str, body: &str) -> RepoResult<NewsItem> {
+    async fn create_news(&self, title: &str, body: &str, publish_at: Option<i64>, expires_at: Option<i64>) -> RepoResult<NewsItem> {
         let item = NewsItem {
             id: Uuid::new_v4(),
             title: title.to_string(),
             body: body.to_string(),
             created_at: now_unix(),
+            publish_at, expires_at,
         };
         self.news.lock().expect("repo lock").push(item.clone());
         Ok(item)

@@ -1207,6 +1207,14 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/admin/api/users/{id}/ban", post(admin_ban))
         .route("/admin/api/news", get(admin_news_list).post(admin_news_create))
         .route("/admin/api/news/{id}", delete(admin_news_delete))
+        .route("/admin/api/trends", get(admin_trends))
+        .route("/admin/api/users/{id}", get(admin_user_detail))
+        .route("/admin/api/reports", get(admin_reports))
+        .route("/admin/api/reports/{id}", post(admin_report_status))
+        .route("/admin/api/audit", get(admin_audit))
+        .route("/admin/api/live", get(admin_live))
+        .route("/admin/api/bulk-shahi", post(admin_bulk_shahi))
+        .route("/admin/api/export/users.csv", get(admin_export_users))
         .route("/admin/api/logs", get(admin_logs))
         // Two-server account sync (docs/two-server-sync.md): the
         // secondary server forwards account data here. Every
@@ -1358,24 +1366,26 @@ async fn admin_stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
 }
 
 #[derive(Deserialize)]
-struct AdminUsersQuery { q: Option<String>, limit: Option<i64>, offset: Option<i64> }
+struct AdminUsersQuery { q: Option<String>, limit: Option<i64>, offset: Option<i64>, sort: Option<String>, filter: Option<String> }
 
 async fn admin_users(State(state): State<Arc<AppState>>, headers: HeaderMap,
     Query(query): Query<AdminUsersQuery>) -> Response {
     let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
     match repo.admin_list_users(query.q.as_deref().unwrap_or(""),
-        query.limit.unwrap_or(100), query.offset.unwrap_or(0)).await {
+        query.limit.unwrap_or(100), query.offset.unwrap_or(0),
+        query.sort.as_deref().unwrap_or("newest"),
+        query.filter.as_deref().unwrap_or("all")).await {
         Ok(users) => Json(serde_json::json!({ "users": users })).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "users failed").into_response(),
     }
 }
 
 #[derive(Deserialize)]
-struct AdminShahiRequest { delta: i64 }
+struct AdminShahiRequest { delta: i64, note: Option<String> }
 
 async fn admin_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
     Path(id): Path<Uuid>, Json(req): Json<AdminShahiRequest>) -> Response {
-    if let Err(r) = admin_authorized(&state, &headers) { return r; }
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
     if req.delta == 0 || req.delta.abs() > 1_000_000 {
         return (StatusCode::BAD_REQUEST, "bad delta").into_response();
     }
@@ -1387,6 +1397,9 @@ async fn admin_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
     };
     match result {
         Ok(balance) => {
+            let _ = repo.admin_audit_add("shahi", &format!(
+                "user={id} delta={} note={}", req.delta,
+                req.note.as_deref().unwrap_or(""))).await;
             state.spawn_sync_wallet(id);
             Json(serde_json::json!({ "balance_shahi": balance })).into_response()
         }
@@ -1395,13 +1408,20 @@ async fn admin_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
 }
 
 #[derive(Deserialize)]
-struct AdminBanRequest { banned: bool }
+struct AdminBanRequest { banned: bool, reason: Option<String>, days: Option<i64> }
 
 async fn admin_ban(State(state): State<Arc<AppState>>, headers: HeaderMap,
     Path(id): Path<Uuid>, Json(req): Json<AdminBanRequest>) -> Response {
     let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
-    match repo.admin_set_banned(id, req.banned).await {
-        Ok(true) => Json(serde_json::json!({ "banned": req.banned })).into_response(),
+    let until = req.days.filter(|d| *d > 0)
+        .map(|d| crate::repo::now_unix() + d.min(3650) * 86_400);
+    match repo.admin_set_banned(id, req.banned, req.reason.as_deref(), until).await {
+        Ok(true) => {
+            let _ = repo.admin_audit_add(if req.banned { "ban" } else { "unban" },
+                &format!("user={id} reason={} days={:?}",
+                    req.reason.as_deref().unwrap_or(""), req.days)).await;
+            Json(serde_json::json!({ "banned": req.banned })).into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, "unknown user").into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "ban failed").into_response(),
     }
@@ -1575,14 +1595,14 @@ async fn public_news(State(state): State<Arc<AppState>>) -> Response {
 
 async fn admin_news_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
-    match repo.list_news(100).await {
+    match repo.admin_list_news(100).await {
         Ok(news) => Json(serde_json::json!({ "news": news })).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
     }
 }
 
 #[derive(Deserialize)]
-struct AdminNewsRequest { title: String, body: String }
+struct AdminNewsRequest { title: String, body: String, publish_in_hours: Option<i64>, expires_in_days: Option<i64> }
 
 async fn admin_news_create(
     State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<AdminNewsRequest>,
@@ -1594,8 +1614,17 @@ async fn admin_news_create(
         || title.chars().count() > 120 || body.chars().count() > 2000 {
         return (StatusCode::BAD_REQUEST, "bad news").into_response();
     }
-    match repo.create_news(title, body).await {
-        Ok(item) => Json(serde_json::json!({ "news": item })).into_response(),
+    let now = crate::repo::now_unix();
+    let publish_at = req.publish_in_hours.filter(|h| *h > 0)
+        .map(|h| now + h.min(24 * 365) * 3600);
+    let expires_at = req.expires_in_days.filter(|d| *d > 0)
+        .map(|d| publish_at.unwrap_or(now) + d.min(3650) * 86_400);
+    match repo.create_news(title, body, publish_at, expires_at).await {
+        Ok(item) => {
+            let _ = repo.admin_audit_add("news_send",
+                &format!("title={title} publish_at={publish_at:?} expires_at={expires_at:?}")).await;
+            Json(serde_json::json!({ "news": item })).into_response()
+        }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
     }
 }
@@ -1605,10 +1634,136 @@ async fn admin_news_delete(
 ) -> Response {
     let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
     match repo.delete_news(id).await {
-        Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(true) => {
+            let _ = repo.admin_audit_add("news_delete", &format!("id={id}")).await;
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
         Ok(false) => (StatusCode::NOT_FOUND, "unknown news").into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
     }
+}
+
+// ---- Advanced admin panel (owner 2026-12-27) ----
+#[derive(Deserialize)]
+struct AdminTrendsQuery { days: Option<i64> }
+async fn admin_trends(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Query(q): Query<AdminTrendsQuery>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_trends(crate::repo::now_unix(), q.days.unwrap_or(14)).await {
+        Ok(days) => Json(serde_json::json!({ "days": days })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "trends failed").into_response(),
+    }
+}
+async fn admin_user_detail(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(id): Path<Uuid>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_user_detail(id).await {
+        Ok(Some(detail)) => Json(serde_json::json!(detail)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "unknown user").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "detail failed").into_response(),
+    }
+}
+async fn admin_reports(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_reports(200).await {
+        Ok(rows) => Json(serde_json::json!({ "reports": rows })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "reports failed").into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct AdminReportStatusRequest { status: String }
+async fn admin_report_status(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(id): Path<Uuid>, Json(req): Json<AdminReportStatusRequest>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    if !["open", "resolved", "dismissed"].contains(&req.status.as_str()) {
+        return (StatusCode::BAD_REQUEST, "bad status").into_response();
+    }
+    match repo.admin_set_report_status(id, &req.status).await {
+        Ok(true) => {
+            let _ = repo.admin_audit_add("report_status",
+                &format!("id={id} status={}", req.status)).await;
+            Json(serde_json::json!({ "status": req.status })).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown report").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "report failed").into_response(),
+    }
+}
+async fn admin_audit(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_audit_list(200).await {
+        Ok(rows) => Json(serde_json::json!({ "audit": rows })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "audit failed").into_response(),
+    }
+}
+async fn admin_live(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Err(r) = admin_authorized(&state, &headers) { return r; }
+    let reg = state.registry.lock().expect("registry lock");
+    let online: Vec<serde_json::Value> = reg.online.iter()
+        .map(|(id, (name, _))| serde_json::json!({ "id": id, "name": name })).collect();
+    let rooms: Vec<serde_json::Value> = reg.rooms.iter().map(|(id, room)| {
+        let humans = room.seats.iter().filter(|s| matches!(s, Occupant::Human { .. })).count();
+        let bots = room.seats.iter().filter(|s| matches!(s, Occupant::Bot(_))).count();
+        serde_json::json!({
+            "id": id, "code": room.code, "seeded": room.seeded,
+            "status": match room.status { RoomStatus::Waiting => "waiting",
+                RoomStatus::Playing => "playing", RoomStatus::Finished => "finished" },
+            "humans": humans, "bots": bots,
+            "game": format!("{:?}", room.rules.game()).to_lowercase(),
+            "stake_entry": room.rules.stake_entry(),
+        })
+    }).collect();
+    let queued: usize = reg.queues.values().map(|q| q.len()).sum();
+    Json(serde_json::json!({
+        "online": online, "rooms": rooms, "queued": queued,
+        "server_time": crate::repo::now_unix(),
+    })).into_response()
+}
+#[derive(Deserialize)]
+struct AdminBulkShahiRequest { delta: i64, audience: String, note: Option<String> }
+async fn admin_bulk_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<AdminBulkShahiRequest>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    if req.delta == 0 || req.delta.abs() > 100_000
+        || !["all", "registered", "active7"].contains(&req.audience.as_str()) {
+        return (StatusCode::BAD_REQUEST, "bad bulk request").into_response();
+    }
+    let filter = if req.audience == "all" { "all" } else { req.audience.as_str() };
+    let users = match repo.admin_list_users("", 5000, 0, "newest", filter).await {
+        Ok(u) => u, Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "users failed").into_response(),
+    };
+    let batch = crate::repo::now_unix();
+    let (mut done, mut skipped) = (0i64, 0i64);
+    for user in &users {
+        if user.banned { skipped += 1; continue; }
+        let reference = format!("admin-bulk-{batch}-{}", user.id);
+        let result = if req.delta > 0 {
+            state.wallets.credit(user.id, req.delta, "admin_grant", Some(&reference)).await
+        } else {
+            state.wallets.debit(user.id, -req.delta, "admin_grant", Some(&reference)).await
+        };
+        match result { Ok(_) => { done += 1; state.spawn_sync_wallet(user.id); } Err(_) => skipped += 1 }
+    }
+    let _ = repo.admin_audit_add("bulk_shahi", &format!(
+        "audience={} delta={} done={done} skipped={skipped} note={}",
+        req.audience, req.delta, req.note.as_deref().unwrap_or(""))).await;
+    Json(serde_json::json!({ "done": done, "skipped": skipped })).into_response()
+}
+async fn admin_export_users(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    let users = match repo.admin_list_users("", 5000, 0, "newest", "all").await {
+        Ok(u) => u, Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, "export failed").into_response(),
+    };
+    let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut csv = String::from("id,username,display_name,email,gender,created_at,last_seen_at,banned,balance_shahi,points,wins,losses\n");
+    for u in users {
+        csv.push_str(&format!("{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            u.id, esc(u.username.as_deref().unwrap_or("")), esc(&u.display_name),
+            esc(u.email.as_deref().unwrap_or("")), esc(u.gender.as_deref().unwrap_or("")),
+            u.created_at, u.last_seen_at.unwrap_or(0), u.banned,
+            u.balance_shahi, u.points, u.wins, u.losses));
+    }
+    ([(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+      (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=users.csv")], csv).into_response()
 }
 
 /// جدول جایگاه: top online players by شمار بازیکن.
