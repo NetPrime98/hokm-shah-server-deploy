@@ -34,7 +34,7 @@ async fn spawn_server() -> (String, Arc<InMemoryRepo>) {
 async fn spawn_server_with_public_chat(
     public_chat_enabled: bool,
 ) -> (String, Arc<InMemoryRepo>) {
-    spawn_server_full(public_chat_enabled, Duration::from_secs(30)).await
+    spawn_server_full(public_chat_enabled, Duration::from_secs(30), Duration::from_secs(90)).await
 }
 
 /// The online turn clock is server-standard (audit 2026-12-19:
@@ -43,16 +43,25 @@ async fn spawn_server_with_public_chat(
 async fn spawn_server_with_turn_timeout(
     turn_timeout: Duration,
 ) -> (String, Arc<InMemoryRepo>) {
-    spawn_server_full(true, turn_timeout).await
+    spawn_server_full(true, turn_timeout, Duration::from_secs(90)).await
+}
+
+async fn spawn_server_with_windows(
+    turn_timeout: Duration,
+    reconnect_window: Duration,
+) -> (String, Arc<InMemoryRepo>) {
+    spawn_server_full(true, turn_timeout, reconnect_window).await
 }
 
 async fn spawn_server_full(
     public_chat_enabled: bool,
     default_turn_timeout: Duration,
+    reconnect_window: Duration,
 ) -> (String, Arc<InMemoryRepo>) {
     let repo = Arc::new(InMemoryRepo::new());
     let config = ServerConfig {
         default_turn_timeout,
+        reconnect_window,
         jwt_secret: "test-secret".into(),
         bot_delay: Duration::from_millis(5),
         // Tests do not animate the opening ceremony.
@@ -1610,4 +1619,150 @@ async fn wallet_sync_after_match_end() {
         balance == 150 || balance == 250,
         "final server balance pushed after match end: {balance}"
     );
+}
+
+/// Audit 2026-12-27: presence away in the waiting room must
+/// not be lost when the host starts: the match starts paused,
+/// no bot moves and no light burns until the player returns.
+#[tokio::test]
+async fn waiting_room_away_starts_paused() {
+    let (addr, _) = spawn_server_with_turn_timeout(Duration::from_millis(300)).await;
+    let rules = serde_json::to_value(HokmRuleSet {
+        match_target_points: 3,
+        ..Default::default()
+    })
+    .unwrap();
+    let (mut c1, mut c2) = create_and_join(&addr, "hokm", rules, 300).await;
+    c2.send(json!({"v":1,"type":"presence","away":true})).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    c1.send(json!({"v":1,"type":"start_room"})).await;
+    let state = c1.recv_until(|m| m["type"] == "state").await;
+    assert!(state["turn_deadline_ms"].is_null(), "paused at start: {state}");
+    let until = tokio::time::Instant::now() + Duration::from_millis(1000);
+    while tokio::time::Instant::now() < until {
+        let msg = tokio::time::timeout(Duration::from_millis(300), c1.recv()).await;
+        let Ok(msg) = msg else { continue };
+        if msg["type"] == "state" {
+            assert!(
+                msg["events"].as_array().map_or(true, |e| e.is_empty()),
+                "no bot move while guest away: {msg}"
+            );
+            assert_eq!(msg["seats"][1]["warnings"], 0, "no light burns while away");
+            assert!(msg["turn_deadline_ms"].is_null(), "still paused: {msg}");
+        }
+    }
+    c2.send(json!({"v":1,"type":"presence","away":false})).await;
+    let state = c1
+        .recv_until(|m| m["type"] == "state" && !m["turn_deadline_ms"].is_null())
+        .await;
+    assert_eq!(state["seats"][1]["connected"], true);
+}
+
+/// Audit 2026-12-27: presence away in the quick-match queue
+/// carries into the formed match (paused, no lights burned).
+#[tokio::test]
+async fn queue_away_starts_paused() {
+    let (addr, _) = spawn_server_with_turn_timeout(Duration::from_millis(300)).await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut client = Client::connect(&addr, &token).await;
+    client
+        .send(json!({"v":1,"type":"quick_match","game":"hokm","bot_fill_timeout_ms":300}))
+        .await;
+    client
+        .send(json!({"v":1,"type":"presence","away":true}))
+        .await;
+    let state = client.recv_until(|m| m["type"] == "state").await;
+    let my_seat = state["your_seat"].as_u64().unwrap() as usize;
+    assert!(state["turn_deadline_ms"].is_null(), "paused at start: {state}");
+    let until = tokio::time::Instant::now() + Duration::from_millis(800);
+    while tokio::time::Instant::now() < until {
+        let msg = tokio::time::timeout(Duration::from_millis(300), client.recv()).await;
+        let Ok(msg) = msg else { continue };
+        if msg["type"] == "state" {
+            assert!(
+                msg["events"].as_array().map_or(true, |e| e.is_empty()),
+                "no bot move while away: {msg}"
+            );
+            assert_eq!(msg["seats"][my_seat]["warnings"], 0);
+        }
+        assert_ne!(msg["code"], "turn_warning", "no light burns while away");
+    }
+    client
+        .send(json!({"v":1,"type":"presence","away":false}))
+        .await;
+    client
+        .recv_until(|m| m["type"] == "state" && !m["turn_deadline_ms"].is_null())
+        .await;
+}
+
+/// Audit 2026-12-27: disconnect + socket reconnect while the
+/// app is still in another app keeps the ORIGINAL 90s
+/// deadline (1.2s here): removal lands on that deadline with
+/// no turn warnings, not a restarted window / burned lights.
+#[tokio::test]
+async fn reconnect_while_away_keeps_original_deadline() {
+    let (addr, _) = spawn_server_with_windows(
+        Duration::from_millis(300),
+        Duration::from_millis(1200),
+    )
+    .await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut client = Client::connect(&addr, &token).await;
+    client
+        .send(json!({"v":1,"type":"create_room","game":"hokm","bot_fill":true}))
+        .await;
+    client.recv_until(|m| m["type"] == "room_state").await;
+    client.send(json!({"v":1,"type":"start_room"})).await;
+    client.recv_until(|m| m["type"] == "state").await;
+    client
+        .send(json!({"v":1,"type":"presence","away":true}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut client = Client::connect(&addr, &token).await;
+    let started = tokio::time::Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "never removed after reconnect while away"
+        );
+        let msg = client.recv().await;
+        assert_ne!(
+            msg["code"], "turn_warning",
+            "no light may burn while away: {msg}"
+        );
+        if msg["type"] == "error" && msg["code"] == "removed_from_room" {
+            break;
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "original deadline kept, not restarted: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Audit 2026-12-27: a stale socket's leave_room after a
+/// reconnect must not throw the healthy seat out.
+#[tokio::test]
+async fn old_socket_leave_keeps_new_seat() {
+    let (addr, _) = spawn_server().await;
+    let (_, token) = guest_login(&addr, "مهران").await;
+    let mut old = Client::connect(&addr, &token).await;
+    old.send(json!({"v":1,"type":"create_room","game":"hokm","bot_fill":true}))
+        .await;
+    old.recv_until(|m| m["type"] == "room_state").await;
+    old.send(json!({"v":1,"type":"start_room"})).await;
+    let state = old.recv_until(|m| m["type"] == "state").await;
+    let my_seat = state["your_seat"].as_u64().unwrap() as usize;
+    let mut new = Client::connect(&addr, &token).await;
+    new.recv_until(|m| m["type"] == "state").await;
+    old.send(json!({"v":1,"type":"leave_room"})).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    new.send(json!({"v":1,"type":"resync"})).await;
+    let state = new.recv_until(|m| m["type"] == "state").await;
+    assert_eq!(state["your_seat"].as_u64().unwrap() as usize, my_seat);
+    assert_eq!(state["seats"][my_seat]["connected"], true);
+    assert_eq!(state["seats"][my_seat]["display_name"], "مهران");
 }

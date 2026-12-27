@@ -50,7 +50,15 @@ pub enum TableCmd {
         tx: mpsc::Sender<String>,
     },
     /// (Re)attach a socket to a seat; actor replies with full resync.
-    Connect { seat: u8, tx: mpsc::Sender<String> },
+    /// `away_since` is the registry's app-background stamp: a
+    /// socket that reconnects while the app is still in
+    /// another app must NOT clear the absence or restart the
+    /// 90s clock (audit 2026-12-27).
+    Connect {
+        seat: u8,
+        tx: mpsc::Sender<String>,
+        away_since: Option<Instant>,
+    },
     /// Socket dropped; the match pauses for the 90s return
     /// window, then the player is removed from the room and a
     /// bot takes the seat. Only honoured
@@ -93,6 +101,10 @@ pub enum TableCmd {
         display_name: String,
         level: i64,
         tx: mpsc::Sender<String>,
+        /// Joiner backgrounded the app while their entry debit
+        /// was in flight: the seat starts absent/paused, it
+        /// must not burn lights as a dead seat.
+        away_since: Option<Instant>,
     },
     /// Mute/unmute `muted_seat`'s chat for `seat`.
     Mute {
@@ -666,6 +678,14 @@ pub struct TableSpawn {
     pub seats: Vec<SeatAssignment>,
     /// Initial sockets for human seats (may be reattached later).
     pub initial_tx: Vec<Option<mpsc::Sender<String>>>,
+    /// Human seats whose app was already backgrounded when the
+    /// match started (waiting room / quick queue / start
+    /// moment): they start absent, the match pauses, and the
+    /// 90s return window runs from the start. Presence sent
+    /// before the table existed must not be lost, or bots
+    /// would play and lights would burn while the player is
+    /// in another app (audit 2026-12-27).
+    pub initial_away: Vec<bool>,
     pub config: ServerConfig,
     pub supervisor_tx: mpsc::Sender<ActorEvent>,
     /// یادگیری ربات‌ها: average learned profile of the humans
@@ -700,6 +720,7 @@ pub fn spawn_table(spawn: TableSpawn) -> mpsc::Sender<TableCmd> {
 async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Result<(), String> {
     let seat_assignments = spawn.seats;
     let initial_tx = spawn.initial_tx;
+    let initial_away = spawn.initial_away;
     let spawn = SpawnMeta {
         room_id: spawn.room_id,
         room_code: spawn.room_code.clone(),
@@ -745,7 +766,8 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
     let mut seats: Vec<ActorSeat> = seat_assignments
         .into_iter()
         .zip(initial_tx)
-        .map(|(assignment, tx)| {
+        .zip(initial_away)
+        .map(|((assignment, tx), away)| {
             let is_bot = matches!(assignment, SeatAssignment::Bot(_));
             let connected = is_bot || tx.is_some();
             ActorSeat {
@@ -765,7 +787,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 } else {
                     Some(Instant::now())
                 },
-                away_since: None,
+                away_since: if away && !is_bot {
+                    Some(Instant::now())
+                } else {
+                    None
+                },
                 last_seq: 0,
                 muted: std::collections::HashSet::new(),
             }
@@ -833,9 +859,17 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
         };
         let cmd = match wake {
             Some(deadline) => {
+                // Biased: an expired timer wins over a queued
+                // presence/connect/intent. Without this,
+                // returning after 90s could clear away_since
+                // before the timer branch ran and the player
+                // stayed in the room (owner 2026-12-27); the
+                // same race let a move queued after the 15s
+                // light expired land instead of burning it.
                 tokio::select! {
-                    cmd = rx.recv() => cmd,
+                    biased;
                     _ = tokio::time::sleep_until(deadline.into()) => None,
+                    cmd = rx.recv() => cmd,
                 }
             }
             None => rx.recv().await,
@@ -886,7 +920,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     current_turn = state.turn_seat();
                 }
             }
-            Some(TableCmd::Connect { seat, tx }) => {
+            Some(TableCmd::Connect {
+                seat,
+                tx,
+                away_since,
+            }) => {
                 // Removed seat (90s away / third light): it is a
                 // persona bot now. A late reconnect must not
                 // reattach to it or receive its hand.
@@ -897,7 +935,15 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     s.tx = Some(tx);
                     s.connected = true;
                     s.disconnected_at = None;
-                    s.away_since = None;
+                    // A reconnect while the app is still
+                    // backgrounded keeps the original absence
+                    // stamp: the 90s deadline does not restart
+                    // and the match stays paused until a real
+                    // foreground return.
+                    // Socket attach alone never clears an
+                    // app-away absence: only a foreground
+                    // presence=false / action / chat does.
+                    s.away_since = away_since.or(s.away_since);
                     // Back inside the window (past it the match
                     // already closed): seat/turn theirs again.
                     // A spectator stays a spectator: reconnecting
@@ -1102,6 +1148,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                 display_name,
                 level,
                 tx,
+                away_since,
             }) => {
                 if let Some(s) = seats.get_mut(seat as usize) {
                     // A departed seat (spectator with no socket:
@@ -1126,7 +1173,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                         s.afk = false;
                         s.spectator = false;
                         s.consecutive_timeouts = 0;
-                        s.away_since = None;
+                        s.away_since = away_since;
                         s.last_seq = 0;
                         s.muted.clear();
                     }
@@ -1961,6 +2008,7 @@ mod tests {
                     SeatAssignment::Bot(3),
                 ],
                 initial_tx: vec![Some(tx), None, None, None],
+                initial_away: vec![false, false, false, false],
                 config,
                 supervisor_tx: sup_tx,
             bot_profile: BotProfile::new(),
@@ -2017,6 +2065,7 @@ mod tests {
         turn_timeout_ms: u64,
         reconnect_window: Duration,
         initial_tx: Vec<Option<mpsc::Sender<String>>>,
+        initial_away: Vec<bool>,
     ) -> (mpsc::Sender<TableCmd>, mpsc::Receiver<ActorEvent>) {
         let (sup_tx, sup_rx) = mpsc::channel::<ActorEvent>(16);
         let mut config = ServerConfig::default();
@@ -2044,6 +2093,7 @@ mod tests {
                 SeatAssignment::Bot(3),
             ],
             initial_tx,
+            initial_away,
             config,
             supervisor_tx: sup_tx,
             bot_profile: BotProfile::new(),
@@ -2081,7 +2131,7 @@ mod tests {
     async fn reconnect_does_not_stretch_clock_and_stale_socket_is_ignored() {
         let (tx, mut rx) = mpsc::channel::<String>(1024);
         let (cmd, _sup_rx) =
-            spawn_human_table(600, Duration::from_secs(60), vec![Some(tx.clone()), None, None, None]);
+            spawn_human_table(600, Duration::from_secs(60), vec![Some(tx.clone()), None, None, None], vec![false, false, false, false]);
         let (_state, remaining0) = recv_state_with_deadline(&mut rx).await;
         assert!(remaining0 <= 600, "human clock bounded: {remaining0}");
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -2096,6 +2146,7 @@ mod tests {
         cmd.send(TableCmd::Connect {
             seat: 0,
             tx: tx2.clone(),
+            away_since: None,
         })
         .await
         .unwrap();
@@ -2115,6 +2166,7 @@ mod tests {
         cmd.send(TableCmd::Connect {
             seat: 0,
             tx: tx3.clone(),
+            away_since: None,
         })
         .await
         .unwrap();
@@ -2205,6 +2257,7 @@ mod tests {
                 SeatAssignment::Bot(3),
             ],
             initial_tx: vec![None, Some(tx), None, None],
+            initial_away: vec![false, false, false, false],
             config,
             supervisor_tx: sup_tx,
             bot_profile: BotProfile::new(),
@@ -2264,7 +2317,7 @@ mod tests {
         // Still away at expiry -> removed.
         let (tx, mut rx) = mpsc::channel::<String>(1024);
         let (cmd, mut sup_rx) =
-            spawn_human_table(50, Duration::from_millis(400), vec![Some(tx.clone()), None, None, None]);
+            spawn_human_table(50, Duration::from_millis(400), vec![Some(tx.clone()), None, None, None], vec![false, false, false, false]);
         cmd.send(TableCmd::Presence { seat: 0, away: true, tx: tx.clone() })
             .await
             .unwrap();
@@ -2288,7 +2341,7 @@ mod tests {
         // Back inside the window -> no removal.
         let (tx, mut rx) = mpsc::channel::<String>(1024);
         let (cmd, mut sup_rx) =
-            spawn_human_table(600, Duration::from_millis(400), vec![Some(tx.clone()), None, None, None]);
+            spawn_human_table(600, Duration::from_millis(400), vec![Some(tx.clone()), None, None, None], vec![false, false, false, false]);
         cmd.send(TableCmd::Presence { seat: 0, away: true, tx: tx.clone() })
             .await
             .unwrap();
@@ -2307,5 +2360,229 @@ mod tests {
         let (state, _remaining) = recv_state_with_deadline(&mut rx).await;
         assert_eq!(state["seats"][0]["connected"], true);
         assert_eq!(state["seats"][0]["display_name"], "مهران");
+
+        // Back AFTER the window: the late presence=false must
+        // not resurrect the seat (owner 2026-12-27: returned
+        // after 90s and could still play).
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) =
+            spawn_human_table(50, Duration::from_millis(300), vec![Some(tx.clone()), None, None, None], vec![false, false, false, false]);
+        cmd.send(TableCmd::Presence { seat: 0, away: true, tx: tx.clone() })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        cmd.send(TableCmd::Presence { seat: 0, away: false, tx: tx.clone() })
+            .await
+            .unwrap();
+        let mut removed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !removed {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("table keeps sending")
+                .expect("channel open");
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            removed = v["type"] == "error" && v["code"] == "removed_from_room";
+        }
+        assert!(removed, "return after the window is still removed");
+        let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+            .await
+            .expect("supervisor event")
+            .expect("channel open");
+        assert!(matches!(event, ActorEvent::PlayerRemoved { seat: 0, .. }));
+    }
+
+    /// Audit 2026-12-27: presence away sent in the waiting
+    /// room / quick queue (before the table existed) starts
+    /// the match paused. Still away at the window: removed,
+    /// no lights burned. Back inside it: seat kept.
+    #[tokio::test]
+    async fn initial_away_starts_paused_then_removed_or_returns() {
+        // Still away -> removed without burning lights.
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) = spawn_human_table(
+            50,
+            Duration::from_millis(400),
+            vec![Some(tx.clone()), None, None, None],
+            vec![true, false, false, false],
+        );
+        let _ = cmd;
+        let mut removed = false;
+        let mut first_state = true;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !removed {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("table keeps sending")
+                .expect("channel open");
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            if v["type"] == "state" {
+                assert_eq!(v["seats"][0]["warnings"], 0, "no light burns while away");
+                assert!(v["turn_deadline_ms"].is_null(), "paused: no turn deadline");
+                // First state carries the deal/ace-draw events;
+                // after that no move may land while away.
+                if !first_state {
+                    assert!(
+                        v["events"].as_array().map_or(true, |e| e.is_empty()),
+                        "no bot move while away"
+                    );
+                }
+                first_state = false;
+            }
+            removed = v["type"] == "error" && v["code"] == "removed_from_room";
+        }
+        assert!(removed, "initial-away player removed after window");
+        let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+            .await
+            .expect("supervisor event")
+            .expect("channel open");
+        assert!(matches!(event, ActorEvent::PlayerRemoved { seat: 0, .. }));
+
+        // Back inside the window -> seat kept, clock resumes.
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) = spawn_human_table(
+            600,
+            Duration::from_millis(400),
+            vec![Some(tx.clone()), None, None, None],
+            vec![true, false, false, false],
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cmd.send(TableCmd::Presence {
+            seat: 0,
+            away: false,
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(sup_rx.try_recv().is_err(), "return inside window keeps seat");
+        cmd.send(TableCmd::Resync {
+            seat: 0,
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        let (state, _remaining) = recv_state_with_deadline(&mut rx).await;
+        assert_eq!(state["seats"][0]["connected"], true);
+        assert_eq!(state["seats"][0]["display_name"], "مهران");
+    }
+
+    /// Audit 2026-12-27: a joiner who backgrounded the app
+    /// while replacing a bot seat (entry debit in flight)
+    /// starts absent: match pauses, then removal at the
+    /// window — never lights burned as a dead seat.
+    #[tokio::test]
+    async fn replace_bot_while_away_pauses_then_removed() {
+        let (tx, mut rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) = spawn_human_table(
+            50,
+            Duration::from_millis(400),
+            vec![Some(tx.clone()), None, None, None],
+            vec![false, false, false, false],
+        );
+        let (tx2, mut rx2) = mpsc::channel::<String>(1024);
+        cmd.send(TableCmd::ReplaceBot {
+            seat: 1,
+            user_id: Uuid::new_v4(),
+            display_name: "سارا".into(),
+            level: 3,
+            tx: tx2,
+            away_since: Some(Instant::now()),
+        })
+        .await
+        .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+            .await
+            .expect("supervisor event")
+            .expect("channel open");
+        assert!(
+            matches!(event, ActorEvent::PlayerRemoved { seat: 1, .. }),
+            "away joiner removed after window, got {event:?}"
+        );
+        // Observer never saw a light burn on either human seat.
+        while let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+        {
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            if v["type"] == "state" {
+                assert_eq!(v["seats"][0]["warnings"], 0);
+                assert_eq!(v["seats"][1]["warnings"], 0);
+            }
+        }
+        let mut removed = false;
+        while let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(500), rx2.recv()).await
+        {
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            removed |= v["type"] == "error" && v["code"] == "removed_from_room";
+        }
+        assert!(removed, "away joiner told they were removed");
+    }
+
+    /// Audit 2026-12-27: socket reconnect while the app is
+    /// still backgrounded must not clear the absence or
+    /// restart the 90s clock, and must not burn lights.
+    #[tokio::test]
+    async fn reconnect_while_away_keeps_original_deadline() {
+        let (tx, _rx) = mpsc::channel::<String>(1024);
+        let (cmd, mut sup_rx) = spawn_human_table(
+            50,
+            Duration::from_millis(500),
+            vec![Some(tx.clone()), None, None, None],
+            vec![false, false, false, false],
+        );
+        let away_since = Instant::now();
+        cmd.send(TableCmd::Presence {
+            seat: 0,
+            away: true,
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cmd.send(TableCmd::Disconnect {
+            seat: 0,
+            tx: tx.clone(),
+        })
+        .await
+        .unwrap();
+        let (tx2, mut rx2) = mpsc::channel::<String>(1024);
+        cmd.send(TableCmd::Connect {
+            seat: 0,
+            tx: tx2.clone(),
+            away_since: Some(away_since),
+        })
+        .await
+        .unwrap();
+        // Removal lands at the original deadline (~250ms
+        // after reconnect), with no turn warnings first.
+        let started = tokio::time::Instant::now();
+        let mut removed = false;
+        while started.elapsed() < Duration::from_secs(5) && !removed {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx2.recv())
+                .await
+                .expect("table keeps sending")
+                .expect("channel open");
+            let v: serde_json::Value = serde_json::from_str(&msg).unwrap();
+            assert_ne!(
+                v["code"], "turn_warning",
+                "no light may burn while away: {v}"
+            );
+            if v["type"] == "state" {
+                assert_eq!(v["seats"][0]["warnings"], 0);
+            }
+            removed = v["type"] == "error" && v["code"] == "removed_from_room";
+        }
+        assert!(removed, "removed at original away deadline");
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "deadline must not restart on reconnect: {:?}",
+            started.elapsed()
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), sup_rx.recv())
+            .await
+            .expect("supervisor event")
+            .expect("channel open");
+        assert!(matches!(event, ActorEvent::PlayerRemoved { seat: 0, .. }));
     }
 }

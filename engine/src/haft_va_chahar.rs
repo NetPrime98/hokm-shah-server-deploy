@@ -764,7 +764,7 @@ mod tests {
             vec![card(Suit::Diamonds, Rank::Nine)],
             Seat(0),
         );
-        let state = apply(
+        let (state, events) = apply_with_events(
             &state,
             Action::PlayCard {
                 seat: Seat(0),
@@ -773,8 +773,19 @@ mod tests {
             },
         )
         .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::CardPlayed { seat, sur: false, .. } if *seat == Seat(0)
+            )),
+            "jack clear must not emit sur (no banner/shake/voice client-side)"
+        );
         match state.phase() {
-            Phase::Playing(p) => assert_eq!(p.surs, [0, 0], "jack sweep clearing the table is not sur"),
+            Phase::Playing(p) => {
+                assert_eq!(p.surs, [0, 0], "jack sweep clearing the table is not sur");
+                assert_eq!(p.last_play.as_ref().map(|lp| lp.sur), Some(false));
+                assert!(p.table.is_empty());
+            }
             other => panic!("expected playing, got {other:?}"),
         }
 
@@ -808,6 +819,100 @@ mod tests {
         match state.phase() {
             Phase::Playing(p) => assert_eq!(p.surs, [1, 0], "5 captured by 6 on last deal is sur"),
             other => panic!("expected playing, got {other:?}"),
+        }
+    }
+
+    /// Hand-end totals (audit 2026-12-27): the LAST card of the hand
+    /// clearing the table with a سرباز scores no سور (+0 — only the
+    /// captured Jack's own 1 pile point), while an ordinary last-card
+    /// clear scores the full +5 in HandScored. Also covers 2-player:
+    /// seat 1 (team B) Jack clear is not سور, ordinary clear is.
+    #[test]
+    fn jack_clear_on_final_card_scores_no_sur_ordinary_clear_scores_five() {
+        // Final card, Jack sweep: hand_points = [1, 0] (Jack pile
+        // point only, no clubs majority at 0-0, no +5 سور).
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Spades, Rank::Jack)];
+        let mut state = playing_state(
+            hands,
+            vec![card(Suit::Hearts, Rank::Six)],
+            Vec::new(),
+            Seat(0),
+        );
+        if let Phase::Playing(p) = &mut state.phase {
+            p.deal_number = total_deals(&state.rules);
+        }
+        let (state, events) = apply_with_events(
+            &state,
+            Action::PlayCard {
+                seat: Seat(0),
+                card: card(Suit::Spades, Rank::Jack),
+                capture: vec![card(Suit::Hearts, Rank::Six)],
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::HandScored { hand_points: [1, 0], surs: [0, 0], scores: [1, 0] }
+        )), "jack final clear: +0 sur, events {events:?}");
+        assert_eq!(state.scores(), [1, 0]);
+
+        // Final card, ordinary clear (6 takes the 5): +5 سور and
+        // nothing else (no pile points, clubs 0-0).
+        let mut hands: [Vec<Card>; 4] = Default::default();
+        hands[0] = vec![card(Suit::Hearts, Rank::Six)];
+        let mut state = playing_state(
+            hands,
+            vec![card(Suit::Spades, Rank::Five)],
+            Vec::new(),
+            Seat(0),
+        );
+        if let Phase::Playing(p) = &mut state.phase {
+            p.deal_number = total_deals(&state.rules);
+        }
+        let (state, events) = apply_with_events(
+            &state,
+            Action::PlayCard {
+                seat: Seat(0),
+                card: card(Suit::Hearts, Rank::Six),
+                capture: vec![card(Suit::Spades, Rank::Five)],
+            },
+        )
+        .unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::HandScored { hand_points: [5, 0], surs: [1, 0], scores: [5, 0] }
+        )), "ordinary final clear: +5 sur, events {events:?}");
+        assert_eq!(state.scores(), [5, 0]);
+
+        // 2-player: seat 1 is team B. Jack clear -> no سور;
+        // ordinary clear -> سور for team B.
+        for (played, table_card, expect_sur, expect_surs) in [
+            (card(Suit::Spades, Rank::Jack), card(Suit::Hearts, Rank::Six), false, [0, 0]),
+            (card(Suit::Hearts, Rank::Six), card(Suit::Spades, Rank::Five), true, [0, 1]),
+        ] {
+            let mut hands: [Vec<Card>; 4] = Default::default();
+            hands[0] = vec![card(Suit::Clubs, Rank::Three)];
+            hands[1] = vec![played, card(Suit::Clubs, Rank::Four)];
+            let mut state = playing_state(hands, vec![table_card], Vec::new(), Seat(1));
+            state.rules.player_count = 2;
+            let (state, events) = apply_with_events(
+                &state,
+                Action::PlayCard {
+                    seat: Seat(1),
+                    card: played,
+                    capture: vec![table_card],
+                },
+            )
+            .unwrap();
+            assert!(events.iter().any(|e| matches!(
+                e,
+                Event::CardPlayed { seat, sur, .. } if *seat == Seat(1) && *sur == expect_sur
+            )), "2p played {played:?}");
+            match state.phase() {
+                Phase::Playing(p) => assert_eq!(p.surs, expect_surs, "2p played {played:?}"),
+                other => panic!("expected playing, got {other:?}"),
+            }
         }
     }
 

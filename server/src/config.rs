@@ -118,11 +118,11 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("JWT_SECRET") {
             cfg.jwt_secret = v;
         }
-        if let Ok(v) = std::env::var("TURN_TIMEOUT_MS") {
-            if let Ok(ms) = v.parse::<u64>() {
-                cfg.default_turn_timeout = Duration::from_millis(ms);
-            }
-        }
+        // Owner 2026-12-27 fixed rule: each light is 15s and
+        // the return window is 90s. TURN_TIMEOUT_MS /
+        // RECONNECT_WINDOW_MS are deliberately NOT honoured:
+        // a production env still pinning the old 30s/60s
+        // values must not resurrect them on deploy.
         if let Ok(v) = std::env::var("BOT_DELAY_MS") {
             if let Ok(ms) = v.parse::<u64>() {
                 cfg.bot_delay = Duration::from_millis(ms);
@@ -165,11 +165,26 @@ impl ServerConfig {
                 "1" | "true" | "yes" | "on"
             );
         }
-        if let Ok(v) = std::env::var("RECONNECT_WINDOW_MS") {
-            if let Ok(ms) = v.parse::<u64>() {
-                cfg.reconnect_window = Duration::from_millis(ms);
-            }
-        }
         cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owner 2026-12-27: 15s lights / 90s return window are
+    /// fixed. A stale production env pinning the old
+    /// TURN_TIMEOUT_MS=30000 / RECONNECT_WINDOW_MS=60000 must
+    /// not change them.
+    #[test]
+    fn env_cannot_pin_old_turn_or_reconnect_values() {
+        std::env::set_var("TURN_TIMEOUT_MS", "30000");
+        std::env::set_var("RECONNECT_WINDOW_MS", "60000");
+        let cfg = ServerConfig::from_env();
+        std::env::remove_var("TURN_TIMEOUT_MS");
+        std::env::remove_var("RECONNECT_WINDOW_MS");
+        assert_eq!(cfg.default_turn_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.reconnect_window, Duration::from_secs(90));
     }
 }

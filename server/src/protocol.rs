@@ -898,12 +898,15 @@ mod tests {
         let bad = serde_json::to_value(HaftVaChaharRuleSet {
             cards_per_deal: 5,
             sur_points: 999,
+            // Crafted Jack-sur: online a سرباز clear is never سور.
+            sur_not_with_jack: false,
             sur_cancels_opponent: true,
             ..Default::default()
         })
         .unwrap();
         let parsed = RoomRules::parse(GameKind::Haft, Some(bad)).unwrap();
         assert_eq!(parsed.to_json()["sur_points"], 5);
+        assert_eq!(parsed.to_json()["sur_not_with_jack"], true);
         assert_eq!(parsed.to_json()["sur_cancels_opponent"], false);
         assert_eq!(parsed.to_json()["cards_per_deal"], 4);
         // Custom valid rules.

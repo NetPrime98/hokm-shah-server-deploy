@@ -33,7 +33,7 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -147,6 +147,13 @@ enum Occupant {
         display_name: String,
         level: i64,
         tx: Option<mpsc::Sender<String>>,
+        /// App backgrounded since (presence away), tracked in
+        /// the registry so it survives waiting room -> match
+        /// start, entry debit, and socket reconnect. Without
+        /// this, presence sent before the table actor existed
+        /// was dropped and bots played / lights burned while
+        /// the player was in another app (audit 2026-12-27).
+        away_since: Option<Instant>,
     },
 }
 
@@ -175,6 +182,9 @@ struct QueueEntry {
     user_id: Uuid,
     display_name: String,
     tx: mpsc::Sender<String>,
+    /// App backgrounded while queued: carried into the seat
+    /// so the formed match starts paused for them.
+    away_since: Option<Instant>,
     rules: RoomRules,
     settings: RoomSettings,
     /// سطح بازیکن at queue time: quick-match seats only
@@ -316,6 +326,7 @@ enum JoinOutcome {
         room_id: Uuid,
         seat: u8,
         table_tx: Option<mpsc::Sender<TableCmd>>,
+        away_since: Option<Instant>,
     },
 }
 
@@ -464,6 +475,7 @@ fn join_target(
             display_name: display_name.to_string(),
             level,
             tx: Some(tx.clone()),
+            away_since: None,
         };
         reg.code_to_room.insert(code.to_string(), new_room_id);
         reg.user_seat.insert(user_id, (new_room_id, 0));
@@ -524,6 +536,7 @@ fn join_target(
             display_name: display_name.to_string(),
             level,
             tx: Some(tx.clone()),
+            away_since: None,
         };
         reg.user_seat.insert(user_id, (room_id, seat as u8));
         reg.entry_paid
@@ -551,6 +564,7 @@ fn join_target(
             display_name: display_name.to_string(),
             level,
             tx: Some(tx.clone()),
+            away_since: None,
         };
         let full = room.seats[..player_count]
             .iter()
@@ -890,7 +904,20 @@ impl AppState {
                                 if let Some(slot) =
                                     room.seats.get_mut(seat as usize)
                                 {
-                                    *slot = Occupant::Bot(persona_idx);
+                                    // Never clobber a different
+                                    // human who already replaced
+                                    // a bot seat while this event
+                                    // was queued.
+                                    let clobber = match slot {
+                                        Occupant::Human {
+                                            user_id: seated, ..
+                                        } => *seated == user_id,
+                                        Occupant::Bot(_) => true,
+                                        Occupant::Empty => true,
+                                    };
+                                    if clobber {
+                                        *slot = Occupant::Bot(persona_idx);
+                                    }
                                 }
                             }
                             if reg
@@ -3210,7 +3237,7 @@ impl AppState {
     /// On (re)connect: if the user holds a seat, reattach this socket.
     async fn attach_existing_seat(&self, user_id: Uuid, tx: &mpsc::Sender<String>) {
         enum Attach {
-            Playing(mpsc::Sender<TableCmd>, u8),
+            Playing(mpsc::Sender<TableCmd>, u8, Option<Instant>),
             Waiting(Uuid),
             None,
         }
@@ -3250,14 +3277,20 @@ impl AppState {
                         // Always refresh the occupant socket: room
                         // broadcasts and the begin-match liveness
                         // check read it.
-                        if let Occupant::Human { tx: seat_tx, .. } =
-                            &mut room.seats[seat as usize]
-                        {
-                            *seat_tx = Some(tx.clone());
-                        }
+                        let away_since = match &mut room.seats[seat as usize] {
+                            Occupant::Human {
+                                tx: seat_tx,
+                                away_since,
+                                ..
+                            } => {
+                                *seat_tx = Some(tx.clone());
+                                *away_since
+                            }
+                            _ => None,
+                        };
                         match (room.status, room.table_tx.clone()) {
                             (RoomStatus::Playing, Some(table_tx)) => {
-                                Attach::Playing(table_tx, seat)
+                                Attach::Playing(table_tx, seat, away_since)
                             }
                             // Playing but no table yet: begin_match
                             // is in its wallet phase. Reattach as
@@ -3273,11 +3306,12 @@ impl AppState {
             }
         };
         match attach {
-            Attach::Playing(table_tx, seat) => {
+            Attach::Playing(table_tx, seat, away_since) => {
                 let _ = table_tx
                     .send(TableCmd::Connect {
                         seat,
                         tx: tx.clone(),
+                        away_since,
                     })
                     .await;
             }
@@ -4138,6 +4172,7 @@ impl AppState {
                 display_name: display_name.to_string(),
                 level,
                 tx: Some(tx.clone()),
+                away_since: None,
             };
             reg.code_to_room.insert(code.clone(), room_id);
             reg.user_seat.insert(user_id, (room_id, 0));
@@ -4192,11 +4227,17 @@ impl AppState {
             if let Some((seated_room, seat)) = reg.user_seat.get(&user_id).copied() {
                 if seated_room == room_id {
                     if let Some(room) = reg.rooms.get_mut(&room_id) {
-                        if let Occupant::Human { tx: seat_tx, .. } =
-                            &mut room.seats[seat as usize]
-                        {
-                            *seat_tx = Some(tx.clone());
-                        }
+                        let away_since = match &mut room.seats[seat as usize] {
+                            Occupant::Human {
+                                tx: seat_tx,
+                                away_since,
+                                ..
+                            } => {
+                                *seat_tx = Some(tx.clone());
+                                *away_since
+                            }
+                            _ => None,
+                        };
                         let table_tx = match room.status {
                             RoomStatus::Playing => room.table_tx.clone(),
                             _ => None,
@@ -4205,6 +4246,7 @@ impl AppState {
                             room_id,
                             seat,
                             table_tx,
+                            away_since,
                         }
                     } else {
                         reg.user_seat.remove(&user_id);
@@ -4230,12 +4272,14 @@ impl AppState {
                 room_id,
                 seat,
                 table_tx,
+                away_since,
             } => {
                 if let Some(table_tx) = table_tx {
                     let _ = table_tx
                         .send(TableCmd::Connect {
                             seat,
                             tx: tx.clone(),
+                            away_since,
                         })
                         .await;
                 }
@@ -4279,6 +4323,21 @@ impl AppState {
                     ));
                 }
                 self.spawn_sync_wallet(user_id);
+                // Backgrounded during the debit: presence was
+                // recorded on the occupant while the actor seat
+                // was still a bot, so hand the stamp over or
+                // the seat would burn lights while away.
+                let away_since = {
+                    let reg = self.registry.lock().expect("registry lock");
+                    match reg.rooms.get(&room_id).map(|r| &r.seats[seat]) {
+                        Some(Occupant::Human {
+                            user_id: seated,
+                            away_since,
+                            ..
+                        }) if *seated == user_id => *away_since,
+                        _ => None,
+                    }
+                };
                 let _ = table_tx
                     .send(TableCmd::ReplaceBot {
                         seat: seat as u8,
@@ -4286,6 +4345,7 @@ impl AppState {
                         display_name: display_name.to_string(),
                         level,
                         tx: tx.clone(),
+                        away_since,
                     })
                     .await;
                 // Dropped while the entry debit was in flight:
@@ -4298,6 +4358,33 @@ impl AppState {
                     let _ = table_tx
                         .send(TableCmd::Disconnect {
                             seat: seat as u8,
+                            tx: tx.clone(),
+                        })
+                        .await;
+                }
+                // Backgrounded after the away stamp was read
+                // above but before ReplaceBot landed: the
+                // forwarded Presence hit a still-bot seat and
+                // was ignored. Re-check and re-send after
+                // ReplaceBot (ordered) so the seat pauses.
+                // A presence landing after this re-check is
+                // forwarded to the now-human seat normally.
+                let away_now = {
+                    let reg = self.registry.lock().expect("registry lock");
+                    matches!(
+                        reg.rooms.get(&room_id).map(|r| &r.seats[seat]),
+                        Some(Occupant::Human {
+                            user_id: seated,
+                            away_since: Some(_),
+                            ..
+                        }) if *seated == user_id
+                    )
+                };
+                if away_now && away_since.is_none() {
+                    let _ = table_tx
+                        .send(TableCmd::Presence {
+                            seat: seat as u8,
+                            away: true,
                             tx: tx.clone(),
                         })
                         .await;
@@ -4363,6 +4450,7 @@ impl AppState {
                 user_id,
                 display_name: display_name.to_string(),
                 tx: tx.clone(),
+                away_since: None,
                 rules,
                 settings,
                 level,
@@ -4529,6 +4617,7 @@ impl AppState {
                     display_name: entry.display_name,
                     level: entry.level,
                     tx: Some(entry.tx),
+                    away_since: entry.away_since,
                 };
             }
             reg.rooms.insert(
@@ -4608,6 +4697,18 @@ impl AppState {
         // waiting room frees the seat as before.
         let playing = {
             let mut reg = self.registry.lock().expect("registry lock");
+            // Stale socket: a reconnect already replaced it.
+            // Converting the registry seat to a bot while the
+            // actor rejects the stale Leave would leave the
+            // leaver receiving the bot seat's hand and still
+            // recorded for prize/rating (audit 2026-12-27).
+            if !reg
+                .online
+                .get(&user_id)
+                .map_or(false, |(_, current)| current.same_channel(tx))
+            {
+                return Ok(());
+            }
             match reg.user_seat.get(&user_id).copied() {
                 Some((room_id, seat)) => match reg.rooms.get_mut(&room_id) {
                     Some(room) if room.status == RoomStatus::Playing => {
@@ -4664,12 +4765,28 @@ impl AppState {
         action: crate::protocol::Intent,
     ) -> Result<(), ProtocolError> {
         let (table_tx, seat) = {
-            let reg = self.registry.lock().expect("registry lock");
+            let mut reg = self.registry.lock().expect("registry lock");
             let (room_id, seat) = reg
                 .user_seat
                 .get(&user_id)
                 .copied()
                 .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            // Acting on the current socket means foreground:
+            // clear the registry away stamp the actor also
+            // clears, or a later reconnect would resurrect it.
+            if reg
+                .online
+                .get(&user_id)
+                .map_or(false, |(_, current)| current.same_channel(tx))
+            {
+                if let Some(room) = reg.rooms.get_mut(&room_id) {
+                    if let Occupant::Human { away_since, .. } =
+                        &mut room.seats[seat as usize]
+                    {
+                        *away_since = None;
+                    }
+                }
+            }
             let room = reg
                 .rooms
                 .get(&room_id)
@@ -4723,12 +4840,27 @@ impl AppState {
             Waiting(Vec<(mpsc::Sender<String>, String)>),
         }
         let route = {
-            let reg = self.registry.lock().expect("registry lock");
+            let mut reg = self.registry.lock().expect("registry lock");
             let (room_id, seat) = reg
                 .user_seat
                 .get(&user_id)
                 .copied()
                 .ok_or_else(|| ProtocolError::new("not_in_room", "سر هیچ میزی نیستی"))?;
+            // Chatting on the current socket means foreground
+            // (same stamp clearing as acting).
+            if reg
+                .online
+                .get(&user_id)
+                .map_or(false, |(_, current)| current.same_channel(tx))
+            {
+                if let Some(room) = reg.rooms.get_mut(&room_id) {
+                    if let Occupant::Human { away_since, .. } =
+                        &mut room.seats[seat as usize]
+                    {
+                        *away_since = None;
+                    }
+                }
+            }
             let room = reg
                 .rooms
                 .get(&room_id)
@@ -4878,15 +5010,56 @@ impl AppState {
         away: bool,
     ) -> Result<(), ProtocolError> {
         let target = {
-            let reg = self.registry.lock().expect("registry lock");
-            reg.user_seat
+            let mut reg = self.registry.lock().expect("registry lock");
+            // Stale socket (replaced by a reconnect): its
+            // presence must not pause/resume the healthy seat.
+            if !reg
+                .online
                 .get(&user_id)
-                .copied()
-                .and_then(|(room_id, seat)| {
-                    reg.rooms
-                        .get(&room_id)
-                        .and_then(|room| room.table_tx.clone().map(|tx| (tx, seat)))
-                })
+                .map_or(false, |(_, current)| current.same_channel(tx))
+            {
+                return Ok(());
+            }
+            // Record the stamp wherever the user currently is
+            // — quick queue, waiting room, start moment
+            // (table not spawned yet), replacing a bot during
+            // the entry debit, or live match — so no
+            // transition loses it. Previously presence with
+            // no table actor was dropped and the match then
+            // started unpaused under a backgrounded player.
+            let stamp = |slot: &mut Option<Instant>| {
+                if away {
+                    if slot.is_none() {
+                        *slot = Some(Instant::now());
+                    }
+                } else {
+                    *slot = None;
+                }
+            };
+            if let Some(key) = reg.queued_users.get(&user_id).copied() {
+                if let Some(queue) = reg.queues.get_mut(&key) {
+                    for entry in queue.iter_mut() {
+                        if entry.user_id == user_id {
+                            stamp(&mut entry.away_since);
+                        }
+                    }
+                }
+            }
+            let seat_ref = reg.user_seat.get(&user_id).copied();
+            if let Some((room_id, seat)) = seat_ref {
+                if let Some(room) = reg.rooms.get_mut(&room_id) {
+                    if let Occupant::Human { away_since, .. } =
+                        &mut room.seats[seat as usize]
+                    {
+                        stamp(away_since);
+                    }
+                }
+            }
+            seat_ref.and_then(|(room_id, seat)| {
+                reg.rooms
+                    .get(&room_id)
+                    .and_then(|room| room.table_tx.clone().map(|tx| (tx, seat)))
+            })
         };
         if let Some((table_tx, seat)) = target {
             let _ = table_tx
@@ -5016,6 +5189,7 @@ impl AppState {
             let mut assignments: Vec<SeatAssignment> = Vec::with_capacity(player_count);
             let mut initial_tx: Vec<Option<mpsc::Sender<String>>> =
                 Vec::with_capacity(player_count);
+            let mut initial_away: Vec<bool> = Vec::with_capacity(player_count);
             for occupant in room.seats[..player_count].iter_mut() {
                 match occupant {
                     Occupant::Human {
@@ -5023,6 +5197,7 @@ impl AppState {
                         display_name,
                         level,
                         tx,
+                        away_since,
                     } => {
                         assignments.push(SeatAssignment::Human {
                             user_id: *user_id,
@@ -5030,16 +5205,19 @@ impl AppState {
                             level: *level,
                         });
                         initial_tx.push(tx.clone());
+                        initial_away.push(away_since.is_some());
                     }
                     Occupant::Bot(idx) => {
                         assignments.push(SeatAssignment::Bot(*idx));
                         initial_tx.push(None);
+                        initial_away.push(false);
                     }
                     Occupant::Empty => {
                         let idx = fresh.next().unwrap_or(0);
                         *occupant = Occupant::Bot(idx);
                         assignments.push(SeatAssignment::Bot(idx));
                         initial_tx.push(None);
+                        initial_away.push(false);
                     }
                 }
             }
@@ -5050,6 +5228,7 @@ impl AppState {
                 settings: room.settings,
                 seats: assignments,
                 initial_tx,
+                initial_away,
                 config: self.config.clone(),
                 supervisor_tx: self.supervisor_tx.clone(),
                 bot_profile: hokm_engine::adaptive::BotProfile::new(),
@@ -5237,14 +5416,25 @@ impl AppState {
                         let SeatAssignment::Human { user_id, .. } = assignment else {
                             continue;
                         };
-                        let occupant_ok = matches!(
-                            &room.seats[i],
-                            Occupant::Human { user_id: seated, .. } if seated == user_id
-                        );
-                        match (occupant_ok, online_txs.get(user_id)) {
-                            (true, Some(tx)) => {
+                        let occupant_away = match &room.seats[i] {
+                            Occupant::Human {
+                                user_id: seated,
+                                away_since,
+                                ..
+                            } if seated == user_id => Some(away_since.is_some()),
+                            _ => None,
+                        };
+                        match (occupant_away, online_txs.get(user_id)) {
+                            (Some(away), Some(tx)) => {
                                 let tx = tx.clone();
                                 spawn.initial_tx[i] = Some(tx.clone());
+                                // Away stamp may have landed
+                                // during the wallet phase, after
+                                // the spawn snapshot: refresh it
+                                // under the publish lock or the
+                                // match starts unpaused under a
+                                // backgrounded player.
+                                spawn.initial_away[i] = away;
                                 if let Occupant::Human { tx: seat_tx, .. } =
                                     &mut room.seats[i]
                                 {
@@ -5376,12 +5566,13 @@ impl AppState {
                         display_name,
                         level,
                         tx,
+                        away_since,
                     } => SeatInfo::human(
                         i as u8,
                         *user_id,
                         display_name,
-                        tx.is_some(),
-                        false,
+                        tx.is_some() && away_since.is_none(),
+                        away_since.is_some(),
                         *level,
                     ),
                 })
@@ -5576,6 +5767,12 @@ mod tests {
         // Two-player match, single winner: still exactly 100.
         let players = serde_json::json!([a.to_string(), c.to_string()]);
         assert_eq!(system_win_payouts(&players, 1, 100), vec![(c, 100)]);
+        // Removed player (90s away / third light): their seat
+        // is recorded as "bot", so even when that team wins
+        // they get no prize — only the human partner does
+        // (same as voluntary leaving, owner 2026-12-27).
+        let players = serde_json::json!(["bot", c.to_string(), b.to_string(), "bot"]);
+        assert_eq!(system_win_payouts(&players, 0, 100), vec![(b, 100)]);
     }
 
     #[test]
@@ -5716,6 +5913,7 @@ mod tests {
                             display_name: "مهران".into(),
                             level: 3,
                             tx: None,
+                            away_since: None,
                         },
                         Occupant::Bot(3),
                     ],
@@ -5783,6 +5981,7 @@ mod tests {
                             display_name: "مهران".into(),
                             level: 3,
                             tx: Some(tx),
+                            away_since: None,
                         },
                         Occupant::Empty,
                         Occupant::Empty,
