@@ -900,7 +900,7 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     move_no,
                 );
                 let log_len = action_log.len();
-                handle_intent(
+                let transition_grace = handle_intent(
                     &spawn,
                     game,
                     &mut state,
@@ -915,8 +915,11 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     // Fresh clock for the next decision even when
                     // the same seat keeps the turn (hakem leads
                     // after choosing trump; trick winner leads
-                    // again) — audit 2026-12-19.
-                    turn_since = Instant::now();
+                    // again) — audit 2026-12-19. A move that ended
+                    // a hand also carries the result-announcement
+                    // + dealing grace, so the next hand's first
+                    // decision cannot run underneath them.
+                    turn_since = Instant::now() + transition_grace;
                     current_turn = state.turn_seat();
                 }
             }
@@ -1321,10 +1324,21 @@ async fn run_table(spawn: TableSpawn, mut rx: mpsc::Receiver<TableCmd>) -> Resul
                     action_log.push(serde_json::json!({
                         "seat": seat.0, "source": source, "action": action_json,
                     }));
-                    broadcast(&spawn, game, &state, &seats, events, None, turn_deadline_ms(&state, &seats, Instant::now(), turn_timeout));
+                    // A bot move that ended a hand starts the next
+                    // hand under the client's result announcement
+                    // and dealing animation: neither the next bot
+                    // nor a human 15s light may run underneath
+                    // them (owner 2026-12-27: second Shelem hand,
+                    // no bidding panel ever came up to choose).
+                    let transition_grace = hand_transition_grace(
+                        game,
+                        spawn.rules.player_count(),
+                        &events,
+                    );
+                    broadcast(&spawn, game, &state, &seats, events, None, turn_deadline_ms(&state, &seats, Instant::now() + transition_grace, turn_timeout));
                     // Fresh clock even if the same seat leads again
                     // (timeout cascade guard, audit 2026-12-19).
-                    turn_since = Instant::now();
+                    turn_since = Instant::now() + transition_grace;
                     current_turn = state.turn_seat();
                     // کری‌خوانی: occasionally, only after its
                     // own move (never before the game starts).
@@ -1491,17 +1505,17 @@ fn handle_intent(
     seq: u64,
     intent: Intent,
     tx: &mpsc::Sender<String>,
-) {
+) -> Duration {
     let (is_bot, is_current, any_absent) = match seats.get(seat as usize) {
         Some(s) => (
             s.is_bot(),
             s.is_current(tx),
             seats.iter().any(|x| x.absent_since().is_some()),
         ),
-        None => return,
+        None => return Duration::ZERO,
     };
     if is_bot {
-        return;
+        return Duration::ZERO;
     }
     if !is_current {
         // Stale action: queued on a socket that dropped (or was
@@ -1517,7 +1531,7 @@ fn handle_intent(
             .to_server_msg()
             .to_wire(),
         );
-        return;
+        return Duration::ZERO;
     }
     if any_absent {
         // The match is paused while a human is absent: no move
@@ -1544,10 +1558,10 @@ fn handle_intent(
             None,
             None,
         );
-        return;
+        return Duration::ZERO;
     }
     let Some(actor_seat) = seats.get_mut(seat as usize) else {
-        return;
+        return Duration::ZERO;
     };
     if actor_seat.spectator {
         // Spectator: no moves, ever (owner 2026-12-18).
@@ -1560,7 +1574,7 @@ fn handle_intent(
             )
             .to_server_msg(),
         );
-        return;
+        return Duration::ZERO;
     }
     if seq <= actor_seat.last_seq {
         // Idempotent retry: re-ack, do not re-apply.
@@ -1572,7 +1586,7 @@ fn handle_intent(
                 duplicate: true,
             },
         );
-        return;
+        return Duration::ZERO;
     }
     if let Some(intent_game) = intent.game() {
         if intent_game != game {
@@ -1582,7 +1596,7 @@ fn handle_intent(
                 &ProtocolError::new("wrong_game_action", "این حرکت برای این بازی نیست")
                     .to_server_msg(),
             );
-            return;
+            return Duration::ZERO;
         }
     }
     match state.apply_intent(Seat(seat), &intent) {
@@ -1605,11 +1619,15 @@ fn handle_intent(
                     duplicate: false,
                 },
             );
-            broadcast(spawn, game, state, seats, events, Some((seat, seq)), turn_deadline_ms(state, seats, Instant::now(), Duration::from_millis(spawn.settings.turn_timeout_ms)));
+            let transition_grace =
+                hand_transition_grace(game, spawn.rules.player_count(), &events);
+            broadcast(spawn, game, state, seats, events, Some((seat, seq)), turn_deadline_ms(state, seats, Instant::now() + transition_grace, Duration::from_millis(spawn.settings.turn_timeout_ms)));
+            transition_grace
         }
         Err(err) => {
             // seq is not consumed: the client may retry with a legal move.
             send_to(seats, seat, &err.to_server_msg());
+            Duration::ZERO
         }
     }
 }
@@ -1675,6 +1693,59 @@ fn opening_ceremony_grace(game: GameKind, player_count: u8) -> Duration {
         GameKind::Haft => 1_600 + players * 4 * 110 + 400,
     };
     Duration::from_millis(ms)
+}
+
+/// Grace before the first decision of a LATER hand/round.
+/// Opening grace only covered hand 1: from hand 2 on, the
+/// client first shows the finished hand's result announcement
+/// (4.5s) and then the dealing banner/packets, with the
+/// Shelem bidding panel hidden until dealing ends — but the
+/// server started bot bids and the human 15s light at once,
+/// so bidding could run (or burn a light) underneath the
+/// announcement and no panel ever came up to choose from
+/// (owner 2026-12-27, second Shelem hand). A redeal after
+/// all-pass has no result announcement, only dealing.
+fn hand_transition_grace(
+    game: GameKind,
+    player_count: u8,
+    events: &serde_json::Value,
+) -> Duration {
+    let Some(events) = events.as_array() else {
+        return Duration::ZERO;
+    };
+    let mut grace = Duration::ZERO;
+    for event in events {
+        let Some((kind, fields)) = event
+            .as_object()
+            .and_then(|o| o.iter().next())
+        else {
+            continue;
+        };
+        let number = fields
+            .get("hand")
+            .or_else(|| fields.get("round"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let candidate = match kind.as_str() {
+            "HandStarted" | "RoundStarted" if number > 1 => {
+                // Result announcement, then dealing. Hokm has
+                // no ace-draw after round 1 (trump panel /
+                // preview packets only), so its opening grace
+                // would overshoot; Shelem/Haft reuse theirs.
+                let dealing = match game {
+                    GameKind::Hokm => Duration::from_millis(2_400),
+                    GameKind::Shelem | GameKind::Haft => {
+                        opening_ceremony_grace(game, player_count)
+                    }
+                };
+                Duration::from_millis(4_500) + dealing
+            }
+            "HandRedealt" => opening_ceremony_grace(game, player_count),
+            _ => Duration::ZERO,
+        };
+        grace = grace.max(candidate);
+    }
+    grace
 }
 
 /// How long the current turn may run before the actor wakes:
@@ -1940,6 +2011,54 @@ mod tests {
         // Haft banner+deal ~3.36s (4p) / ~2.48s (2p).
         assert!(opening_ceremony_grace(GameKind::Haft, 4) >= Duration::from_millis(3_360));
         assert!(opening_ceremony_grace(GameKind::Haft, 2) >= Duration::from_millis(2_480));
+    }
+
+    /// Owner 2026-12-27: second Shelem hand, no bidding panel
+    /// came up. Every later hand/round (all three games) must
+    /// wait out the result announcement + dealing before bots
+    /// bid/play or a human light burns; hand 1 keeps only its
+    /// opening grace, and an all-pass redeal waits for dealing.
+    #[test]
+    fn later_hand_transition_waits_for_announcement_and_dealing() {
+        let shelem2 = serde_json::json!([
+            {"HandScored": {"hand": 1}},
+            {"HandStarted": {"hand": 2, "dealer": 1}},
+        ]);
+        assert!(
+            hand_transition_grace(GameKind::Shelem, 4, &shelem2)
+                >= Duration::from_millis(4_500 + 3_600)
+        );
+        assert!(
+            hand_transition_grace(GameKind::Shelem, 2, &shelem2)
+                >= Duration::from_millis(4_500 + 2_600)
+        );
+        let hokm2 = serde_json::json!([{"RoundStarted": {"round": 2, "hakem": 0}}]);
+        assert!(
+            hand_transition_grace(GameKind::Hokm, 4, &hokm2)
+                >= Duration::from_millis(4_500 + 2_400)
+        );
+        let haft2 = serde_json::json!([{"HandStarted": {"hand": 2, "dealer": 0}}]);
+        assert!(
+            hand_transition_grace(GameKind::Haft, 4, &haft2)
+                >= Duration::from_millis(4_500 + 3_360)
+        );
+        // Hand 1 / ordinary moves: no extra grace.
+        let first = serde_json::json!([{"HandStarted": {"hand": 1, "dealer": 0}}]);
+        assert_eq!(
+            hand_transition_grace(GameKind::Shelem, 4, &first),
+            Duration::ZERO
+        );
+        let plain = serde_json::json!([{"CardPlayed": {"seat": 0}}]);
+        assert_eq!(
+            hand_transition_grace(GameKind::Shelem, 4, &plain),
+            Duration::ZERO
+        );
+        // All-pass redeal: dealing only, no announcement.
+        let redealt = serde_json::json!([{"HandRedealt": {"hand": 1, "dealer": 1}}]);
+        assert_eq!(
+            hand_transition_grace(GameKind::Shelem, 4, &redealt),
+            opening_ceremony_grace(GameKind::Shelem, 4)
+        );
     }
 
     /// The fallback alone (smart bot bypassed) must also be able to

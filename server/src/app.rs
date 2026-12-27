@@ -3180,7 +3180,28 @@ async fn handle_socket(
     // the source of truth, whatever the client cached offline.
     state.spawn_sync_wallet(user_id);
 
-    while let Some(frame) = stream.next().await {
+    loop {
+        // Dead-socket detection: the client sends an app ping +
+        // presence every 10s and answers our protocol Ping with
+        // a Pong, so 25s of total silence means the phone's
+        // route died half-open. Without this the seat looked
+        // connected while the client was reconnecting (possibly
+        // bouncing off the other server with a 401), the turn
+        // clock kept running and the 15s lights burned to the
+        // third-light ejection (owner 2026-12-27). Closing
+        // here runs the normal disconnect path instead: match
+        // pauses, 90s to return, no lights burned while absent.
+        let frame = match tokio::time::timeout(Duration::from_secs(25), stream.next()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_elapsed) => {
+                state.log_server_warn(
+                    "ws_disconnect",
+                    "websocket silence timeout: no frame for 25s, treating as disconnect",
+                );
+                break;
+            }
+        };
         let frame = match frame {
             Ok(frame) => frame,
             Err(err) => {
