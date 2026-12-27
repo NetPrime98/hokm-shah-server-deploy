@@ -1682,15 +1682,16 @@ fn send_to(seats: &[ActorSeat], seat: u8, msg: &ServerMsg) {
 /// Opening ceremony/deal duration on the client, plus a small
 /// buffer, before the first turn clock may start. Mirrors the
 /// Android animations: Hokm ace-draw = 1.4s explanation +
-/// (2 flips/player × 0.8s) + 2s ace/crown pause; Shelem =
-/// 1.6s start text + packet deal (4 packets/player × 125ms);
-/// Haft = 1.6s start text + packet deal (4/player × 110ms).
+/// (2 flips/player × 0.8s) + 2s ace/crown pause, then the
+/// 1.5s riffle shuffle before dealing (owner 2026-12-27);
+/// Shelem/Haft = 0.9s start text + 1.5s riffle shuffle +
+/// packet deal (4 packets/player × 125/110ms).
 fn opening_ceremony_grace(game: GameKind, player_count: u8) -> Duration {
     let players = u64::from(player_count.max(1));
     let ms = match game {
-        GameKind::Hokm => 1_400 + players * 2 * 800 + 2_000 + 500,
-        GameKind::Shelem => 1_600 + players * 4 * 125 + 400,
-        GameKind::Haft => 1_600 + players * 4 * 110 + 400,
+        GameKind::Hokm => 1_400 + players * 2 * 800 + 2_000 + 1_500 + 500,
+        GameKind::Shelem => 900 + 1_500 + players * 4 * 125 + 400,
+        GameKind::Haft => 900 + 1_500 + players * 4 * 110 + 400,
     };
     Duration::from_millis(ms)
 }
@@ -1733,7 +1734,8 @@ fn hand_transition_grace(
                 // preview packets only), so its opening grace
                 // would overshoot; Shelem/Haft reuse theirs.
                 let dealing = match game {
-                    GameKind::Hokm => Duration::from_millis(2_400),
+                    // Riffle shuffle + preview packets.
+                    GameKind::Hokm => Duration::from_millis(3_900),
                     GameKind::Shelem | GameKind::Haft => {
                         opening_ceremony_grace(game, player_count)
                     }
@@ -2003,14 +2005,14 @@ mod tests {
     #[test]
     fn opening_grace_covers_ceremony_all_games() {
         // Hokm 4p ceremony is 9.8s; 2p is 6.6s.
-        assert!(opening_ceremony_grace(GameKind::Hokm, 4) >= Duration::from_millis(9_800));
-        assert!(opening_ceremony_grace(GameKind::Hokm, 2) >= Duration::from_millis(6_600));
+        assert!(opening_ceremony_grace(GameKind::Hokm, 4) >= Duration::from_millis(11_300));
+        assert!(opening_ceremony_grace(GameKind::Hokm, 2) >= Duration::from_millis(8_100));
         // Shelem banner+deal 3.6s (4p) / 2.6s (2p).
-        assert!(opening_ceremony_grace(GameKind::Shelem, 4) >= Duration::from_millis(3_600));
-        assert!(opening_ceremony_grace(GameKind::Shelem, 2) >= Duration::from_millis(2_600));
+        assert!(opening_ceremony_grace(GameKind::Shelem, 4) >= Duration::from_millis(4_400));
+        assert!(opening_ceremony_grace(GameKind::Shelem, 2) >= Duration::from_millis(3_400));
         // Haft banner+deal ~3.36s (4p) / ~2.48s (2p).
-        assert!(opening_ceremony_grace(GameKind::Haft, 4) >= Duration::from_millis(3_360));
-        assert!(opening_ceremony_grace(GameKind::Haft, 2) >= Duration::from_millis(2_480));
+        assert!(opening_ceremony_grace(GameKind::Haft, 4) >= Duration::from_millis(4_160));
+        assert!(opening_ceremony_grace(GameKind::Haft, 2) >= Duration::from_millis(3_280));
     }
 
     /// Owner 2026-12-27: second Shelem hand, no bidding panel
