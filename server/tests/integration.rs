@@ -13,7 +13,7 @@ use hokm_engine::projection::{
 };
 use hokm_engine::shelem::{Action as ShelemAction, Phase as ShelemPhase};
 use hokm_engine::{HaftVaChaharRuleSet, HokmRuleSet, Seat, ShelemRuleSet};
-use hokm_server::repo::{InMemoryPresence, InMemoryRepo};
+use hokm_server::repo::{InMemoryPresence, InMemoryRepo, RatingRepository};
 use hokm_server::{build_app, AppState, ServerConfig};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -25,9 +25,9 @@ use tokio_tungstenite::tungstenite::Message;
 const FIXED_SEED: [u8; 32] = [42u8; 32];
 
 async fn spawn_server() -> (String, Arc<InMemoryRepo>) {
-    // Legacy lobby tests exercise the open-chat path; production
-    // defaults to closed (owner 2026-12-21) and is covered by
-    // public_chat_closed_on_server_by_default below.
+    // Lobby tests exercise the open-chat path (owner 2026-12-27:
+    // chat open, chat locked below XP level 3); the kill-switch path
+    // is covered by public_chat_kill_switch_still_closes below.
     spawn_server_with_public_chat(true).await
 }
 
@@ -72,12 +72,16 @@ async fn spawn_server_full(
         public_chat_enabled,
         ..Default::default()
     };
-    let state = AppState::new(
+    // Account repos = same store, so tests can seed rating/wallet
+    // (chat level gate) the way production wiring shares them.
+    let state = AppState::with_account_repos(
         config,
         repo.clone(),
         repo.clone(),
         repo.clone(),
         Arc::new(InMemoryPresence::new()),
+        repo.clone(),
+        repo.clone(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -195,6 +199,13 @@ impl Client {
             if pred(&value) {
                 return value;
             }
+        }
+    }
+
+    async fn recv_timeout(&mut self, dur: Duration) -> Option<Value> {
+        match tokio::time::timeout(dur, self.recv()).await {
+            Ok(v) => Some(v),
+            Err(_) => None,
         }
     }
 
@@ -1038,13 +1049,27 @@ async fn chat_relay_filter_quick_phrase_mute_report_and_rate_limit() {
     assert_eq!(err["code"], "rate_limited");
 }
 
+/// Raises a user to XP level 3 by recording match wins
+/// (chat posting gate, owner 2026-12-27).
+async fn raise_to_level3(repo: &Arc<InMemoryRepo>, id: &str) {
+    let uid: uuid::Uuid = id.parse().unwrap();
+    for _ in 0..40 {
+        if repo.rating(uid).await.unwrap().level() >= 3 { return; }
+        repo.apply_match_rating(uuid::Uuid::new_v4(),
+            &json!([id, "bot", "bot", "bot"]), 0).await.unwrap();
+    }
+    panic!("could not raise {id} to level 3");
+}
+
 #[tokio::test]
 async fn lobby_chat_friends_and_invite() {
-    let (addr, _repo) = spawn_server().await;
+    let (addr, repo) = spawn_server().await;
     let (id1, tok1) = guest_login(&addr, "علی").await;
     let (id2, tok2) = guest_login(&addr, "رضا").await;
         register_username(&addr, &tok1, "ali_test").await;
     register_username(&addr, &tok2, "reza_test").await;
+    raise_to_level3(&repo, &id1).await;
+    raise_to_level3(&repo, &id2).await;
 let mut c1 = Client::connect(&addr, &tok1).await;
     let mut c2 = Client::connect(&addr, &tok2).await;
     c1.send(json!({"v":1,"type":"lobby_join"})).await;
@@ -1106,9 +1131,11 @@ let mut c1 = Client::connect(&addr, &tok1).await;
 
 #[tokio::test]
 async fn lobby_cooldown_and_public_invite_join() {
-    let (addr, _) = spawn_server().await;
-    let (_, tok1) = guest_login(&addr, "علی").await;
-    let (_, tok2) = guest_login(&addr, "رضا").await;
+    let (addr, repo) = spawn_server().await;
+    let (id1, tok1) = guest_login(&addr, "علی").await;
+    let (id2, tok2) = guest_login(&addr, "رضا").await;
+    raise_to_level3(&repo, &id1).await;
+    raise_to_level3(&repo, &id2).await;
         register_username(&addr, &tok1, "ali_cool").await;
     register_username(&addr, &tok2, "reza_cool").await;
 let mut c1 = Client::connect(&addr, &tok1).await;
@@ -1144,9 +1171,11 @@ let mut c1 = Client::connect(&addr, &tok1).await;
 
 #[tokio::test]
 async fn lobby_history_replays_on_rejoin_for_resync() {
-    let (addr, _) = spawn_server().await;
-    let (_, tok1) = guest_login(&addr, "علی").await;
-    let (_, tok2) = guest_login(&addr, "رضا").await;
+    let (addr, repo) = spawn_server().await;
+    let (id1, tok1) = guest_login(&addr, "علی").await;
+    let (id2, tok2) = guest_login(&addr, "رضا").await;
+    raise_to_level3(&repo, &id1).await;
+    raise_to_level3(&repo, &id2).await;
         register_username(&addr, &tok1, "ali_hist").await;
     register_username(&addr, &tok2, "reza_hist").await;
 let mut c1 = Client::connect(&addr, &tok1).await;
@@ -1160,7 +1189,8 @@ let mut c1 = Client::connect(&addr, &tok1).await;
     // A user who was away (another app / reconnect) joins after
     // the fact and gets the recent history replayed with the
     // same id, so the client can resync without duplicates.
-    let (_, tok3) = guest_login(&addr, "سارا").await;
+    let (id3, tok3) = guest_login(&addr, "سارا").await;
+    raise_to_level3(&repo, &id3).await;
     let mut c3 = Client::connect(&addr, &tok3).await;
     c3.send(json!({"v":1,"type":"lobby_join"})).await;
     let replay = c3.recv_until(|m| m["type"] == "lobby_chat").await;
@@ -1168,14 +1198,12 @@ let mut c1 = Client::connect(&addr, &tok1).await;
     assert_eq!(replay["text"], "سلام");
 }
 
-/// Owner 2026-12-21: public chat is closed on the server for
-/// now («فعلا از سمت سرور ببندش»), so old app versions that
-/// still show چت عمومی cannot join, post or invite from it.
-/// Friend requests and in-game کری are not public chat and
-/// stay open (covered by lobby_chat_friends_and_invite).
+/// Owner 2026-12-27: public chat is open by default, gated at
+/// XP level 3 for joining/reading/posting/inviting; the env kill switch
+/// still closes it completely when explicitly off.
 #[tokio::test]
-async fn public_chat_closed_on_server_by_default() {
-    assert!(!ServerConfig::default().public_chat_enabled);
+async fn public_chat_kill_switch_still_closes() {
+    assert!(ServerConfig::default().public_chat_enabled);
     let (addr, _) = spawn_server_with_public_chat(false).await;
     let (id1, tok1) = guest_login(&addr, "علی").await;
     let (id2, tok2) = guest_login(&addr, "رضا").await;
@@ -1213,6 +1241,48 @@ async fn public_chat_closed_on_server_by_default() {
         .recv_until(|m| m["type"] == "friend_request_received")
         .await;
     assert_eq!(req["from"]["user_id"], id1.as_str());
+}
+
+/// Owner 2026-12-27 («چت رو فعال کن ولی وقتی که از یه سطحی عبور
+/// کرد کاربر» — level 3, no read below it): level 1 cannot join, read,
+/// post or invite; level 3 can read and post.
+#[tokio::test]
+async fn public_chat_locked_below_level_3() {
+    let (addr, repo) = spawn_server().await;
+    let (id1, tok1) = guest_login(&addr, "علی").await;
+    let (id2, tok2) = guest_login(&addr, "رضا").await;
+    register_username(&addr, &tok1, "ali_lvl").await;
+    register_username(&addr, &tok2, "reza_lvl").await;
+    raise_to_level3(&repo, &id2).await;
+    let mut c1 = Client::connect(&addr, &tok1).await;
+    let mut c2 = Client::connect(&addr, &tok2).await;
+    // Below level 3: joining (reading history/live) is refused too.
+    c1.send(json!({"v":1,"type":"lobby_join"})).await;
+    let err = c1
+        .recv_until(|m| m["type"] == "error" && m["code"] == "chat_level_required")
+        .await;
+    assert!(err["message_fa"].as_str().unwrap().contains("سطح ۳"));
+    c2.send(json!({"v":1,"type":"lobby_join"})).await;
+    // Posting and inviting are refused for level 1 as well.
+    for msg in [
+        json!({"v":1,"type":"lobby_chat","text":"سلام"}),
+        json!({"v":1,"type":"lobby_invite","game":"hokm"}),
+    ] {
+        c1.send(msg).await;
+        let err = c1
+            .recv_until(|m| m["type"] == "error" && m["code"] == "chat_level_required")
+            .await;
+        assert!(err["message_fa"].as_str().unwrap().contains("سطح ۳"));
+    }
+    // Level 3 posts and receives own message; level 1 gets nothing.
+    c2.send(json!({"v":1,"type":"lobby_chat","text":"سلام بچه‌ها"})).await;
+    let msg = c2.recv_until(|m| m["type"] == "lobby_chat").await;
+    assert_eq!(msg["text"], "سلام بچه‌ها");
+    let leaked = c1.recv_timeout(Duration::from_millis(700)).await;
+    assert!(
+        leaked.map_or(true, |m| m["type"] != "lobby_chat"),
+        "level 1 must not receive public chat"
+    );
 }
 
 /// Owner 2026-12-27 timer rule, all three online games: each

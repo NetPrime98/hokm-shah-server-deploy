@@ -43,6 +43,7 @@ impl PostgresRepo {
             include_str!("../migrations/0012_bot_learning.sql"),
             include_str!("../migrations/0013_news.sql"),
             include_str!("../migrations/0014_admin_pro.sql"),
+            include_str!("../migrations/0015_xp.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -718,6 +719,7 @@ fn rating_from_row(row: &sqlx::postgres::PgRow) -> RatingRecord {
         best_streak: row.get("best_streak"),
         last_delta: row.get("last_delta"),
         updated_at: row.get("updated_at"),
+        xp: row.try_get("xp").ok().flatten().unwrap_or(0),
     }
 }
 
@@ -730,7 +732,7 @@ impl RatingRepository for PostgresRepo {
     async fn rating(&self, user_id: Uuid) -> RepoResult<RatingRecord> {
         let row = sqlx::query(
             "SELECT user_id, points, wins, losses, streak, best_streak, \
-             last_delta, updated_at FROM player_ratings WHERE user_id = $1",
+             last_delta, updated_at, xp FROM player_ratings WHERE user_id = $1",
         )
         .bind(user_id)
         .fetch_optional(&self.pool)
@@ -787,7 +789,7 @@ impl RatingRepository for PostgresRepo {
             .map_err(|e| RepoError(e.to_string()))?;
             let row = sqlx::query(
                 "SELECT user_id, points, wins, losses, streak, best_streak, \
-                 last_delta, updated_at FROM player_ratings \
+                 last_delta, updated_at, xp FROM player_ratings \
                  WHERE user_id = $1 FOR UPDATE",
             )
             .bind(user_id)
@@ -831,7 +833,7 @@ impl RatingRepository for PostgresRepo {
             );
             sqlx::query(
                 "UPDATE player_ratings SET points = $2, wins = $3, losses = $4, \
-                 streak = $5, best_streak = $6, last_delta = $7, updated_at = $8 \
+                 streak = $5, best_streak = $6, last_delta = $7, updated_at = $8, xp = $9 \
                  WHERE user_id = $1",
             )
             .bind(user_id)
@@ -842,6 +844,7 @@ impl RatingRepository for PostgresRepo {
             .bind(record.best_streak)
             .bind(record.last_delta)
             .bind(record.updated_at)
+            .bind(record.xp())
             .execute(&mut *tx)
             .await
             .map_err(|e| RepoError(e.to_string()))?;
@@ -854,7 +857,7 @@ impl RatingRepository for PostgresRepo {
     async fn leaderboard(&self, limit: usize) -> RepoResult<Vec<RatingRecord>> {
         let rows = sqlx::query(
             "SELECT user_id, points, wins, losses, streak, best_streak, \
-             last_delta, updated_at FROM player_ratings \
+             last_delta, updated_at, xp FROM player_ratings \
              ORDER BY points DESC, wins DESC LIMIT $1",
         )
         .bind(limit as i64)
@@ -872,19 +875,20 @@ impl RatingRepository for PostgresRepo {
         let now = crate::repo::now_unix();
         sqlx::query(
             "INSERT INTO player_ratings (user_id, points, wins, losses, streak, \
-             best_streak, last_delta, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) \
+             best_streak, last_delta, updated_at, xp) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
              ON CONFLICT (user_id) DO UPDATE SET points=$2, wins=$3, losses=$4, \
-             streak=$5, best_streak=$6, last_delta=$7, updated_at=$8",
+             streak=$5, best_streak=$6, last_delta=$7, updated_at=$8, xp=$9",
         )
         .bind(canonical).bind(points).bind(can.wins + oth.wins)
         .bind(can.losses + oth.losses).bind(can.streak)
         .bind(can.best_streak.max(oth.best_streak)).bind(can.last_delta).bind(now)
+        .bind(can.xp() + oth.xp())
         .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         sqlx::query(
             "INSERT INTO player_ratings (user_id, points, wins, losses, streak, \
-             best_streak, last_delta, updated_at) VALUES ($1,$2,0,0,0,0,0,$3) \
+             best_streak, last_delta, updated_at, xp) VALUES ($1,$2,0,0,0,0,0,$3,0) \
              ON CONFLICT (user_id) DO UPDATE SET points=$2, wins=0, losses=0, \
-             streak=0, best_streak=0, last_delta=0, updated_at=$3",
+             streak=0, best_streak=0, last_delta=0, updated_at=$3, xp=0",
         )
         .bind(other).bind(crate::rating::START).bind(now)
         .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;

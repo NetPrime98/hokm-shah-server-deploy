@@ -25,6 +25,11 @@ pub struct RatingRecord {
     pub best_streak: i64,
     pub last_delta: i64,
     pub updated_at: i64,
+    /// تجربه (XP, owner 2026-12-27): never decreases; drives the
+    /// displayed player level. Old rows deserialize as 0 and get
+    /// retroactive XP from recorded wins/losses (see xp()).
+    #[serde(default)]
+    pub xp: i64,
 }
 
 impl RatingRecord {
@@ -38,6 +43,7 @@ impl RatingRecord {
             best_streak: 0,
             last_delta: 0,
             updated_at: 0,
+            xp: 0,
         }
     }
 
@@ -46,10 +52,23 @@ impl RatingRecord {
         tier_name(self.points)
     }
 
-    /// سطح (level) for matchmaking/display: wins/losses via
-    /// points, activity via finished matches.
+    /// Effective XP: stored XP, but never below the retroactive
+    /// conversion of recorded online wins/losses, so existing
+    /// users keep their progress when the XP model lands.
+    pub fn xp(&self) -> i64 {
+        self.xp.max(self.wins * XP_WIN + self.losses * XP_LOSS)
+    }
+
+    /// سطح بازیکن (displayed level, owner 2026-12-27 XP model):
+    /// XP-based, never decreases. Matchmaking keeps its own
+    /// rating bracket internally (level_for) for fairness; the
+    /// user only ever sees this XP level.
     pub fn level(&self) -> i64 {
-        level_for(self.points, self.wins + self.losses)
+        xp_level(self.xp())
+    }
+
+    pub fn xp_to_next(&self) -> i64 {
+        xp_to_next(self.xp())
     }
 }
 
@@ -67,6 +86,32 @@ pub fn level_for(points: i64, matches: i64) -> i64 {
     let activity_bonus = matches.clamp(0, 50);
     let effective = points + activity_bonus;
     (1 + (effective - START).max(0) / 100).min(20)
+}
+
+/// XP per finished online match (owner 2026-12-27).
+pub const XP_WIN: i64 = 30;
+pub const XP_LOSS: i64 = 12;
+pub const XP_LEVEL_CAP: i64 = 100;
+
+/// XP needed to go from level L to L+1: 100 + (L-1)*50.
+/// Cumulative: level 2 at 100 XP, 3 at 250, 4 at 450, 5 at 700.
+pub fn xp_for_level(level: i64) -> i64 {
+    let l = level.clamp(1, XP_LEVEL_CAP);
+    (l - 1) * 100 + 25 * (l - 1) * (l - 2)
+}
+
+pub fn xp_level(xp: i64) -> i64 {
+    let xp = xp.max(0);
+    let mut level = 1;
+    while level < XP_LEVEL_CAP && xp >= xp_for_level(level + 1) {
+        level += 1;
+    }
+    level
+}
+
+pub fn xp_to_next(xp: i64) -> i64 {
+    let level = xp_level(xp);
+    if level >= XP_LEVEL_CAP { 0 } else { xp_for_level(level + 1) - xp.max(0) }
 }
 
 pub fn tier_name(points: i64) -> &'static str {
@@ -98,6 +143,9 @@ pub fn delta(points: i64, opponent: i64, won: bool) -> i64 {
 
 /// Applies one finished match to a record; returns the change.
 pub fn apply(record: &mut RatingRecord, opponent_avg: i64, won: bool, now: i64) -> i64 {
+    // Capture XP before wins/losses move, or the retroactive
+    // conversion would double-count this match.
+    let base_xp = record.xp();
     let change = delta(record.points, opponent_avg, won);
     record.points += change;
     if won {
@@ -108,6 +156,7 @@ pub fn apply(record: &mut RatingRecord, opponent_avg: i64, won: bool, now: i64) 
         record.losses += 1;
         record.streak = 0;
     }
+    record.xp = base_xp + if won { XP_WIN } else { XP_LOSS };
     record.last_delta = change;
     record.updated_at = now;
     change
@@ -152,6 +201,49 @@ mod tests {
         assert_eq!(level_for(1060, 50), 2);
         assert_eq!(level_for(1000, 10_000), 1);
         assert_eq!(level_for(1049, 50), 1);
+    }
+
+    #[test]
+    fn xp_curve_boundaries() {
+        assert_eq!(xp_for_level(1), 0);
+        assert_eq!(xp_for_level(2), 100);
+        assert_eq!(xp_for_level(3), 250);
+        assert_eq!(xp_for_level(4), 450);
+        assert_eq!(xp_for_level(5), 700);
+        assert_eq!(xp_level(0), 1);
+        assert_eq!(xp_level(99), 1);
+        assert_eq!(xp_level(100), 2);
+        assert_eq!(xp_level(249), 2);
+        assert_eq!(xp_level(250), 3);
+        assert_eq!(xp_level(10_000_000), XP_LEVEL_CAP);
+        assert_eq!(xp_to_next(0), 100);
+        assert_eq!(xp_to_next(100), 150);
+        assert_eq!(xp_to_next(10_000_000), 0);
+    }
+
+    #[test]
+    fn xp_accrues_and_never_decreases() {
+        let mut r = RatingRecord::new(Uuid::new_v4());
+        apply(&mut r, 1000, true, 1);
+        assert_eq!(r.xp(), XP_WIN);
+        apply(&mut r, 1000, false, 2);
+        assert_eq!(r.xp(), XP_WIN + XP_LOSS);
+        // 4 wins = 120 XP -> level 2 (chat gate).
+        let mut r2 = RatingRecord::new(Uuid::new_v4());
+        for i in 0..4 { apply(&mut r2, 1000, true, i); }
+        assert_eq!(r2.level(), 2);
+    }
+
+    #[test]
+    fn xp_retroactive_from_record() {
+        // Pre-XP row: xp stored 0, wins/losses recorded.
+        let mut r = RatingRecord::new(Uuid::new_v4());
+        r.wins = 3; r.losses = 1;
+        assert_eq!(r.xp(), 3 * XP_WIN + XP_LOSS);
+        assert_eq!(r.level(), 2);
+        // Stored XP above retroactive wins (never loses progress).
+        r.xp = 500;
+        assert_eq!(r.xp(), 500);
     }
 
     #[test]

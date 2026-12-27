@@ -64,12 +64,13 @@ pub struct ServerConfig {
     /// header) and grants no other admin access. None = only
     /// ADMIN_TOKEN can read logs, as before.
     pub log_read_token: Option<String>,
-    /// Public lobby chat (چت عمومی) master switch. Default OFF
-    /// (owner 2026-12-21: «فعلا از سمت سرور ببندش») so even old
-    /// app versions that still show the chat cannot join, post
-    /// messages or send lobby invites. Set PUBLIC_CHAT_ENABLED=1
-    /// (or true/yes/on) in the server env to reopen it later.
-    /// In-game کری/table chat and friend requests are unaffected.
+    /// Public lobby chat (چت عمومی) master switch. Default ON
+    /// since owner 2026-12-27 («چت رو فعال کن ولی وقتی که از یه
+    /// سطحی عبور کرد کاربر» — level 2): everyone may read, but
+    /// posting/inviting needs player level >= 2 (enforced in
+    /// app.rs). PUBLIC_CHAT_ENABLED=0/false/no/off in the env
+    /// is only an emergency kill switch; no env change is
+    /// needed to open chat. کری/friends are unaffected.
     pub public_chat_enabled: bool,
 }
 
@@ -98,7 +99,7 @@ impl Default for ServerConfig {
             sync_secret: None,
             admin_token: None,
             log_read_token: None,
-            public_chat_enabled: false,
+            public_chat_enabled: true,
         }
     }
 }
@@ -160,9 +161,9 @@ impl ServerConfig {
             if !v.trim().is_empty() { cfg.log_read_token = Some(v); }
         }
         if let Ok(v) = std::env::var("PUBLIC_CHAT_ENABLED") {
-            cfg.public_chat_enabled = matches!(
+            cfg.public_chat_enabled = !matches!(
                 v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
+                "0" | "false" | "no" | "off"
             );
         }
         cfg

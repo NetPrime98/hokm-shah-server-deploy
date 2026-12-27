@@ -187,9 +187,12 @@ struct QueueEntry {
     away_since: Option<Instant>,
     rules: RoomRules,
     settings: RoomSettings,
-    /// سطح بازیکن at queue time: quick-match seats only
-    /// same-level players together (owner 2026-12-14).
+    /// Displayed XP level at queue time (seat ⭐).
     level: i64,
+    /// Internal rating bracket for fair same-strength
+    /// matchmaking (owner 2026-12-14); never shown to users,
+    /// who only see the XP level (owner 2026-12-27).
+    bracket: i64,
 }
 
 /// One replayable public-lobby item (chat or invite). Kept so a
@@ -1801,6 +1804,8 @@ async fn leaderboard(
             "online": online,
             "points": row.points,
             "level": row.level(),
+            "xp": row.xp(),
+            "xp_to_next": row.xp_to_next(),
             "tier": row.tier_name(),
             "wins": row.wins,
             "losses": row.losses,
@@ -1831,7 +1836,9 @@ async fn leaderboard(
             "avatar_id": crate::personas::profile_avatar_id(idx),
             "online": crate::personas::is_online(idx, now),
             "points": points,
-            "level": crate::rating::level_for(points, wins + losses),
+            "level": crate::rating::xp_level(wins * crate::rating::XP_WIN + losses * crate::rating::XP_LOSS),
+            "xp": wins * crate::rating::XP_WIN + losses * crate::rating::XP_LOSS,
+            "xp_to_next": crate::rating::xp_to_next(wins * crate::rating::XP_WIN + losses * crate::rating::XP_LOSS),
             "tier": crate::rating::tier_name(points),
             "wins": wins,
             "losses": losses,
@@ -3498,13 +3505,13 @@ impl AppState {
                 let level = queue
                     .iter()
                     .find(|e| e.user_id == user_id)
-                    .map(|e| e.level)?;
+                    .map(|e| e.bracket)?;
                 for entry in queue.iter_mut() {
                     if entry.user_id == user_id {
                         entry.tx = tx.clone();
                     }
                 }
-                let waiting = queue.iter().filter(|e| e.level == level).count();
+                let waiting = queue.iter().filter(|e| e.bracket == level).count();
                 Some(ServerMsg::QueueState {
                     game: key.0,
                     waiting,
@@ -3746,7 +3753,7 @@ impl AppState {
             },
             ClientMsg::Mute { seat, muted } => self.mute(user_id, tx, seat, muted).await,
             ClientMsg::Report { seat, reason } => self.report(user_id, seat, reason).await,
-            ClientMsg::LobbyJoin => self.lobby_join(user_id),
+            ClientMsg::LobbyJoin => self.lobby_join(user_id).await,
             ClientMsg::LobbyLeave => {
                 self.lobby_leave(user_id);
                 Ok(())
@@ -3896,10 +3903,10 @@ impl AppState {
         }
     }
 
-    /// Public chat master switch (owner 2026-12-21): closed on
-    /// the server for now, so old app versions that still show
-    /// چت عمومی cannot join it, post in it or invite from it.
-    /// Reopen later with PUBLIC_CHAT_ENABLED=1 in the server env.
+    /// Public chat (owner 2026-12-27): open again, gated by
+    /// player level. Below level 3 chat is fully locked (no read, no send); joining/reading, posting
+    /// and lobby invites need level >= 3, enforced here on the
+    /// server so an old/modified client cannot bypass it.
     fn require_public_chat_open(&self) -> Result<(), ProtocolError> {
         if self.config.public_chat_enabled {
             Ok(())
@@ -3911,8 +3918,21 @@ impl AppState {
         }
     }
 
-    fn lobby_join(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+    async fn require_chat_level(&self, user_id: Uuid) -> Result<(), ProtocolError> {
+        if self.level_for_user(user_id).await >= 3 {
+            Ok(())
+        } else {
+            Err(ProtocolError::new(
+                "chat_level_required",
+                "گفتگو از سطح ۳ باز می‌شه؛ بازی کن تا سطحت بالا بره",
+            ))
+        }
+    }
+
+    async fn lobby_join(&self, user_id: Uuid) -> Result<(), ProtocolError> {
         self.require_public_chat_open()?;
+        // Below level 3: no history, no live messages, no entry.
+        self.require_chat_level(user_id).await?;
         let (history, target) = {
             let mut reg = self.registry.lock().expect("registry lock");
             reg.lobby_members.insert(user_id);
@@ -3968,6 +3988,7 @@ impl AppState {
     ) -> Result<(), ProtocolError> {
         self.require_public_chat_open()?;
         self.require_username(user_id).await?;
+        self.require_chat_level(user_id).await?;
         if let Some(wait) = self.lobby_limiter.check_wait(&user_id.to_string()) {
             return Err(ProtocolError::new(
                 "rate_limited",
@@ -4069,6 +4090,7 @@ impl AppState {
     ) -> Result<(), ProtocolError> {
         self.require_public_chat_open()?;
         self.require_username(user_id).await?;
+        self.require_chat_level(user_id).await?;
         // Only the shipped table themes may ride an invite.
         let table_theme = valid_invite_table_theme(table_theme)?;
         if let Some(wait) = self.lobby_invite_limiter.check_wait(&user_id.to_string()) {
@@ -4379,7 +4401,17 @@ impl AppState {
             .rating(user_id)
             .await
             .map(|r| r.level())
-            .unwrap_or_else(|_| crate::rating::level_for(crate::rating::START, 0))
+            .unwrap_or(1)
+    }
+
+    /// Internal matchmaking bracket from rating points (fairness
+    /// only; the displayed level is XP-based since 2026-12-27).
+    async fn bracket_for_user(&self, user_id: Uuid) -> i64 {
+        self.ratings
+            .rating(user_id)
+            .await
+            .map(|r| crate::rating::level_for(r.points, r.wins + r.losses))
+            .unwrap_or(1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4685,8 +4717,10 @@ impl AppState {
         let player_count = rules.player_count();
         let key = (game, player_count, rules.target_points(), rules.stake_entry());
         let settings = self.settings_from(Some(true), bot_fill_timeout_ms, turn_timeout_ms)?;
-        // سطح بازیکن: same-level matchmaking (owner 2026-12-14).
+        // Same-strength matchmaking by rating bracket; seat
+        // shows the XP level (owner 2026-12-27).
         let level = self.level_for_user(user_id).await;
+        let bracket = self.bracket_for_user(user_id).await;
         let (waiting, timeout_ms) = {
             let mut reg = self.registry.lock().expect("registry lock");
             self.ensure_free(&mut reg, user_id)?;
@@ -4700,10 +4734,11 @@ impl AppState {
                 rules,
                 settings,
                 level,
+                bracket,
             });
             // Waiting = same-level players only: other levels
             // are never seated with this player.
-            let waiting = queue.iter().filter(|e| e.level == level).count();
+            let waiting = queue.iter().filter(|e| e.bracket == level).count();
             reg.queued_users.insert(user_id, key);
             let generation = reg.queue_generation.entry(key).or_insert(0);
             *generation += 1;
@@ -4798,7 +4833,7 @@ impl AppState {
                 }
                 let level = match anchor {
                     Some(user_id) => match queue.iter().find(|e| e.user_id == user_id) {
-                        Some(entry) => entry.level,
+                        Some(entry) => entry.bracket,
                         None => return,
                     },
                     None => {
@@ -4806,9 +4841,9 @@ impl AppState {
                         let mut found = None;
                         for entry in queue.iter() {
                             let count =
-                                queue.iter().filter(|e| e.level == entry.level).count();
+                                queue.iter().filter(|e| e.bracket == entry.bracket).count();
                             if count >= player_count as usize {
-                                found = Some(entry.level);
+                                found = Some(entry.bracket);
                                 break;
                             }
                         }
@@ -4818,7 +4853,7 @@ impl AppState {
                         }
                     }
                 };
-                let same_level = queue.iter().filter(|e| e.level == level).count();
+                let same_level = queue.iter().filter(|e| e.bracket == level).count();
                 if !bot_fill && same_level < player_count as usize {
                     return;
                 }
@@ -4827,7 +4862,7 @@ impl AppState {
                 let mut taken: Vec<QueueEntry> = Vec::new();
                 let mut rest: Vec<QueueEntry> = Vec::new();
                 for entry in queue.drain(..) {
-                    if entry.level == level && taken.len() < player_count as usize {
+                    if entry.bracket == level && taken.len() < player_count as usize {
                         taken.push(entry);
                     } else {
                         rest.push(entry);
