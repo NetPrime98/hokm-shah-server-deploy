@@ -25,7 +25,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
@@ -1176,6 +1176,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/leaderboard", get(leaderboard))
+        .route("/news", get(public_news))
         .route("/auth/guest", post(guest_login))
         .route("/auth/google", post(google_login))
         .route("/auth/email/request", post(email_request))
@@ -1204,6 +1205,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/admin/api/users", get(admin_users))
         .route("/admin/api/users/{id}/shahi", post(admin_shahi))
         .route("/admin/api/users/{id}/ban", post(admin_ban))
+        .route("/admin/api/news", get(admin_news_list).post(admin_news_create))
+        .route("/admin/api/news/{id}", delete(admin_news_delete))
         .route("/admin/api/logs", get(admin_logs))
         // Two-server account sync (docs/two-server-sync.md): the
         // secondary server forwards account data here. Every
@@ -1538,6 +1541,73 @@ async fn internal_client_logs(
             tracing::error!(%err, "forwarded log insert failed");
             (StatusCode::SERVICE_UNAVAILABLE, "log store unavailable").into_response()
         }
+    }
+}
+
+// ---- News inbox (owner 2026-12-27) ----
+/// Public announcements for the Iranian letter in the main menu.
+/// News lives on the primary server; the secondary forwards the
+/// read there so both servers show the same news.
+async fn public_news(State(state): State<Arc<AppState>>) -> Response {
+    if let Some(repo) = state.admin_repo() {
+        return match repo.list_news(50).await {
+            Ok(news) => Json(serde_json::json!({ "news": news })).into_response(),
+            Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
+        };
+    }
+    if let Some(primary) = state.config.primary_server_url.as_deref() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(8))
+            .build();
+        if let Ok(client) = client {
+            if let Ok(resp) = client.get(format!("{primary}/news")).send().await {
+                if resp.status().is_success() {
+                    if let Ok(value) = resp.json::<serde_json::Value>().await {
+                        return Json(value).into_response();
+                    }
+                }
+            }
+        }
+        return (StatusCode::BAD_GATEWAY, "news failed").into_response();
+    }
+    Json(serde_json::json!({ "news": [] })).into_response()
+}
+
+async fn admin_news_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.list_news(100).await {
+        Ok(news) => Json(serde_json::json!({ "news": news })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct AdminNewsRequest { title: String, body: String }
+
+async fn admin_news_create(
+    State(state): State<Arc<AppState>>, headers: HeaderMap, Json(req): Json<AdminNewsRequest>,
+) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    let title = req.title.trim();
+    let body = req.body.trim();
+    if title.is_empty() || body.is_empty()
+        || title.chars().count() > 120 || body.chars().count() > 2000 {
+        return (StatusCode::BAD_REQUEST, "bad news").into_response();
+    }
+    match repo.create_news(title, body).await {
+        Ok(item) => Json(serde_json::json!({ "news": item })).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
+    }
+}
+
+async fn admin_news_delete(
+    State(state): State<Arc<AppState>>, headers: HeaderMap, Path(id): Path<Uuid>,
+) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.delete_news(id).await {
+        Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown news").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
     }
 }
 

@@ -7,7 +7,7 @@ body{font-family:Tahoma,system-ui,sans-serif;background:#0b2e35;color:#f5ecd7;ma
 h1{color:#e8c15a;font-size:22px} .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .card{background:#11424d;border:1px solid #1f6a7a;border-radius:12px;padding:14px}
 .card b{font-size:26px;color:#fff;display:block}.card span{color:#bcd8dd;font-size:13px}
-input,button{padding:9px;border-radius:8px;border:1px solid #1f6a7a;font-family:inherit}
+input,button,textarea{padding:9px;border-radius:8px;border:1px solid #1f6a7a;font-family:inherit}
 button{background:#e8c15a;color:#123;font-weight:bold;cursor:pointer}
 table{width:100%;border-collapse:collapse;margin-top:12px;background:#11424d}
 th,td{padding:8px;border-bottom:1px solid #1f6a7a;text-align:right;font-size:13px}
@@ -22,6 +22,13 @@ th,td{padding:8px;border-bottom:1px solid #1f6a7a;text-align:right;font-size:13p
 <h1>مدیریت حکم شاه 👑 <button onclick="load()" style="float:left">تازه‌سازی</button></h1>
 <div class="grid" id="stats"></div>
 <p class="muted">نصب فعال = دستگاه‌هایی که در ۳۰ روز اخیر وارد بازی شده‌اند. آمار بازی‌های این سرور است؛ بازی‌های سرور دیگر جدا شمرده می‌شوند.</p>
+<h2>خبرها ✉️</h2>
+<div class="card">
+<input id="newsTitle" placeholder="عنوان خبر" maxlength="120" style="width:92%"><br><br>
+<textarea id="newsBody" placeholder="متن خبر برای کاربران" maxlength="2000" rows="4" style="width:92%"></textarea>
+<p><button onclick="sendNews()">بفرست برای کاربران</button> <span id="newsMsg" class="muted"></span></p>
+<div id="newsList"></div>
+</div>
 <h2>کاربران</h2>
 <input id="q" placeholder="جست‌وجو: نام کاربری، نام یا ایمیل" style="width:60%">
 <button onclick="users()">جست‌وجو</button>
@@ -52,11 +59,12 @@ async function load(){let s;try{s=await api('/admin/api/stats');}
  ['هفت‌وچهار',s.matches_haft],['کل شاهی کاربران',s.total_shahi],
  ['مسدودشده',s.banned_users],['گزارش‌ها',s.reports]];
  document.getElementById('stats').innerHTML=items.map(([k,v])=>
-  `<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');users();}
+  `<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');users();news();}
+const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function users(){const q=encodeURIComponent(document.getElementById('q').value);
  const d=await api('/admin/api/users?q='+q+'&limit=100');
  document.getElementById('rows').innerHTML=d.users.map(u=>`<tr>
- <td>${u.username||'—'}${u.banned?' 🚫':''}</td><td>${u.display_name}</td>
+ <td>${esc(u.username||'—')}${u.banned?' 🚫':''}</td><td>${esc(u.display_name)}</td>
  <td>${fa(u.balance_shahi)}</td><td>${fa(u.points)}</td><td>${fa(u.wins)}/${fa(u.losses)}</td>
  <td>${dt(u.created_at)}</td><td>${dt(u.last_seen_at)}</td>
  <td><button onclick="shahi('${u.id}')">شاهی ±</button>
@@ -65,5 +73,20 @@ async function shahi(id){const v=prompt('چقدر شاهی؟ مثبت یعنی �
  await api('/admin/api/users/'+id+'/shahi',{method:'POST',body:JSON.stringify({delta:parseInt(v)})});load();}
 async function ban(id,b){if(!confirm(b?'این کاربر مسدود شود؟':'مسدودی برداشته شود؟'))return;
  await api('/admin/api/users/'+id+'/ban',{method:'POST',body:JSON.stringify({banned:b})});users();}
+async function news(){try{const d=await api('/admin/api/news');
+ document.getElementById('newsList').innerHTML=d.news.length?d.news.map(n=>
+ `<p><b>${esc(n.title)}</b> <span class="muted">${dt(n.created_at)}</span><br>${esc(n.body)}<br>
+ <button class="ban" onclick="delNews('${n.id}')">حذف خبر</button></p>`).join('')
+ :'<p class="muted">هنوز خبری نفرستادی.</p>';}catch(e){}}
+async function sendNews(){const title=document.getElementById('newsTitle').value.trim();
+ const body=document.getElementById('newsBody').value.trim();
+ const msg=document.getElementById('newsMsg');
+ if(!title||!body){msg.textContent='عنوان و متن خبر رو بنویس.';return;}
+ try{await api('/admin/api/news',{method:'POST',body:JSON.stringify({title,body})});
+ document.getElementById('newsTitle').value='';document.getElementById('newsBody').value='';
+ msg.textContent='خبر رفت برای کاربران ✅';news();}
+ catch(e){msg.textContent='نشد؛ دوباره امتحان کن.';}}
+async function delNews(id){if(!confirm('این خبر حذف شود؟'))return;
+ await api('/admin/api/news/'+id,{method:'DELETE'});news();}
 if(T)show();
 </script></body></html>

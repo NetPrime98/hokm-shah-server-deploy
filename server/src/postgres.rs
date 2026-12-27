@@ -5,7 +5,7 @@
 use crate::client_logs::{LogRecord, LogRepository, MAX_LIST_LIMIT, MAX_ROWS, RETENTION_SECS};
 use crate::repo::{
     AdminRepository, AdminStats, AdminUser, MatchRecord, MatchRepository, RepoError,
-    RepoResult, UserRecord, UserRepository,
+    NewsItem, RepoResult, UserRecord, UserRepository,
 };
 use async_trait::async_trait;
 use sqlx::postgres::PgPoolOptions;
@@ -41,6 +41,7 @@ impl PostgresRepo {
             include_str!("../migrations/0010_client_logs.sql"),
             include_str!("../migrations/0011_shop_catalog_seed.sql"),
             include_str!("../migrations/0012_bot_learning.sql"),
+            include_str!("../migrations/0013_news.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -1053,6 +1054,38 @@ impl AdminRepository for PostgresRepo {
             .bind(id).bind(now).execute(&self.pool).await
             .map_err(|e| RepoError(e.to_string()))?;
         Ok(())
+    }
+    async fn list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>> {
+        let rows = sqlx::query(
+            "SELECT id, title, body, created_at FROM news \
+             ORDER BY created_at DESC LIMIT $1",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|row| NewsItem {
+            id: row.get("id"), title: row.get("title"),
+            body: row.get("body"), created_at: row.get("created_at"),
+        }).collect())
+    }
+    async fn create_news(&self, title: &str, body: &str) -> RepoResult<NewsItem> {
+        let item = NewsItem {
+            id: Uuid::new_v4(),
+            title: title.to_string(),
+            body: body.to_string(),
+            created_at: crate::repo::now_unix(),
+        };
+        sqlx::query(
+            "INSERT INTO news (id, title, body, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(item.id).bind(&item.title).bind(&item.body).bind(item.created_at)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(item)
+    }
+    async fn delete_news(&self, id: Uuid) -> RepoResult<bool> {
+        let res = sqlx::query("DELETE FROM news WHERE id = $1")
+            .bind(id).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
     }
 }
 

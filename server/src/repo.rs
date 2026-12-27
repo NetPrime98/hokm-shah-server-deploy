@@ -434,6 +434,15 @@ pub struct AdminUser {
     pub losses: i64,
 }
 
+/// One announcement in the news inbox (owner 2026-12-27).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewsItem {
+    pub id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub created_at: i64,
+}
+
 #[async_trait]
 pub trait AdminRepository: Send + Sync {
     async fn admin_stats(&self, now: i64) -> RepoResult<AdminStats>;
@@ -442,6 +451,9 @@ pub trait AdminRepository: Send + Sync {
     async fn admin_set_banned(&self, id: Uuid, banned: bool) -> RepoResult<bool>;
     async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool>;
     async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()>;
+    async fn list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>>;
+    async fn create_news(&self, title: &str, body: &str) -> RepoResult<NewsItem>;
+    async fn delete_news(&self, id: Uuid) -> RepoResult<bool>;
 }
 
 #[async_trait]
@@ -471,6 +483,7 @@ pub struct InMemoryRepo {
     bot_learning_applied: Mutex<std::collections::HashSet<Uuid>>,
     last_seen: Mutex<HashMap<Uuid, i64>>,
     banned: Mutex<std::collections::HashSet<Uuid>>,
+    news: Mutex<Vec<NewsItem>>,
 }
 
 impl InMemoryRepo {
@@ -1064,6 +1077,28 @@ impl AdminRepository for InMemoryRepo {
     async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()> {
         self.last_seen.lock().expect("repo lock").insert(id, now);
         Ok(())
+    }
+    async fn list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>> {
+        let mut rows = self.news.lock().expect("repo lock").clone();
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        rows.truncate(limit.clamp(1, 100) as usize);
+        Ok(rows)
+    }
+    async fn create_news(&self, title: &str, body: &str) -> RepoResult<NewsItem> {
+        let item = NewsItem {
+            id: Uuid::new_v4(),
+            title: title.to_string(),
+            body: body.to_string(),
+            created_at: now_unix(),
+        };
+        self.news.lock().expect("repo lock").push(item.clone());
+        Ok(item)
+    }
+    async fn delete_news(&self, id: Uuid) -> RepoResult<bool> {
+        let mut rows = self.news.lock().expect("repo lock");
+        let before = rows.len();
+        rows.retain(|n| n.id != id);
+        Ok(rows.len() != before)
     }
 }
 
