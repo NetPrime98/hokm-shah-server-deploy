@@ -641,6 +641,115 @@ impl MissionRepository for RemoteAccountRepo {
     }
 }
 
+/// چرخ شانس on BOTH servers (owner 2026-12-28: «میخام روی هردو
+/// سرور باشه اومدیم سرور خارجی قطع شد بعد چیکار کنیم»).
+///
+/// The secondary (Iran) keeps a local mirror of wheel spins:
+/// - primary reachable: spins read/write go to the primary and
+///   are mirrored locally; local-only spins (recorded during an
+///   outage) are pushed to the primary and merged by reference,
+///   so a spin is never counted or granted twice.
+/// - primary down: reads/writes use the local mirror, so the
+///   wheel keeps working on the Iran server. Prize grants that
+///   need the primary (شاهی/XP/items/ticket) fail soft in
+///   `wheel_spin_response` and are re-applied idempotently on
+///   the next wheel read once the primary is back (اشرفی is
+///   client-side and applies immediately).
+/// Missions counters/claims stay primary-only for now (money
+/// claim path); see docs/two-server-redundancy.md phases.
+pub struct FallbackMissionRepo {
+    remote: std::sync::Arc<RemoteAccountRepo>,
+    local: std::sync::Arc<dyn MissionRepository>,
+}
+
+impl FallbackMissionRepo {
+    pub fn new(
+        remote: std::sync::Arc<RemoteAccountRepo>,
+        local: std::sync::Arc<dyn MissionRepository>,
+    ) -> Self {
+        Self { remote, local }
+    }
+}
+
+#[async_trait]
+impl MissionRepository for FallbackMissionRepo {
+    async fn record_match_missions(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        day_key: &str,
+    ) -> RepoResult<()> {
+        // Local first (idempotent on match_id) so progress made
+        // on this server survives a primary outage, then push.
+        let _ = self
+            .local
+            .record_match_missions(match_id, game, players, winner_team, day_key)
+            .await;
+        self.remote
+            .record_match_missions(match_id, game, players, winner_team, day_key)
+            .await
+    }
+
+    async fn mission_counters(
+        &self,
+        user_id: Uuid,
+        day_keys: &[String],
+    ) -> RepoResult<crate::missions::MissionCounters> {
+        match self.remote.mission_counters(user_id, day_keys).await {
+            Ok(c) => Ok(c),
+            // Primary down: show locally recorded progress rather
+            // than an error. Claims still need the primary.
+            Err(_) => self.local.mission_counters(user_id, day_keys).await,
+        }
+    }
+
+    async fn wheel_spins(
+        &self,
+        user_id: Uuid,
+        day_key: &str,
+    ) -> RepoResult<Vec<crate::wheel::WheelSpinRecord>> {
+        let local = self.local.wheel_spins(user_id, day_key).await?;
+        match self.remote.wheel_spins(user_id, day_key).await {
+            Ok(mut remote) => {
+                // Reconcile: push outage spins up, mirror primary
+                // spins down, merge by reference (idempotency key).
+                for spin in &local {
+                    if !remote.iter().any(|s| s.reference == spin.reference) {
+                        let _ = self.remote.record_wheel_spin(spin).await;
+                        remote.push(spin.clone());
+                    }
+                }
+                for spin in &remote {
+                    let _ = self.local.record_wheel_spin(spin).await;
+                }
+                remote.sort_by_key(|s| s.spin_index);
+                Ok(remote)
+            }
+            Err(_) => Ok(local),
+        }
+    }
+
+    async fn record_wheel_spin(
+        &self,
+        record: &crate::wheel::WheelSpinRecord,
+    ) -> RepoResult<bool> {
+        match self.remote.record_wheel_spin(record).await {
+            Ok(done) => {
+                if done {
+                    let _ = self.local.record_wheel_spin(record).await;
+                }
+                Ok(done)
+            }
+            // Primary unreachable (or response lost after it
+            // recorded: same reference reconciles later, never
+            // double-counted). Record locally so the wheel works.
+            Err(_) => self.local.record_wheel_spin(record).await,
+        }
+    }
+}
+
 #[async_trait]
 impl crate::repo::AdminRepository for RemoteAccountRepo {
     async fn admin_stats(&self, now: i64) -> RepoResult<crate::repo::AdminStats> {

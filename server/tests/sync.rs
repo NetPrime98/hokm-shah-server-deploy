@@ -146,3 +146,48 @@ async fn secondary_shares_account_wallet_and_rating_with_primary() {
     let closed = RemoteAccountRepo::new(&secondary_url, "sync-test-secret");
     assert!(closed.balance(user_id).await.is_err());
 }
+
+#[tokio::test]
+async fn wheel_fallback_on_secondary_when_primary_down_then_reconciles() {
+    use hokm_server::repo::MissionRepository;
+    use hokm_server::sync::FallbackMissionRepo;
+    // Primary up (for reconcile phase).
+    let primary_repo = Arc::new(InMemoryRepo::new());
+    let mut primary_config = config();
+    primary_config.sync_secret = Some("sync-test-secret".into());
+    let primary = AppState::with_account_repos(
+        primary_config,
+        primary_repo.clone(), primary_repo.clone(), primary_repo.clone(),
+        Arc::new(InMemoryPresence::new()),
+        primary_repo.clone(), primary_repo.clone(),
+    );
+    primary.enable_missions(primary_repo.clone());
+    let primary_url = spawn(primary).await;
+
+    let user = uuid::Uuid::new_v4();
+    let record = hokm_server::wheel::WheelSpinRecord {
+        user_id: user, day: "2026-12-28".into(), spin_index: 0,
+        kind: "free".into(), segment: 0, reward_shahi: 0,
+        reward_ashrafi: 50, reward_xp: 0, item_id: None,
+        duration_hours: 0, expires_at: None,
+        prize_kind: "ashrafi".into(), label_fa: "۵۰ اشرفی".into(),
+        reference: "wheel:2026-12-28:req-1".into(), created_at: 1,
+    };
+    // Primary down: dead port. Spin records locally on secondary.
+    let local = Arc::new(InMemoryRepo::new());
+    let dead = Arc::new(RemoteAccountRepo::new("http://127.0.0.1:9", "sync-test-secret"));
+    let fallback = FallbackMissionRepo::new(dead, local.clone());
+    assert!(fallback.record_wheel_spin(&record).await.unwrap());
+    assert_eq!(fallback.wheel_spins(user, "2026-12-28").await.unwrap().len(), 1);
+    // Same reference again: no double spin.
+    assert!(!fallback.record_wheel_spin(&record).await.unwrap());
+
+    // Primary back: outage spin reconciles up exactly once.
+    let live = Arc::new(RemoteAccountRepo::new(&primary_url, "sync-test-secret"));
+    let fallback2 = FallbackMissionRepo::new(live, local.clone());
+    let merged = fallback2.wheel_spins(user, "2026-12-28").await.unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(primary_repo.wheel_spins(user, "2026-12-28").await.unwrap().len(), 1);
+    let again = fallback2.wheel_spins(user, "2026-12-28").await.unwrap();
+    assert_eq!(again.len(), 1);
+}

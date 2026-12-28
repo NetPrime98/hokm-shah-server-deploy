@@ -3166,10 +3166,19 @@ async fn wheel_state(
     };
     let day_key = tehran_day_key(crate::repo::now_unix());
     match repo.wheel_spins(user_id, &day_key).await {
-        Ok(spins) => Json(serde_json::json!(
-            crate::wheel::state_view(&day_key, &spins)
-        ))
-        .into_response(),
+        Ok(spins) => {
+            // Heal prizes recorded on the Iran fallback while the
+            // foreign server was down: application is idempotent
+            // on the spin reference, so re-applying is safe and
+            // never double-grants (owner 2026-12-28 redundancy).
+            for spin in &spins {
+                let _ = wheel_spin_response(&state, user_id, spin, true).await;
+            }
+            Json(serde_json::json!(
+                crate::wheel::state_view(&day_key, &spins)
+            ))
+            .into_response()
+        }
         Err(err) => {
             tracing::error!(%err, "wheel state failed");
             (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable").into_response()
@@ -3711,7 +3720,15 @@ async fn email_request(
     let sent = send_code_email(&state.config, &host, &from, &email, &code).await;
     if let Err(err) = sent {
         tracing::error!(%err, "email code send failed");
-        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":"smtp_failed","message_fa":"کد فرستاده نشد؛ دوباره تلاش کن"}))).into_response();
+        // Persist the SMTP error (never the code or credentials) so
+        // the failure is diagnosable from the bug logs. 503, not 502:
+        // Cloudflare replaces origin 502 bodies with its own page, so
+        // the app never saw the Persian message.
+        state.log_server_error(
+            "auth.email",
+            &format!("email code send failed: {err}"),
+        );
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_failed","message_fa":"کد فرستاده نشد؛ دوباره تلاش کن"}))).into_response();
     }
     state.email_codes.lock().expect("email codes").insert(
         email.clone(),
@@ -3725,8 +3742,22 @@ async fn send_code_email(
 ) -> Result<(), String> {
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+    // A Persian display name in SMTP_FROM ("حکم شاه <a@b>") can fail
+    // mailbox parsing; fall back to the bare address inside <>.
+    let from_box: lettre::message::Mailbox = match from.parse() {
+        Ok(m) => m,
+        Err(_) => {
+            let addr = from
+                .split('<')
+                .nth(1)
+                .and_then(|s| s.split('>').next())
+                .map(str::trim)
+                .unwrap_or(from.trim());
+            addr.parse().map_err(|e| format!("from: {e}"))?
+        }
+    };
     let email = Message::builder()
-        .from(from.parse().map_err(|e| format!("from: {e}"))?)
+        .from(from_box)
         .to(to.parse().map_err(|e| format!("to: {e}"))?)
         .subject("کد ورود حکم شاه")
         .body(format!("کد ورودت به حکم شاه: {code}\nاین کد ۱۰ دقیقه کار می‌کنه."))

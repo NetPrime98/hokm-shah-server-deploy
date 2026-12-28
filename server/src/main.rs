@@ -14,7 +14,7 @@ use hokm_server::repo::{
     AdminRepository, InMemoryPresence, InMemoryRepo, MatchRepository, ModerationRepository,
     MissionRepository, PresenceStore, RatingRepository, UserRepository, WalletRepository,
 };
-use hokm_server::sync::RemoteAccountRepo;
+use hokm_server::sync::{FallbackMissionRepo, RemoteAccountRepo};
 use hokm_server::{build_app, AppState, ServerConfig};
 use std::sync::Arc;
 
@@ -77,7 +77,12 @@ async fn main() {
             // Admin panel also on the secondary (Iran, owner
             // 2026-12-28): account/shop/news actions forward to
             // the primary, so both panels share authoritative data.
-            (remote.clone(), remote.clone(), remote.clone(), remote.clone(), remote.clone(), remote)
+            // Wheel/missions also live locally (mirror + outage
+            // fallback, reconciled by reference) so they keep
+            // working on Iran when the foreign server is down.
+            let missions: Arc<dyn MissionRepository> =
+                Arc::new(FallbackMissionRepo::new(remote.clone(), local_missions.clone()));
+            (remote.clone(), remote.clone(), remote.clone(), remote.clone(), missions, remote)
         }
         (Some(_), None) => {
             panic!("PRIMARY_SERVER_URL set but SYNC_SECRET missing; refusing to start");

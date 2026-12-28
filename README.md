@@ -52,5 +52,3 @@ Health check: `GET /health` → `{"status":"ok","version":1}`
   wrong token).
 - `GET /health` includes `"client_logs": true` so a deploy with
   this feature is verifiable from outside.
-
-Deploy note 2026-12-28: redeploy after deck-price migration fix.
