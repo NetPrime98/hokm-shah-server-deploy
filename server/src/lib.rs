@@ -10,6 +10,7 @@
 
 pub mod app;
 pub mod missions;
+pub mod wheel;
 pub mod auth;
 pub mod chat;
 pub mod client_logs;

@@ -58,6 +58,9 @@ impl PostgresRepo {
             include_str!("../migrations/0016_missions.sql"),
             include_str!("../migrations/0017_shop_admin.sql"),
             include_str!("../migrations/0018_user_news.sql"),
+            include_str!("../migrations/0019_wheel.sql"),
+            include_str!("../migrations/0020_wheel_prizes.sql"),
+            include_str!("../migrations/0021_deck_prices_double.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -566,7 +569,151 @@ impl WalletRepository for PostgresRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| RepoError(e.to_string()))?;
+        let mut items: Vec<String> =
+            rows.into_iter().map(|row| row.get("item_id")).collect();
+        // Unexpired temp grants (wheel temp_* prizes) ride along;
+        // expired ones drop out, permanent rows are untouched.
+        let temp_rows = sqlx::query(
+            "SELECT item_id FROM temp_item_grants \
+             WHERE user_id = $1 AND expires_at > $2 ORDER BY expires_at, item_id",
+        )
+        .bind(user_id)
+        .bind(crate::repo::now_unix())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        for row in temp_rows {
+            let item_id: String = row.get("item_id");
+            if !items.contains(&item_id) {
+                items.push(item_id);
+            }
+        }
+        Ok(items)
+    }
+
+    async fn permanent_inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT item_id FROM inventory WHERE user_id = $1 ORDER BY acquired_at, item_id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
         Ok(rows.into_iter().map(|row| row.get("item_id")).collect())
+    }
+
+    async fn grant_temp_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        expires_at: i64,
+        reference: &str,
+    ) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO temp_item_grants \
+             (reference, user_id, item_id, expires_at, created_at) \
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (user_id, reference) DO NOTHING",
+        )
+        .bind(reference)
+        .bind(user_id)
+        .bind(item_id)
+        .bind(expires_at)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn grant_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO entry_tickets (grant_reference, user_id, granted_at) \
+             VALUES ($1,$2,$3) ON CONFLICT (user_id, grant_reference) DO NOTHING",
+        )
+        .bind(reference)
+        .bind(user_id)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn entry_ticket_count(&self, user_id: Uuid) -> RepoResult<i64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS n FROM entry_tickets \
+             WHERE user_id = $1 AND consumed_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.try_get("n").unwrap_or(0))
+    }
+
+    async fn consume_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool> {
+        // Same entry reference already ticket-paid: retry, do
+        // not burn another ticket.
+        let existing = sqlx::query(
+            "SELECT grant_reference FROM entry_tickets \
+             WHERE user_id = $1 AND consume_reference = $2",
+        )
+        .bind(user_id)
+        .bind(reference)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if existing.is_some() {
+            return Ok(true);
+        }
+        // Atomically take the oldest unconsumed ticket. The
+        // unique consume_reference also stops two concurrent
+        // calls for the same entry burning two tickets: the
+        // loser gets a unique violation and re-reads as paid.
+        let updated = sqlx::query(
+            "UPDATE entry_tickets SET consumed_at = $3, consume_reference = $2 \
+             WHERE grant_reference = ( \
+                 SELECT grant_reference FROM entry_tickets \
+                 WHERE user_id = $1 AND consumed_at IS NULL \
+                 ORDER BY granted_at, grant_reference LIMIT 1 \
+                 FOR UPDATE SKIP LOCKED) \
+             RETURNING grant_reference",
+        )
+        .bind(user_id)
+        .bind(reference)
+        .bind(crate::repo::now_unix())
+        .fetch_optional(&self.pool)
+        .await;
+        match updated {
+            Ok(row) => Ok(row.is_some()),
+            Err(e) if e.to_string().contains("duplicate") || e.to_string().contains("unique") => {
+                let existing = sqlx::query(
+                    "SELECT grant_reference FROM entry_tickets \
+                     WHERE user_id = $1 AND consume_reference = $2",
+                )
+                .bind(user_id)
+                .bind(reference)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| RepoError(e.to_string()))?;
+                Ok(existing.is_some())
+            }
+            Err(e) => Err(RepoError(e.to_string())),
+        }
+    }
+
+    async fn release_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool> {
+        let updated = sqlx::query(
+            "UPDATE entry_tickets SET consumed_at = NULL, consume_reference = NULL \
+             WHERE user_id = $1 AND consume_reference = $2 \
+             RETURNING grant_reference",
+        )
+        .bind(user_id)
+        .bind(reference)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(updated.is_some())
     }
 
 
@@ -783,6 +930,53 @@ impl RatingRepository for PostgresRepo {
         Ok(row
             .map(|r| rating_from_row(&r))
             .unwrap_or_else(|| RatingRecord::new(user_id)))
+    }
+
+    async fn add_xp(&self, user_id: Uuid, amount: i64, reference: &str) -> RepoResult<i64> {
+        if amount <= 0 {
+            return Err(RepoError("invalid xp amount".into()));
+        }
+        let mut tx = self.pool.begin().await.map_err(|e| RepoError(e.to_string()))?;
+        // Idempotency row first: only the first writer bumps XP.
+        let inserted = sqlx::query(
+            "INSERT INTO xp_grants (user_id, reference, amount, created_at)              VALUES ($1,$2,$3,$4) ON CONFLICT (user_id, reference) DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(reference)
+        .bind(amount)
+        .bind(crate::repo::now_unix())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if inserted.rows_affected() > 0 {
+            // Bump from effective XP (stored can lag the
+            // retroactive wins/losses conversion).
+            sqlx::query(
+                "INSERT INTO player_ratings (user_id, xp, updated_at) VALUES ($1,$2,$3)                  ON CONFLICT (user_id) DO UPDATE SET                  xp = GREATEST(player_ratings.xp,                                player_ratings.wins * 30 + player_ratings.losses * 12) + $2,                  updated_at = $3",
+            )
+            .bind(user_id)
+            .bind(amount)
+            .bind(crate::repo::now_unix())
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        }
+        let row = sqlx::query(
+            "SELECT xp, wins, losses FROM player_ratings WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        tx.commit().await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(row
+            .map(|r| {
+                let xp: i64 = r.try_get("xp").unwrap_or(0);
+                let wins: i64 = r.try_get("wins").unwrap_or(0);
+                let losses: i64 = r.try_get("losses").unwrap_or(0);
+                xp.max(wins * 30 + losses * 12)
+            })
+            .unwrap_or(0))
     }
 
     async fn apply_match_rating(
@@ -1591,5 +1785,76 @@ impl MissionRepository for PostgresRepo {
             won_haft: row.try_get("won_haft").unwrap_or(0),
             referrals: 0,
         })
+    }
+
+    async fn wheel_spins(
+        &self,
+        user_id: Uuid,
+        day_key: &str,
+    ) -> RepoResult<Vec<crate::wheel::WheelSpinRecord>> {
+        let rows = sqlx::query(
+            "SELECT user_id, day, spin_index, kind, segment, reward_shahi, \
+             reward_ashrafi, prize_kind, label_fa, reward_xp, item_id, \
+             duration_hours, expires_at, reference, created_at FROM wheel_spins \
+             WHERE user_id = $1 AND day = $2 ORDER BY spin_index",
+        )
+        .bind(user_id)
+        .bind(day_key)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows
+            .iter()
+            .map(|row| crate::wheel::WheelSpinRecord {
+                user_id: row.try_get("user_id").unwrap_or(user_id),
+                day: row.try_get("day").unwrap_or_default(),
+                spin_index: row.try_get("spin_index").unwrap_or(0),
+                kind: row.try_get("kind").unwrap_or_default(),
+                segment: row.try_get("segment").unwrap_or(0),
+                reward_shahi: row.try_get("reward_shahi").unwrap_or(0),
+                reward_ashrafi: row.try_get("reward_ashrafi").unwrap_or(0),
+                prize_kind: row.try_get("prize_kind").unwrap_or_default(),
+                label_fa: row.try_get("label_fa").unwrap_or_default(),
+                reward_xp: row.try_get("reward_xp").unwrap_or(0),
+                item_id: row.try_get("item_id").ok().flatten(),
+                duration_hours: row.try_get("duration_hours").unwrap_or(0),
+                expires_at: row.try_get("expires_at").ok().flatten(),
+                reference: row.try_get("reference").unwrap_or_default(),
+                created_at: row.try_get("created_at").unwrap_or(0),
+            })
+            .collect())
+    }
+
+    async fn record_wheel_spin(
+        &self,
+        record: &crate::wheel::WheelSpinRecord,
+    ) -> RepoResult<bool> {
+        let inserted = sqlx::query(
+            "INSERT INTO wheel_spins \
+             (user_id, day, spin_index, kind, segment, reward_shahi, \
+              reward_ashrafi, prize_kind, label_fa, reward_xp, item_id, \
+              duration_hours, expires_at, reference, created_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(record.user_id)
+        .bind(&record.day)
+        .bind(record.spin_index)
+        .bind(&record.kind)
+        .bind(record.segment)
+        .bind(record.reward_shahi)
+        .bind(record.reward_ashrafi)
+        .bind(&record.prize_kind)
+        .bind(&record.label_fa)
+        .bind(record.reward_xp)
+        .bind(&record.item_id)
+        .bind(record.duration_hours)
+        .bind(record.expires_at)
+        .bind(&record.reference)
+        .bind(record.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(inserted.rows_affected() > 0)
     }
 }

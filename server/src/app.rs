@@ -1231,6 +1231,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/wallet/rewarded-ad", post(rewarded_ad))
         .route("/missions", get(missions_list))
         .route("/missions/claim", post(missions_claim))
+        .route("/wheel", get(wheel_state))
+        .route("/wheel/spin", post(wheel_spin))
         .route("/wallet/shop/purchase", post(shop_purchase))
         .route("/wallet/shop/inventory", get(shop_inventory))
         .route("/ws", get(ws_upgrade))
@@ -1286,14 +1288,23 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/bot-learning/apply", post(internal_bot_learning_apply))
         .route("/internal/missions/record", post(internal_missions_record))
         .route("/internal/missions/counters", post(internal_missions_counters))
+        .route("/internal/wheel/spins", post(internal_wheel_spins))
+        .route("/internal/wheel/record", post(internal_wheel_record))
         .route("/internal/users/{id}", get(internal_get_user))
         .route("/internal/wallet/credit", post(internal_wallet_credit))
         .route("/internal/wallet/debit", post(internal_wallet_debit))
         .route("/internal/wallet/grant-item", post(internal_grant_item))
+        .route("/internal/wallet/grant-temp-item", post(internal_grant_temp_item))
+        .route("/internal/wallet/entry-ticket/grant", post(internal_entry_ticket_grant))
+        .route("/internal/wallet/entry-ticket/count", post(internal_entry_ticket_count))
+        .route("/internal/wallet/entry-ticket/consume", post(internal_entry_ticket_consume))
+        .route("/internal/wallet/entry-ticket/release", post(internal_entry_ticket_release))
+        .route("/internal/rating/add-xp", post(internal_rating_add_xp))
         .route("/internal/wallet/purchase-item", post(internal_purchase_item))
         .route("/internal/wallet/{id}/balance", get(internal_wallet_balance))
         .route("/internal/wallet/{id}/ledger", get(internal_wallet_ledger))
         .route("/internal/wallet/{id}/inventory", get(internal_wallet_inventory))
+        .route("/internal/wallet/{id}/permanent-inventory", get(internal_wallet_permanent_inventory))
         .route("/internal/rating/apply", post(internal_rating_apply))
         .route("/internal/rating/leaderboard", get(internal_rating_leaderboard))
         .route("/internal/rating/{id}", get(internal_rating))
@@ -2398,6 +2409,104 @@ async fn internal_purchase_item(
     }
 }
 
+#[derive(Deserialize)]
+struct InternalGrantTempItemRequest {
+    user_id: Uuid,
+    item_id: String,
+    expires_at: i64,
+    reference: String,
+}
+
+async fn internal_grant_temp_item(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalGrantTempItemRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state
+        .wallets
+        .grant_temp_item(req.user_id, &req.item_id, req.expires_at, &req.reference)
+        .await
+    {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalEntryTicketRequest {
+    user_id: Uuid,
+    #[serde(default)]
+    reference: String,
+}
+
+async fn internal_entry_ticket_grant(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalEntryTicketRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.grant_entry_ticket(req.user_id, &req.reference).await {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+async fn internal_entry_ticket_count(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalEntryTicketRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.entry_ticket_count(req.user_id).await {
+        Ok(count) => Json(serde_json::json!({ "count": count })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+async fn internal_entry_ticket_consume(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalEntryTicketRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.consume_entry_ticket(req.user_id, &req.reference).await {
+        Ok(consumed) => Json(serde_json::json!({ "consumed": consumed })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+async fn internal_entry_ticket_release(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalEntryTicketRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.wallets.release_entry_ticket(req.user_id, &req.reference).await {
+        Ok(released) => Json(serde_json::json!({ "released": released })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalAddXpRequest {
+    user_id: Uuid,
+    amount_xp: i64,
+    reference: String,
+}
+
+async fn internal_rating_add_xp(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalAddXpRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    match state.ratings.add_xp(req.user_id, req.amount_xp, &req.reference).await {
+        Ok(xp) => Json(serde_json::json!({ "xp": xp })).into_response(),
+        Err(err) => internal_result::<()>(Err(err)),
+    }
+}
+
 async fn internal_wallet_balance(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2426,6 +2535,15 @@ async fn internal_wallet_inventory(
 ) -> Response {
     if let Err(r) = sync_authorized(&state, &headers) { return r; }
     internal_result(state.wallets.inventory(id).await)
+}
+
+async fn internal_wallet_permanent_inventory(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    internal_result(state.wallets.permanent_inventory(id).await)
 }
 
 async fn internal_rating(
@@ -2562,7 +2680,9 @@ async fn merge_account_into(
         let debit_ref = format!("merge:{}", canonical.id);
         let _ = state.wallets.debit(other.id, other_balance, "account_merge", Some(&debit_ref)).await;
     }
-    for item in state.wallets.inventory(other.id).await.unwrap_or_default() {
+    // Permanent items only: a temp wheel cosmetic must not
+    // become permanent through an account merge.
+    for item in state.wallets.permanent_inventory(other.id).await.unwrap_or_default() {
         let _ = state.wallets.grant_item(canonical.id, &item).await;
     }
     let _ = state.ratings.merge_rating(canonical.id, other.id).await;
@@ -2988,6 +3108,297 @@ async fn internal_missions_counters(
         return (StatusCode::SERVICE_UNAVAILABLE, "missions unavailable").into_response();
     };
     internal_result(missions.mission_counters(req.user_id, &req.days).await)
+}
+
+
+/// Collects one online entry: a wheel entry ticket first
+/// (consumed atomically, once, keyed by the entry reference),
+/// else the شاهی debit. Returns Ok(true) when a ticket paid,
+/// Ok(false) when شاهی paid.
+///
+/// Double-charge rules: the ticket count is checked first so
+/// ticketless users (and a not-yet-updated primary, where the
+/// count call errors) go straight to the debit as before. Once
+/// a ticket is known to exist, a consume ERROR fails the entry
+/// instead of debiting — the consume may have landed on the
+/// primary with its response lost, and debiting on top would
+/// charge both. A consume that cleanly returns false (ticket
+/// spent by a parallel match) falls through to the debit.
+/// Callers that abort before match start must release the
+/// ticket (release_entry_ticket, same reference) exactly like
+/// they refund the شاهی debit; once the match starts the
+/// ticket is spent like a paid entry (no refund on leave /
+/// ejection, prize paid normally).
+async fn collect_entry(
+    wallets: &Arc<dyn WalletRepository>,
+    user_id: Uuid,
+    stake_entry: i64,
+    reference: &str,
+) -> Result<bool, crate::repo::RepoError> {
+    let tickets = wallets.entry_ticket_count(user_id).await.unwrap_or(0);
+    if tickets > 0 {
+        match wallets.consume_entry_ticket(user_id, reference).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {} // spent in parallel: pay شاهی below
+            Err(err) => return Err(err),
+        }
+    }
+    wallets
+        .debit(user_id, stake_entry, "match_entry", Some(reference))
+        .await?;
+    Ok(false)
+}
+
+/// چرخ شانس روزانه (owner 2026-12-28): one free spin a Tehran
+/// day, up to three more after a rewarded video. Result and
+/// limits are server-authoritative; شاهی credits through the
+/// ledger once per reference, اشرفی is applied by the client
+/// once per the same reference (like missions).
+async fn wheel_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let Some(repo) = state.missions_repo() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable").into_response();
+    };
+    let day_key = tehran_day_key(crate::repo::now_unix());
+    match repo.wheel_spins(user_id, &day_key).await {
+        Ok(spins) => Json(serde_json::json!(
+            crate::wheel::state_view(&day_key, &spins)
+        ))
+        .into_response(),
+        Err(err) => {
+            tracing::error!(%err, "wheel state failed");
+            (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct WheelSpinRequest {
+    /// Client-generated id per spin tap; retrying with the same
+    /// id returns the same result without double credit.
+    request_id: String,
+    /// True only after the rewarded video completed (client
+    /// claim, same trust model as /wallet/rewarded-ad).
+    #[serde(default)]
+    ad_watched: bool,
+}
+
+async fn wheel_spin(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<WheelSpinRequest>,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    if req.request_id.is_empty() || req.request_id.len() > 64 {
+        return (StatusCode::BAD_REQUEST, "bad request_id").into_response();
+    }
+    let Some(repo) = state.missions_repo() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable").into_response();
+    };
+    let day_key = tehran_day_key(crate::repo::now_unix());
+    let reference = format!("wheel:{day_key}:{}", req.request_id);
+    // Retry loop: a concurrent spin may take the slot first.
+    for _ in 0..3 {
+        let spins = match repo.wheel_spins(user_id, &day_key).await {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(%err, "wheel spins failed");
+                return (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable")
+                    .into_response();
+            }
+        };
+        if let Some(existing) = spins.iter().find(|s| s.reference == reference) {
+            return wheel_spin_response(&state, user_id, existing, true).await;
+        }
+        let Some(kind) = crate::wheel::next_spin_kind(&spins) else {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                "error": "no_spins_left",
+                "message_fa": "چرخش‌های امروزت تموم شده؛ فردا بیا",
+            })))
+            .into_response();
+        };
+        if kind == "ad" && !req.ad_watched {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                "error": "ad_required",
+                "message_fa": "برای چرخش بعدی ویدیو ببین",
+            })))
+            .into_response();
+        }
+        let segment = crate::wheel::roll_segment(&day_key);
+        let now = crate::repo::now_unix();
+        let record = crate::wheel::WheelSpinRecord {
+            user_id,
+            day: day_key.clone(),
+            spin_index: spins.len() as i64,
+            kind: kind.to_string(),
+            segment: segment.index,
+            reward_shahi: segment.reward_shahi,
+            reward_ashrafi: segment.reward_ashrafi,
+            prize_kind: segment.kind.clone(),
+            label_fa: segment.label_fa.clone(),
+            reward_xp: segment.reward_xp,
+            item_id: segment.item_id.clone(),
+            duration_hours: segment.duration_hours,
+            expires_at: (segment.duration_hours > 0)
+                .then(|| now + segment.duration_hours * 3600),
+            reference: reference.clone(),
+            created_at: now,
+        };
+        match repo.record_wheel_spin(&record).await {
+            Ok(true) => return wheel_spin_response(&state, user_id, &record, false).await,
+            Ok(false) => continue, // slot taken / retry: re-read
+            Err(err) => {
+                tracing::error!(%err, "wheel record failed");
+                return (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable")
+                    .into_response();
+            }
+        }
+    }
+    (StatusCode::CONFLICT, Json(serde_json::json!({
+        "error": "busy", "message_fa": "یه لحظه دیگه دوباره بزن",
+    })))
+    .into_response()
+}
+
+async fn wheel_spin_response(
+    state: &AppState,
+    user_id: Uuid,
+    record: &crate::wheel::WheelSpinRecord,
+    already: bool,
+) -> Response {
+    // Prize application is idempotent on the spin reference for
+    // EVERY kind, so this runs on the first response AND on a
+    // same-request retry (already_claimed) without double
+    // credit: شاهی via the ledger unique index, XP via
+    // xp_grants, temp/ticket grants via their reference PK,
+    // perm frame via the inventory PK. اشرفی stays client-side,
+    // applied once per claim_reference like missions. A failed
+    // application is logged and healed by the client's retry.
+    if record.reward_xp > 0 {
+        if let Err(err) = state
+            .ratings
+            .add_xp(user_id, record.reward_xp, &record.reference)
+            .await
+        {
+            tracing::error!(%err, "wheel xp grant failed");
+        }
+    }
+    match record.effective_prize_kind() {
+        "perm_frame" => {
+            if let Some(item_id) = &record.item_id {
+                if let Err(err) = state.wallets.grant_item(user_id, item_id).await {
+                    tracing::error!(%err, "wheel perm frame grant failed");
+                }
+            }
+        }
+        "temp_frame" | "temp_table" | "temp_deck" => {
+            if let Some(item_id) = &record.item_id {
+                let expires_at = record.expires_at.unwrap_or_else(|| {
+                    crate::repo::now_unix() + crate::wheel::TEMP_DURATION_HOURS * 3600
+                });
+                if let Err(err) = state
+                    .wallets
+                    .grant_temp_item(user_id, item_id, expires_at, &record.reference)
+                    .await
+                {
+                    tracing::error!(%err, "wheel temp grant failed");
+                }
+            }
+        }
+        "entry_ticket" => {
+            if let Err(err) = state
+                .wallets
+                .grant_entry_ticket(user_id, &record.reference)
+                .await
+            {
+                tracing::error!(%err, "wheel ticket grant failed");
+            }
+        }
+        _ => {}
+    }
+    // شاهی through the ledger, idempotent on the reference.
+    let balance = if record.reward_shahi > 0 {
+        match state
+            .wallets
+            .credit(user_id, record.reward_shahi, "lucky_wheel", Some(&record.reference))
+            .await
+        {
+            Ok(b) => {
+                state.sync_wallet(user_id).await;
+                Some(b)
+            }
+            Err(err) => {
+                tracing::error!(%err, "wheel credit failed");
+                None
+            }
+        }
+    } else {
+        state.wallets.balance(user_id).await.ok()
+    };
+    let spins = state
+        .missions_repo()
+        .map(|repo| async move { repo.wheel_spins(user_id, &record.day).await });
+    let state_view = match spins {
+        Some(fut) => fut
+            .await
+            .ok()
+            .map(|s| crate::wheel::state_view(&record.day, &s)),
+        None => None,
+    };
+    Json(serde_json::json!({
+        "segment": record.segment,
+        "kind": record.effective_prize_kind(),
+        "label_fa": crate::wheel::record_label(record),
+        "reward_shahi": record.reward_shahi,
+        "reward_ashrafi": record.reward_ashrafi,
+        "reward_xp": record.reward_xp,
+        "item_id": record.item_id,
+        "duration_hours": record.duration_hours,
+        "expires_at": record.expires_at,
+        "spin_kind": record.kind,
+        "claim_reference": record.reference,
+        "already_claimed": already,
+        "balance_shahi": balance,
+        "state": state_view,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct InternalWheelSpinsRequest {
+    user_id: Uuid,
+    day: String,
+}
+
+async fn internal_wheel_spins(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalWheelSpinsRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(repo) = state.missions_repo() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable").into_response();
+    };
+    internal_result(repo.wheel_spins(req.user_id, &req.day).await)
+}
+
+async fn internal_wheel_record(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(record): Json<crate::wheel::WheelSpinRecord>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(repo) = state.missions_repo() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "wheel unavailable").into_response();
+    };
+    internal_result(repo.record_wheel_spin(&record).await)
 }
 
 /// Daily login reward: ۵۰ شاهی once per Tehran calendar day.
@@ -5015,11 +5426,12 @@ impl AppState {
             } => {
                 // Entry fee like any online table (refunded on
                 // abort via entry_paid); prize stays the fixed
-                // system prize if their team wins.
+                // system prize if their team wins. A wheel entry
+                // ticket pays instead of شاهی when held; this
+                // match is already running, so there is no abort
+                // path that would need the ticket restored.
                 let reference = format!("match_entry:{room_id}");
-                if self
-                    .wallets
-                    .debit(user_id, stake_entry, "match_entry", Some(&reference))
+                if collect_entry(&self.wallets, user_id, stake_entry, &reference)
                     .await
                     .is_err()
                 {
@@ -5995,14 +6407,17 @@ impl AppState {
                 if ledger.is_empty() {
                     let _ = wallets.credit(user_id, 200, "starter", Some("starter")).await;
                 }
-                (user_id, wallets.balance(user_id).await.unwrap_or(0))
+                // A wheel entry ticket covers the entry, so a
+                // ticket holder is not blocked by a low balance.
+                let tickets = wallets.entry_ticket_count(user_id).await.unwrap_or(0);
+                (user_id, wallets.balance(user_id).await.unwrap_or(0), tickets)
             }
         }))
         .await;
         let insufficient: Option<Uuid> = balances
             .iter()
-            .find(|(_, balance)| *balance < stake_entry)
-            .map(|(user_id, _)| *user_id);
+            .find(|(_, balance, tickets)| *balance < stake_entry && *tickets == 0)
+            .map(|(user_id, _, _)| *user_id);
         if let Some(broke) = insufficient {
             {
                 let mut reg = self.registry.lock().expect("registry lock");
@@ -6052,18 +6467,23 @@ impl AppState {
             let user_id = *user_id;
             async move {
                 let reference = format!("match_entry:{room_id_for_ref}:{attempt}");
-                let result = wallets
-                    .debit(user_id, stake_entry, "match_entry", Some(&reference))
-                    .await;
+                // Wheel entry ticket first, else شاهی debit
+                // (see collect_entry for the double-charge rules).
+                let result =
+                    collect_entry(&wallets, user_id, stake_entry, &reference).await;
                 (user_id, result)
             }
         }))
         .await;
         let mut debited: Vec<Uuid> = Vec::new();
+        let mut ticket_paid: Vec<Uuid> = Vec::new();
         let mut debit_failed = false;
         for (user_id, result) in debit_results {
             match result {
-                Ok(_) => {
+                Ok(true) => {
+                    ticket_paid.push(user_id);
+                }
+                Ok(false) => {
                     debited.push(user_id);
                 }
                 Err(err) => {
@@ -6073,6 +6493,13 @@ impl AppState {
             }
         }
         if debit_failed {
+            // Abort before start: refund شاهی debits AND restore
+            // consumed tickets, so nobody pays for a match that
+            // never began and nobody is charged twice on retry.
+            for user_id in &ticket_paid {
+                let reference = format!("match_entry:{}:{attempt}", spawn.room_id);
+                let _ = self.wallets.release_entry_ticket(*user_id, &reference).await;
+            }
             for user_id in &debited {
                 let reference =
                     format!("match_entry_refund:{}:{attempt}", spawn.room_id);
@@ -6213,6 +6640,11 @@ impl AppState {
                 }
             }
             if started {
+                // entry_paid tracks شاهی payers only (prize sizing
+                // / removal); ticket payers spent their ticket at
+                // this point and get the same prize if they win.
+                // If everyone paid by ticket the list is empty and
+                // payout sizing falls back to the room rules.
                 reg.entry_paid
                     .insert(room_id, (debited.clone(), stake_entry));
                 let table_tx = spawn_table(spawn);
@@ -6238,6 +6670,13 @@ impl AppState {
             dead
         };
         if !dead.is_empty() {
+            // Same abort rule as debit_failed: tickets restored,
+            // شاهی refunded — entry is only spent once the match
+            // actually starts (entry_paid insert above).
+            for user_id in &ticket_paid {
+                let reference = format!("match_entry:{room_id}:{attempt}");
+                let _ = self.wallets.release_entry_ticket(*user_id, &reference).await;
+            }
             for user_id in &debited {
                 let reference =
                     format!("match_entry_refund:{room_id}:{attempt}");
@@ -6748,5 +7187,88 @@ mod tests {
         }
         // Starter 200 - entry 50 + refund 50 = 200: شاهی intact.
         assert_eq!(state.wallets.balance(host).await.unwrap(), 200);
+    }
+
+    /// Wheel entry ticket: pays the online entry instead of
+    /// شاهی (even at zero balance), consumed exactly once when
+    /// the match starts; an aborted start restores it.
+    #[tokio::test]
+    async fn entry_ticket_pays_entry_once_and_abort_restores_it() {
+        async fn setup(online: bool) -> (Arc<AppState>, Uuid, Uuid) {
+            let repo = Arc::new(InMemoryRepo::new());
+            let state = AppState::new(
+                ServerConfig::default(),
+                repo.clone(),
+                repo.clone(),
+                repo.clone(),
+                Arc::new(crate::repo::InMemoryPresence::new()),
+            );
+            let host = Uuid::new_v4();
+            let room_id = Uuid::new_v4();
+            // Zero balance (starter already spent) + one ticket.
+            state.wallets.credit(host, 200, "starter", Some("starter")).await.unwrap();
+            state.wallets.debit(host, 200, "shop_purchase", Some("drain")).await.unwrap();
+            state.wallets.grant_entry_ticket(host, "wheel:d:req-1").await.unwrap();
+            let (tx, _rx) = mpsc::channel::<String>(64);
+            // Keep the receiver alive via a leaked clone holder:
+            // the seat tx must stay sendable during begin_match.
+            std::mem::forget(_rx);
+            let mut reg = state.registry.lock().expect("registry lock");
+            reg.user_seat.insert(host, (room_id, 0));
+            if online {
+                reg.online.insert(host, ("مهران".into(), tx.clone()));
+            }
+            reg.rooms.insert(
+                room_id,
+                Room {
+                    code: Some("ABC234".into()),
+                    rules: RoomRules::online_default(GameKind::Hokm),
+                    table_theme: None,
+                    settings: RoomSettings {
+                        bot_fill: true,
+                        bot_fill_timeout_ms: 8_000,
+                        turn_timeout_ms: 15_000,
+                    },
+                    host,
+                    seeded: false,
+                    level_hint: 3,
+                    status: RoomStatus::Waiting,
+                    seats: [
+                        Occupant::Human {
+                            user_id: host,
+                            display_name: "مهران".into(),
+                            level: 3,
+                            tx: Some(tx),
+                            away_since: None,
+                        },
+                        Occupant::Empty,
+                        Occupant::Empty,
+                        Occupant::Empty,
+                    ],
+                    table_tx: None,
+                    departed: Vec::new(),
+                },
+            );
+            drop(reg);
+            (state, host, room_id)
+        }
+
+        // Abort (host dropped before start): ticket restored,
+        // balance untouched — no double charge on the retry.
+        let (state, host, room_id) = setup(false).await;
+        state.begin_match(room_id).await;
+        assert_eq!(state.wallets.entry_ticket_count(host).await.unwrap(), 1);
+        assert_eq!(state.wallets.balance(host).await.unwrap(), 0);
+
+        // Start: ticket consumed once, zero شاهی debited.
+        let (state, host, room_id) = setup(true).await;
+        state.begin_match(room_id).await;
+        assert_eq!(state.wallets.entry_ticket_count(host).await.unwrap(), 0);
+        assert_eq!(state.wallets.balance(host).await.unwrap(), 0);
+        {
+            let reg = state.registry.lock().expect("registry lock");
+            let room = reg.rooms.get(&room_id).expect("room survives start");
+            assert!(room.table_tx.is_some(), "match started on ticket entry");
+        }
     }
 }

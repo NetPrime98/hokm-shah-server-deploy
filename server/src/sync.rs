@@ -334,6 +334,75 @@ impl WalletRepository for RemoteAccountRepo {
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
         self.get(&format!("/internal/wallet/{user_id}/inventory")).await
     }
+
+    async fn permanent_inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
+        self.get(&format!("/internal/wallet/{user_id}/permanent-inventory"))
+            .await
+    }
+
+    async fn grant_temp_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        expires_at: i64,
+        reference: &str,
+    ) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .post(
+                "/internal/wallet/grant-temp-item",
+                serde_json::json!({
+                    "user_id": user_id, "item_id": item_id,
+                    "expires_at": expires_at, "reference": reference,
+                }),
+                2, // idempotent on reference
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn grant_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .post(
+                "/internal/wallet/entry-ticket/grant",
+                serde_json::json!({ "user_id": user_id, "reference": reference }),
+                2, // idempotent on reference
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn entry_ticket_count(&self, user_id: Uuid) -> RepoResult<i64> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/wallet/entry-ticket/count",
+                serde_json::json!({ "user_id": user_id }),
+                2,
+            )
+            .await?;
+        Ok(resp.get("count").and_then(|v| v.as_i64()).unwrap_or(0))
+    }
+
+    async fn consume_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/wallet/entry-ticket/consume",
+                serde_json::json!({ "user_id": user_id, "reference": reference }),
+                3, // idempotent on the entry reference
+            )
+            .await?;
+        Ok(resp.get("consumed").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
+
+    async fn release_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/wallet/entry-ticket/release",
+                serde_json::json!({ "user_id": user_id, "reference": reference }),
+                2, // idempotent: a replay just finds nothing to restore
+            )
+            .await?;
+        Ok(resp.get("released").and_then(|v| v.as_bool()).unwrap_or(false))
+    }
     async fn catalog_item(&self, item_id: &str)
         -> RepoResult<Option<crate::repo::CatalogItem>> {
         self.admin_call("catalog_item",
@@ -367,6 +436,20 @@ impl WalletRepository for RemoteAccountRepo {
 impl RatingRepository for RemoteAccountRepo {
     async fn rating(&self, user_id: Uuid) -> RepoResult<RatingRecord> {
         self.get(&format!("/internal/rating/{user_id}")).await
+    }
+
+    async fn add_xp(&self, user_id: Uuid, amount: i64, reference: &str) -> RepoResult<i64> {
+        let resp: serde_json::Value = self
+            .post(
+                "/internal/rating/add-xp",
+                serde_json::json!({
+                    "user_id": user_id, "amount_xp": amount,
+                    "reference": reference,
+                }),
+                3, // idempotent on reference
+            )
+            .await?;
+        Ok(resp.get("xp").and_then(|v| v.as_i64()).unwrap_or(0))
     }
 
     async fn apply_match_rating(
@@ -533,6 +616,28 @@ impl MissionRepository for RemoteAccountRepo {
             2,
         )
         .await
+    }
+
+    async fn wheel_spins(
+        &self,
+        user_id: Uuid,
+        day_key: &str,
+    ) -> RepoResult<Vec<crate::wheel::WheelSpinRecord>> {
+        self.post(
+            "/internal/wheel/spins",
+            serde_json::json!({ "user_id": user_id, "day": day_key }),
+            2,
+        )
+        .await
+    }
+
+    async fn record_wheel_spin(
+        &self,
+        record: &crate::wheel::WheelSpinRecord,
+    ) -> RepoResult<bool> {
+        // Idempotent on reference + (user, day, spin_index).
+        self.post("/internal/wheel/record", serde_json::json!(record), 3)
+            .await
     }
 }
 

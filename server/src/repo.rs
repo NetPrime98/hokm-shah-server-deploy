@@ -162,6 +162,10 @@ pub trait UserRepository: Send + Sync {
 #[async_trait]
 pub trait RatingRepository: Send + Sync {
     async fn rating(&self, user_id: Uuid) -> RepoResult<crate::rating::RatingRecord>;
+    /// Adds XP (تجربه) outside a match (wheel prize). Idempotent
+    /// on `reference`: replaying the same reference adds nothing.
+    /// Returns the new effective XP.
+    async fn add_xp(&self, user_id: Uuid, amount: i64, reference: &str) -> RepoResult<i64>;
     /// Applies a finished match: `players` is seat occupants as in
     /// MatchRecord (user id strings or "bot"), winner_team 0/1.
     /// Returns per-user signed changes. Re-applying the same match
@@ -374,7 +378,36 @@ pub trait WalletRepository: Send + Sync {
     async fn ledger(&self, user_id: Uuid) -> RepoResult<Vec<LedgerEntry>>;
     /// Grants a catalog item (inventory). Idempotent.
     async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()>;
+    /// Permanent inventory PLUS unexpired temp grants (wheel
+    /// temp frame/table/deck). An expired temp grant simply
+    /// drops out; a permanently owned item stays.
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>>;
+    /// Permanent items only (no temp grants). Account merge uses
+    /// this so a 24h wheel cosmetic never becomes permanent.
+    async fn permanent_inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>>;
+    /// Grants a catalog item until `expires_at` (unix seconds).
+    /// Idempotent on `reference`: a replay never extends expiry.
+    async fn grant_temp_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        expires_at: i64,
+        reference: &str,
+    ) -> RepoResult<()>;
+    /// Grants one free-entry ticket. Idempotent on `reference`.
+    async fn grant_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<()>;
+    /// Unconsumed entry tickets the user holds.
+    async fn entry_ticket_count(&self, user_id: Uuid) -> RepoResult<i64>;
+    /// Atomically consumes one ticket for entry `reference`.
+    /// True when this entry is ticket-paid: either a ticket was
+    /// just consumed, or this same reference already consumed
+    /// one (retry — never burns a second ticket). False when
+    /// the user holds no ticket; caller then debits شاهی.
+    async fn consume_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool>;
+    /// Restores the ticket consumed for `reference` (match
+    /// aborted before start, like the شاهی entry refund).
+    /// True when a ticket was restored; idempotent.
+    async fn release_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool>;
 
     /// Server catalog row for an item (price authority), if known.
     async fn catalog_item(&self, item_id: &str) -> RepoResult<Option<CatalogItem>>;
@@ -410,6 +443,20 @@ pub trait MissionRepository: Send + Sync {
         user_id: Uuid,
         day_keys: &[String],
     ) -> RepoResult<crate::missions::MissionCounters>;
+
+    /// چرخ شانس روزانه: today's recorded spins for one user.
+    async fn wheel_spins(
+        &self,
+        user_id: Uuid,
+        day_key: &str,
+    ) -> RepoResult<Vec<crate::wheel::WheelSpinRecord>>;
+    /// Record one spin atomically. Returns false when the
+    /// (user, day, spin_index) slot or the reference already
+    /// exists (concurrent spin / retry) — caller re-reads.
+    async fn record_wheel_spin(
+        &self,
+        record: &crate::wheel::WheelSpinRecord,
+    ) -> RepoResult<bool>;
 }
 
 /// A player report (chat/moderation hook).
@@ -550,16 +597,16 @@ pub struct AdminShop {
 /// Default catalog seed (id, name_fa, type, currency, price),
 /// mirroring the app ShopCatalog; admin edits persist over it.
 pub const DEFAULT_CATALOG: &[(&str, &str, &str, &str, i64)] = &[
-    ("deck_achaemenid", "دسته هخامنشی", "deck", "shahi", 400),
-    ("deck_parthian", "دسته اشکانی", "deck", "ashrafi", 800),
-    ("deck_sassanid", "دسته ساسانی", "deck", "shahi", 400),
-    ("deck_safavid", "دسته صفوی", "deck", "ashrafi", 1000),
-    ("deck_qajar", "دسته قاجاری", "deck", "ashrafi", 800),
-    ("deck_pahlavi", "دسته پهلوی", "deck", "shahi", 400),
-    ("deck_isfahan", "دسته کاشی اصفهان", "deck", "ashrafi", 600),
-    ("deck_garden", "دسته باغ ایرانی", "deck", "ashrafi", 600),
-    ("deck_simorgh", "دسته سیمرغ و شب", "deck", "ashrafi", 800),
-    ("deck_kilim", "دسته گلیم قشقایی", "deck", "ashrafi", 700),
+    ("deck_achaemenid", "دسته هخامنشی", "deck", "shahi", 800),
+    ("deck_parthian", "دسته اشکانی", "deck", "ashrafi", 1600),
+    ("deck_sassanid", "دسته ساسانی", "deck", "shahi", 800),
+    ("deck_safavid", "دسته صفوی", "deck", "ashrafi", 2000),
+    ("deck_qajar", "دسته قاجاری", "deck", "ashrafi", 1600),
+    ("deck_pahlavi", "دسته پهلوی", "deck", "shahi", 800),
+    ("deck_isfahan", "دسته کاشی اصفهان", "deck", "ashrafi", 1200),
+    ("deck_garden", "دسته باغ ایرانی", "deck", "ashrafi", 1200),
+    ("deck_simorgh", "دسته سیمرغ و شب", "deck", "ashrafi", 1600),
+    ("deck_kilim", "دسته گلیم قشقایی", "deck", "ashrafi", 1400),
     ("deck_classic", "دسته کلاسیک", "deck", "ashrafi", 0),
     ("deck_minimal", "دسته مینیمال سفید", "deck", "ashrafi", 0),
     ("table_wooden", "میز چوبی شاهی", "table", "ashrafi", 0),
@@ -637,6 +684,23 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// One temporary cosmetic grant (wheel temp_* prize).
+#[derive(Debug, Clone)]
+struct TempGrant {
+    user_id: Uuid,
+    item_id: String,
+    expires_at: i64,
+    reference: String,
+}
+
+/// One free-entry ticket (wheel entry_ticket prize).
+#[derive(Debug, Clone)]
+struct EntryTicket {
+    user_id: Uuid,
+    grant_reference: String,
+    consume_reference: Option<String>,
+}
+
 /// In-memory user + match store (tests / local dev).
 #[derive(Debug, Default)]
 pub struct InMemoryRepo {
@@ -658,6 +722,10 @@ pub struct InMemoryRepo {
     news: Mutex<Vec<NewsItem>>,
     mission_progress: Mutex<HashMap<(Uuid, String), crate::missions::MissionCounters>>,
     mission_applied: Mutex<std::collections::HashSet<Uuid>>,
+    wheel_spins: Mutex<Vec<crate::wheel::WheelSpinRecord>>,
+    temp_grants: Mutex<Vec<TempGrant>>,
+    entry_tickets: Mutex<Vec<EntryTicket>>,
+    xp_applied: Mutex<std::collections::HashSet<(Uuid, String)>>,
     catalog: Mutex<HashMap<String, CatalogItem>>,
     user_news: Mutex<Vec<(Uuid, String, NewsItem)>>,
 }
@@ -919,6 +987,28 @@ impl RatingRepository for InMemoryRepo {
             .unwrap_or_else(|| crate::rating::RatingRecord::new(user_id)))
     }
 
+    async fn add_xp(&self, user_id: Uuid, amount: i64, reference: &str) -> RepoResult<i64> {
+        if amount <= 0 {
+            return Err(RepoError("invalid xp amount".into()));
+        }
+        let mut ratings = self.ratings.lock().expect("repo lock");
+        let record = ratings
+            .entry(user_id)
+            .or_insert_with(|| crate::rating::RatingRecord::new(user_id));
+        if self
+            .xp_applied
+            .lock()
+            .expect("repo lock")
+            .insert((user_id, reference.to_string()))
+        {
+            // Effective XP first: stored xp can lag the
+            // retroactive wins/losses conversion (rating::xp()).
+            record.xp = record.xp() + amount;
+            record.updated_at = now_unix();
+        }
+        Ok(record.xp())
+    }
+
     async fn apply_match_rating(
         &self,
         match_id: Uuid,
@@ -1116,6 +1206,26 @@ impl WalletRepository for InMemoryRepo {
     }
 
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
+        let mut items = self
+            .inventory
+            .lock()
+            .expect("repo lock")
+            .get(&user_id)
+            .cloned()
+            .unwrap_or_default();
+        let now = now_unix();
+        for grant in self.temp_grants.lock().expect("repo lock").iter() {
+            if grant.user_id == user_id
+                && grant.expires_at > now
+                && !items.contains(&grant.item_id)
+            {
+                items.push(grant.item_id.clone());
+            }
+        }
+        Ok(items)
+    }
+
+    async fn permanent_inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
         Ok(self
             .inventory
             .lock()
@@ -1123,6 +1233,85 @@ impl WalletRepository for InMemoryRepo {
             .get(&user_id)
             .cloned()
             .unwrap_or_default())
+    }
+
+    async fn grant_temp_item(
+        &self,
+        user_id: Uuid,
+        item_id: &str,
+        expires_at: i64,
+        reference: &str,
+    ) -> RepoResult<()> {
+        let mut grants = self.temp_grants.lock().expect("repo lock");
+        if !grants
+            .iter()
+            .any(|g| g.user_id == user_id && g.reference == reference)
+        {
+            grants.push(TempGrant {
+                user_id,
+                item_id: item_id.to_string(),
+                expires_at,
+                reference: reference.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn grant_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<()> {
+        let mut tickets = self.entry_tickets.lock().expect("repo lock");
+        if !tickets
+            .iter()
+            .any(|t| t.user_id == user_id && t.grant_reference == reference)
+        {
+            tickets.push(EntryTicket {
+                user_id,
+                grant_reference: reference.to_string(),
+                consume_reference: None,
+            });
+        }
+        Ok(())
+    }
+
+    async fn entry_ticket_count(&self, user_id: Uuid) -> RepoResult<i64> {
+        Ok(self
+            .entry_tickets
+            .lock()
+            .expect("repo lock")
+            .iter()
+            .filter(|t| t.user_id == user_id && t.consume_reference.is_none())
+            .count() as i64)
+    }
+
+    async fn consume_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool> {
+        let mut tickets = self.entry_tickets.lock().expect("repo lock");
+        if tickets.iter().any(|t| {
+            t.user_id == user_id && t.consume_reference.as_deref() == Some(reference)
+        }) {
+            return Ok(true); // this entry already paid by ticket
+        }
+        match tickets
+            .iter_mut()
+            .find(|t| t.user_id == user_id && t.consume_reference.is_none())
+        {
+            Some(ticket) => {
+                ticket.consume_reference = Some(reference.to_string());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn release_entry_ticket(&self, user_id: Uuid, reference: &str) -> RepoResult<bool> {
+        let mut tickets = self.entry_tickets.lock().expect("repo lock");
+        match tickets.iter_mut().find(|t| {
+            t.user_id == user_id && t.consume_reference.as_deref() == Some(reference)
+        }) {
+            Some(ticket) => {
+                ticket.consume_reference = None;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
 
@@ -1254,6 +1443,38 @@ impl MissionRepository for InMemoryRepo {
             }
         }
         Ok(total)
+    }
+
+    async fn wheel_spins(
+        &self,
+        user_id: Uuid,
+        day_key: &str,
+    ) -> RepoResult<Vec<crate::wheel::WheelSpinRecord>> {
+        let rows = self.wheel_spins.lock().expect("repo lock");
+        let mut out: Vec<_> = rows
+            .iter()
+            .filter(|r| r.user_id == user_id && r.day == day_key)
+            .cloned()
+            .collect();
+        out.sort_by_key(|r| r.spin_index);
+        Ok(out)
+    }
+
+    async fn record_wheel_spin(
+        &self,
+        record: &crate::wheel::WheelSpinRecord,
+    ) -> RepoResult<bool> {
+        let mut rows = self.wheel_spins.lock().expect("repo lock");
+        if rows.iter().any(|r| {
+            r.reference == record.reference
+                || (r.user_id == record.user_id
+                    && r.day == record.day
+                    && r.spin_index == record.spin_index)
+        }) {
+            return Ok(false);
+        }
+        rows.push(record.clone());
+        Ok(true)
     }
 }
 
@@ -1690,6 +1911,67 @@ mod tests {
 
 
     #[tokio::test]
+    async fn wheel_prize_grants_claim_once_and_expire() {
+        let repo = InMemoryRepo::new();
+        let user = Uuid::new_v4();
+        let now = now_unix();
+        // XP once per spin reference, retry adds nothing.
+        assert_eq!(repo.add_xp(user, 30, "wheel:d:req-1").await.unwrap(), 30);
+        assert_eq!(repo.add_xp(user, 30, "wheel:d:req-1").await.unwrap(), 30);
+        assert_eq!(repo.add_xp(user, 20, "wheel:d:req-2").await.unwrap(), 50);
+        assert_eq!(repo.rating(user).await.unwrap().xp(), 50);
+        // Temp grant: in inventory while unexpired, out after;
+        // replaying the reference never extends the expiry.
+        repo.grant_temp_item(user, "frame_gold", now + 3600, "wheel:d:req-3")
+            .await
+            .unwrap();
+        repo.grant_temp_item(user, "frame_gold", now + 999_999, "wheel:d:req-3")
+            .await
+            .unwrap();
+        assert!(repo.inventory(user).await.unwrap().contains(&"frame_gold".to_string()));
+        repo.grant_temp_item(user, "table_red_carpet", now - 1, "wheel:d:req-4")
+            .await
+            .unwrap();
+        assert!(!repo
+            .inventory(user)
+            .await
+            .unwrap()
+            .contains(&"table_red_carpet".to_string()));
+        // A permanently owned item survives temp expiry of the
+        // same id (clean revert, no ownership loss).
+        repo.grant_item(user, "table_red_carpet").await.unwrap();
+        assert!(repo
+            .inventory(user)
+            .await
+            .unwrap()
+            .contains(&"table_red_carpet".to_string()));
+    }
+
+    #[tokio::test]
+    async fn entry_ticket_granted_and_consumed_once() {
+        let repo = InMemoryRepo::new();
+        let user = Uuid::new_v4();
+        assert_eq!(repo.entry_ticket_count(user).await.unwrap(), 0);
+        assert!(!repo.consume_entry_ticket(user, "match_entry:r:1").await.unwrap());
+        // Grant once per spin reference.
+        repo.grant_entry_ticket(user, "wheel:d:req-1").await.unwrap();
+        repo.grant_entry_ticket(user, "wheel:d:req-1").await.unwrap();
+        assert_eq!(repo.entry_ticket_count(user).await.unwrap(), 1);
+        // Consume once; same entry reference retry is still
+        // ticket-paid and burns no second ticket.
+        assert!(repo.consume_entry_ticket(user, "match_entry:r:1").await.unwrap());
+        assert!(repo.consume_entry_ticket(user, "match_entry:r:1").await.unwrap());
+        assert_eq!(repo.entry_ticket_count(user).await.unwrap(), 0);
+        assert!(!repo.consume_entry_ticket(user, "match_entry:r:2").await.unwrap());
+        // Abort restores the ticket exactly once.
+        assert!(repo.release_entry_ticket(user, "match_entry:r:1").await.unwrap());
+        assert!(!repo.release_entry_ticket(user, "match_entry:r:1").await.unwrap());
+        assert_eq!(repo.entry_ticket_count(user).await.unwrap(), 1);
+        assert!(repo.consume_entry_ticket(user, "match_entry:r:3").await.unwrap());
+        assert_eq!(repo.entry_ticket_count(user).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn admin_shop_price_grant_refund_and_welcome_once() {
         let repo = InMemoryRepo::new();
         let user = repo.create_user("مهران").await.unwrap();
@@ -1712,15 +1994,15 @@ mod tests {
         assert!(!repo.admin_shop_grant(user.id, "frame_jeweled").await.unwrap());
         assert!(repo.admin_shop_grant(Uuid::new_v4(), "frame_jeweled").await.is_err());
         // Purchase then refund once only; balance and ownership restored.
-        repo.credit(user.id, 500, "starter", Some("starter")).await.unwrap();
-        assert_eq!(repo.purchase_item(user.id, "deck_sassanid", 400).await.unwrap(), (100, false));
+        repo.credit(user.id, 900, "starter", Some("starter")).await.unwrap();
+        assert_eq!(repo.purchase_item(user.id, "deck_sassanid", 800).await.unwrap(), (100, false));
         let shop = repo.admin_shop().await.unwrap();
         assert_eq!(shop.total_sales, 1);
-        assert_eq!(shop.total_revenue_shahi, 400);
+        assert_eq!(shop.total_revenue_shahi, 800);
         let ledger_id = shop.recent_purchases[0].ledger_id;
         let (uid, item, amount) = repo.admin_shop_refund(ledger_id).await.unwrap();
-        assert_eq!((uid, item.as_str(), amount), (user.id, "deck_sassanid", 400));
-        assert_eq!(repo.balance(user.id).await.unwrap(), 500);
+        assert_eq!((uid, item.as_str(), amount), (user.id, "deck_sassanid", 800));
+        assert_eq!(repo.balance(user.id).await.unwrap(), 900);
         assert!(!repo.inventory(user.id).await.unwrap().contains(&"deck_sassanid".to_string()));
         assert!(repo.admin_shop_refund(ledger_id).await.is_err());
         assert_eq!(repo.admin_shop().await.unwrap().total_revenue_shahi, 0);
