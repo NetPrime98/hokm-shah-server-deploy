@@ -61,6 +61,7 @@ impl PostgresRepo {
             include_str!("../migrations/0019_wheel.sql"),
             include_str!("../migrations/0020_wheel_prizes.sql"),
             include_str!("../migrations/0021_deck_prices_double.sql"),
+            include_str!("../migrations/0022_two_server_sync.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -1856,5 +1857,593 @@ impl MissionRepository for PostgresRepo {
         .await
         .map_err(|e| RepoError(e.to_string()))?;
         Ok(inserted.rows_affected() > 0)
+    }
+}
+
+// ---- Two-server redundancy store (phase 2+3) ----
+// See sync_store.rs / docs/two-server-redundancy.md. All applies
+// are idempotent on their dedup key (ledger reference, match id,
+// message UUID, outbox dedup_key).
+
+use crate::sync_store::{
+    BotProfileRow, ChatSyncMessage, InventoryRow, MissionProgressRow, OutboxEntry, ReportRow,
+    SyncRepository, SyncSnapshot, SyncUser, TempGrantRow, TicketRow, UserNewsRow, XpGrantRow,
+};
+
+impl PostgresRepo {
+    async fn ensure_user_row(&self, id: Uuid) {
+        let _ = sqlx::query(
+            "INSERT INTO users (id, display_name, avatar_id, created_at) \
+             VALUES ($1, 'بازیکن', 1, $2) ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(id)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool)
+        .await;
+    }
+    async fn identity_taken_by_other(
+        &self,
+        column: &str,
+        value: &Option<String>,
+        except: Uuid,
+    ) -> bool {
+        let Some(value) = value else { return false };
+        let sql = format!(
+            "SELECT id FROM users WHERE lower({column}) = lower($1) AND id <> $2 LIMIT 1"
+        );
+        sqlx::query(&sql)
+            .bind(value)
+            .bind(except)
+            .fetch_optional(&self.pool)
+            .await
+            .map(|r| r.is_some())
+            .unwrap_or(false)
+    }
+}
+
+#[async_trait]
+impl SyncRepository for PostgresRepo {
+    async fn import_user(&self, user: &UserRecord) -> RepoResult<UserRecord> {
+        let mut incoming = user.clone();
+        if self.identity_taken_by_other("google_sub", &incoming.google_sub, user.id).await {
+            incoming.google_sub = None;
+        }
+        if self.identity_taken_by_other("email", &incoming.email, user.id).await {
+            incoming.email = None;
+        }
+        if self.identity_taken_by_other("device_id", &incoming.device_id, user.id).await {
+            incoming.device_id = None;
+        }
+        if let Some(existing) = self.get_user(user.id).await? {
+            let mut merged = existing.clone();
+            merged.created_at = merged.created_at.min(incoming.created_at);
+            if merged.google_sub.is_none() {
+                merged.google_sub = incoming.google_sub.clone();
+            }
+            if merged.email.is_none() {
+                merged.email = incoming.email.clone();
+            }
+            if merged.device_id.is_none() {
+                merged.device_id = incoming.device_id.clone();
+            }
+            let incoming_newer = incoming.username_changed_at.unwrap_or(0)
+                >= existing.username_changed_at.unwrap_or(0);
+            if incoming.username.is_some() && (existing.username.is_none() || incoming_newer) {
+                let base = incoming.username.clone().unwrap();
+                let mut name = base.clone();
+                let mut n = 2;
+                while self.username_taken(&name, Some(user.id)).await? {
+                    name = format!("{base}{n}");
+                    n += 1;
+                }
+                merged.display_name = name.clone();
+                merged.username = Some(name);
+                merged.username_changed_at = incoming.username_changed_at;
+                merged.avatar_id = incoming.avatar_id;
+            } else if existing.username.is_none() && incoming.avatar_id != 1 {
+                merged.avatar_id = incoming.avatar_id;
+                if merged.display_name == "بازیکن" {
+                    merged.display_name = incoming.display_name.clone();
+                }
+            }
+            sqlx::query(
+                "UPDATE users SET display_name=$2, username=$3, google_sub=$4, email=$5, \
+                 device_id=$6, avatar_id=$7, created_at=$8, username_changed_at=$9 WHERE id=$1",
+            )
+            .bind(merged.id).bind(&merged.display_name).bind(&merged.username)
+            .bind(&merged.google_sub).bind(&merged.email).bind(&merged.device_id)
+            .bind(merged.avatar_id).bind(merged.created_at).bind(merged.username_changed_at)
+            .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+            return Ok(merged);
+        }
+        if let Some(base) = incoming.username.clone() {
+            let mut name = base.clone();
+            let mut n = 2;
+            while self.username_taken(&name, Some(user.id)).await? {
+                name = format!("{base}{n}");
+                n += 1;
+            }
+            if name != base {
+                incoming.display_name = name.clone();
+                incoming.username = Some(name);
+            }
+        }
+        sqlx::query(
+            "INSERT INTO users (id, display_name, username, google_sub, email, device_id, \
+             avatar_id, created_at, username_changed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+             ON CONFLICT (id) DO NOTHING",
+        )
+        .bind(incoming.id).bind(&incoming.display_name).bind(&incoming.username)
+        .bind(&incoming.google_sub).bind(&incoming.email).bind(&incoming.device_id)
+        .bind(incoming.avatar_id).bind(incoming.created_at).bind(incoming.username_changed_at)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        self.insert_welcome_news(incoming.id).await;
+        Ok(self.get_user(incoming.id).await?.unwrap_or(incoming))
+    }
+
+    async fn apply_resolved_user(&self, user: &UserRecord) -> RepoResult<UserRecord> {
+        self.ensure_user_row(user.id).await;
+        let existing = self.get_user(user.id).await?;
+        let mut resolved = user.clone();
+        if let Some(existing) = existing {
+            resolved.created_at = existing.created_at.min(user.created_at);
+            if resolved.username.is_none() {
+                resolved.username = existing.username.clone();
+                resolved.username_changed_at = existing.username_changed_at;
+                resolved.display_name = existing.display_name.clone();
+            }
+            if resolved.google_sub.is_none() { resolved.google_sub = existing.google_sub; }
+            if resolved.email.is_none() { resolved.email = existing.email; }
+            if resolved.device_id.is_none() { resolved.device_id = existing.device_id; }
+        }
+        sqlx::query(
+            "UPDATE users SET display_name=$2, username=$3, google_sub=$4, email=$5, \
+             device_id=$6, avatar_id=$7, created_at=$8, username_changed_at=$9 WHERE id=$1",
+        )
+        .bind(resolved.id).bind(&resolved.display_name).bind(&resolved.username)
+        .bind(&resolved.google_sub).bind(&resolved.email).bind(&resolved.device_id)
+        .bind(resolved.avatar_id).bind(resolved.created_at).bind(resolved.username_changed_at)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(resolved)
+    }
+
+    async fn import_sync_user(&self, row: &SyncUser) -> RepoResult<UserRecord> {
+        let user = self.import_user(&row.user).await?;
+        if let Some(seen) = row.last_seen_at {
+            let _ = sqlx::query(
+                "UPDATE users SET last_seen_at = GREATEST(COALESCE(last_seen_at,0), $2) WHERE id=$1",
+            ).bind(user.id).bind(seen).execute(&self.pool).await;
+        }
+        if row.banned {
+            let _ = sqlx::query(
+                "UPDATE users SET banned_at = COALESCE(banned_at, $2), ban_reason=$3, ban_until=$4 WHERE id=$1",
+            ).bind(user.id).bind(crate::repo::now_unix())
+            .bind(&row.ban_reason).bind(row.ban_until).execute(&self.pool).await;
+        }
+        Ok(user)
+    }
+
+    async fn list_sync_users(&self) -> RepoResult<Vec<SyncUser>> {
+        let rows = sqlx::query(
+            "SELECT id, display_name, username, google_sub, avatar_id, created_at, \
+             username_changed_at, email, device_id, last_seen_at, banned_at, ban_reason, ban_until \
+             FROM users ORDER BY created_at LIMIT 10000",
+        ).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|row| SyncUser {
+            user: UserRecord {
+                id: row.get("id"), display_name: row.get("display_name"),
+                username: row.try_get("username").ok().flatten(),
+                google_sub: row.try_get("google_sub").ok().flatten(),
+                email: row.try_get("email").ok().flatten(),
+                device_id: row.try_get("device_id").ok().flatten(),
+                avatar_id: row.try_get("avatar_id").unwrap_or(1),
+                created_at: row.get("created_at"),
+                username_changed_at: row.try_get("username_changed_at").ok().flatten(),
+            },
+            last_seen_at: row.try_get("last_seen_at").ok().flatten(),
+            banned: row.try_get::<Option<i64>, _>("banned_at").ok().flatten().is_some(),
+            ban_reason: row.try_get("ban_reason").ok().flatten(),
+            ban_until: row.try_get("ban_until").ok().flatten(),
+        }).collect())
+    }
+
+    async fn import_ledger_entry(&self, entry: &LedgerEntry) -> RepoResult<bool> {
+        self.ensure_user_row(entry.user_id).await;
+        let mut tx = self.pool.begin().await.map_err(|e| RepoError(e.to_string()))?;
+        let duplicate = sqlx::query(
+            "SELECT id FROM wallet_ledger WHERE id=$1 OR \
+             ($4::text IS NOT NULL AND user_id=$2 AND reason=$3 AND reference=$4) LIMIT 1",
+        ).bind(entry.id).bind(entry.user_id).bind(&entry.reason).bind(&entry.reference)
+        .fetch_optional(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        if duplicate.is_some() {
+            return Ok(false);
+        }
+        sqlx::query(
+            "INSERT INTO wallets (user_id, balance_shahi, updated_at) VALUES ($1,0,$2) \
+             ON CONFLICT (user_id) DO NOTHING",
+        ).bind(entry.user_id).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        let row = sqlx::query(
+            "UPDATE wallets SET balance_shahi = balance_shahi + $2, updated_at=$3 \
+             WHERE user_id=$1 RETURNING balance_shahi",
+        ).bind(entry.user_id).bind(entry.delta_shahi).bind(crate::repo::now_unix())
+        .fetch_one(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        let balance: i64 = row.get("balance_shahi");
+        let inserted = sqlx::query(
+            "INSERT INTO wallet_ledger (id, user_id, delta_shahi, balance_after, reason, reference, created_at) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING",
+        ).bind(entry.id).bind(entry.user_id).bind(entry.delta_shahi).bind(balance)
+        .bind(&entry.reason).bind(&entry.reference).bind(entry.created_at)
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        if inserted.rows_affected() == 0 {
+            // Lost a race with the same reference: roll back the
+            // balance bump by aborting the transaction.
+            tx.rollback().await.map_err(|e| RepoError(e.to_string()))?;
+            return Ok(false);
+        }
+        tx.commit().await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(true)
+    }
+
+    async fn import_rating(&self, record: &crate::rating::RatingRecord) -> RepoResult<()> {
+        self.ensure_user_row(record.user_id).await;
+        sqlx::query(
+            "INSERT INTO player_ratings (user_id, points, wins, losses, streak, best_streak, last_delta, updated_at, xp) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
+             ON CONFLICT (user_id) DO UPDATE SET \
+               points = CASE WHEN EXCLUDED.updated_at >= player_ratings.updated_at THEN EXCLUDED.points ELSE player_ratings.points END, \
+               wins = CASE WHEN EXCLUDED.updated_at >= player_ratings.updated_at THEN EXCLUDED.wins ELSE player_ratings.wins END, \
+               losses = CASE WHEN EXCLUDED.updated_at >= player_ratings.updated_at THEN EXCLUDED.losses ELSE player_ratings.losses END, \
+               streak = CASE WHEN EXCLUDED.updated_at >= player_ratings.updated_at THEN EXCLUDED.streak ELSE player_ratings.streak END, \
+               best_streak = GREATEST(player_ratings.best_streak, EXCLUDED.best_streak), \
+               last_delta = CASE WHEN EXCLUDED.updated_at >= player_ratings.updated_at THEN EXCLUDED.last_delta ELSE player_ratings.last_delta END, \
+               updated_at = GREATEST(player_ratings.updated_at, EXCLUDED.updated_at), \
+               xp = GREATEST(player_ratings.xp, EXCLUDED.xp, \
+                    GREATEST(player_ratings.wins, EXCLUDED.wins) * 30 + \
+                    GREATEST(player_ratings.losses, EXCLUDED.losses) * 12)",
+        ).bind(record.user_id).bind(record.points).bind(record.wins).bind(record.losses)
+        .bind(record.streak).bind(record.best_streak).bind(record.last_delta)
+        .bind(record.updated_at).bind(record.xp())
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn import_xp_grant(&self, row: &XpGrantRow) -> RepoResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO xp_grants (user_id, reference, amount, created_at) VALUES ($1,$2,$3,$4) \
+             ON CONFLICT (user_id, reference) DO NOTHING",
+        ).bind(row.user_id).bind(&row.reference).bind(row.amount)
+        .bind(crate::repo::now_unix()).execute(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn mark_rating_applied(&self, match_id: Uuid) -> RepoResult<()> {
+        sqlx::query("INSERT INTO rating_applied_matches (match_id, applied_at) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(match_id).bind(crate::repo::now_unix()).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn mark_mission_applied(&self, match_id: Uuid) -> RepoResult<()> {
+        sqlx::query("INSERT INTO mission_applied_matches (match_id, applied_at) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(match_id).bind(crate::repo::now_unix()).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn mark_bot_learning_applied(&self, match_id: Uuid) -> RepoResult<()> {
+        sqlx::query("INSERT INTO bot_learning_applied_matches (match_id, applied_at) VALUES ($1,$2) ON CONFLICT DO NOTHING")
+            .bind(match_id).bind(crate::repo::now_unix()).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn set_inventory(&self, user_id: Uuid, items: &[String]) -> RepoResult<()> {
+        self.ensure_user_row(user_id).await;
+        for item_id in items {
+            sqlx::query(
+                "INSERT INTO catalog_items (id, item_type, price_shahi, active) VALUES ($1,'marker',0,FALSE) \
+                 ON CONFLICT (id) DO NOTHING",
+            ).bind(item_id).execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        }
+        sqlx::query("DELETE FROM inventory WHERE user_id=$1")
+            .bind(user_id).execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        for item_id in items {
+            sqlx::query(
+                "INSERT INTO inventory (user_id, item_id, acquired_at) VALUES ($1,$2,$3) \
+                 ON CONFLICT (user_id, item_id) DO NOTHING",
+            ).bind(user_id).bind(item_id).bind(crate::repo::now_unix())
+            .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn import_temp_grant(&self, row: &TempGrantRow) -> RepoResult<()> {
+        self.grant_temp_item(row.user_id, &row.item_id, row.expires_at, &row.reference).await
+    }
+    async fn import_ticket(&self, row: &TicketRow) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO entry_tickets (grant_reference, user_id, granted_at, consumed_at, consume_reference) \
+             VALUES ($1,$2,$3,$4,$5) \
+             ON CONFLICT (user_id, grant_reference) DO UPDATE SET \
+               consumed_at = COALESCE(entry_tickets.consumed_at, EXCLUDED.consumed_at), \
+               consume_reference = COALESCE(entry_tickets.consume_reference, EXCLUDED.consume_reference)",
+        ).bind(&row.grant_reference).bind(row.user_id).bind(crate::repo::now_unix())
+        .bind(row.consume_reference.as_ref().map(|_| crate::repo::now_unix()))
+        .bind(&row.consume_reference)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn upsert_catalog_item(&self, item: &crate::repo::CatalogItem) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO catalog_items (id, name_fa, item_type, currency, price_shahi, active) \
+             VALUES ($1,$2,$3,$4,$5,$6) \
+             ON CONFLICT (id) DO UPDATE SET name_fa=$2, item_type=$3, currency=$4, price_shahi=$5, active=$6",
+        ).bind(&item.id).bind(&item.name_fa).bind(&item.item_type).bind(&item.currency)
+        .bind(item.price).bind(item.active)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn import_news(&self, item: &NewsItem) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO news (id, title, body, created_at, publish_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6) \
+             ON CONFLICT (id) DO UPDATE SET title=$2, body=$3, created_at=$4, publish_at=$5, expires_at=$6",
+        ).bind(item.id).bind(&item.title).bind(&item.body).bind(item.created_at)
+        .bind(item.publish_at).bind(item.expires_at)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn import_user_news(&self, row: &UserNewsRow) -> RepoResult<()> {
+        self.ensure_user_row(row.user_id).await;
+        sqlx::query(
+            "INSERT INTO user_news (id, user_id, kind, title, body, created_at) VALUES ($1,$2,$3,$4,$5,$6) \
+             ON CONFLICT (user_id, kind) DO NOTHING",
+        ).bind(row.item.id).bind(row.user_id).bind(&row.kind)
+        .bind(&row.item.title).bind(&row.item.body).bind(row.item.created_at)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn import_mission_progress(&self, row: &MissionProgressRow) -> RepoResult<()> {
+        let c = &row.counters;
+        sqlx::query(
+            "INSERT INTO mission_progress (user_id, day, played, won, won_hokm, won_shelem, won_haft) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7) \
+             ON CONFLICT (user_id, day) DO UPDATE SET \
+               played=GREATEST(mission_progress.played, EXCLUDED.played), \
+               won=GREATEST(mission_progress.won, EXCLUDED.won), \
+               won_hokm=GREATEST(mission_progress.won_hokm, EXCLUDED.won_hokm), \
+               won_shelem=GREATEST(mission_progress.won_shelem, EXCLUDED.won_shelem), \
+               won_haft=GREATEST(mission_progress.won_haft, EXCLUDED.won_haft)",
+        ).bind(row.user_id).bind(&row.day).bind(c.played).bind(c.won)
+        .bind(c.won_hokm).bind(c.won_shelem).bind(c.won_haft)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn import_bot_profile(&self, row: &BotProfileRow) -> RepoResult<()> {
+        self.ensure_user_row(row.user_id).await;
+        let existing = self.bot_profile(row.user_id, &row.game).await?;
+        if row.profile.games < existing.games {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO bot_learning (user_id, game, profile, updated_at) VALUES ($1,$2,$3,$4) \
+             ON CONFLICT (user_id, game) DO UPDATE SET profile=$3, updated_at=$4",
+        ).bind(row.user_id).bind(&row.game)
+        .bind(serde_json::to_value(&row.profile).unwrap_or_default())
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn import_report(&self, row: &ReportRow) -> RepoResult<()> {
+        self.ensure_user_row(row.report.reporter_user_id).await;
+        if let Some(reported) = row.report.reported_user_id {
+            self.ensure_user_row(reported).await;
+        }
+        sqlx::query(
+            "INSERT INTO reports (id, reporter_user_id, reported_user_id, room_id, reason, created_at, status) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO UPDATE SET status=$7",
+        ).bind(row.report.id).bind(row.report.reporter_user_id)
+        .bind(row.report.reported_user_id).bind(row.report.room_id)
+        .bind(&row.report.reason).bind(row.report.created_at).bind(&row.status)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn import_audit(&self, item: &AdminAudit) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO admin_audit (id, action, detail, created_at) VALUES ($1,$2,$3,$4) \
+             ON CONFLICT (id) DO NOTHING",
+        ).bind(item.id).bind(&item.action).bind(&item.detail).bind(item.created_at)
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn record_chat_message(&self, msg: &ChatSyncMessage) -> RepoResult<bool> {
+        let res = sqlx::query(
+            "INSERT INTO sync_chat_messages (uuid, user_id, display_name, text, created_at) \
+             VALUES ($1,$2,$3,$4,$5) ON CONFLICT (uuid) DO NOTHING",
+        ).bind(msg.uuid).bind(msg.user_id).bind(&msg.display_name).bind(&msg.text)
+        .bind(msg.created_at).execute(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn list_chat_messages(&self, limit: i64) -> RepoResult<Vec<ChatSyncMessage>> {
+        let rows = sqlx::query(
+            "SELECT uuid, user_id, display_name, text, created_at FROM sync_chat_messages \
+             ORDER BY created_at DESC, uuid DESC LIMIT $1",
+        ).bind(limit.clamp(1, 500)).fetch_all(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        let mut out: Vec<ChatSyncMessage> = rows.iter().map(|r| ChatSyncMessage {
+            uuid: r.get("uuid"), user_id: r.get("user_id"),
+            display_name: r.get("display_name"), text: r.get("text"),
+            created_at: r.get("created_at"),
+        }).collect();
+        out.reverse();
+        Ok(out)
+    }
+    async fn outbox_push(&self, kind: &str, dedup_key: &str, payload: serde_json::Value) -> RepoResult<()> {
+        sqlx::query(
+            "INSERT INTO sync_outbox (id, kind, dedup_key, payload, created_at) VALUES ($1,$2,$3,$4,$5) \
+             ON CONFLICT (dedup_key) DO UPDATE SET kind=EXCLUDED.kind, payload=EXCLUDED.payload",
+        ).bind(Uuid::new_v4()).bind(kind).bind(dedup_key).bind(payload)
+        .bind(crate::repo::now_unix()).execute(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+    async fn outbox_list(&self, limit: i64) -> RepoResult<Vec<OutboxEntry>> {
+        let rows = sqlx::query(
+            "SELECT id, kind, dedup_key, payload, created_at FROM sync_outbox \
+             ORDER BY created_at, id LIMIT $1",
+        ).bind(limit.clamp(1, 5000)).fetch_all(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|r| OutboxEntry {
+            id: r.get("id"), kind: r.get("kind"), dedup_key: r.get("dedup_key"),
+            payload: r.get("payload"), created_at: r.get("created_at"),
+        }).collect())
+    }
+    async fn outbox_remove(&self, dedup_key: &str) -> RepoResult<()> {
+        sqlx::query("DELETE FROM sync_outbox WHERE dedup_key=$1")
+            .bind(dedup_key).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn sync_snapshot(&self) -> RepoResult<SyncSnapshot> {
+        let err = |e: sqlx::Error| RepoError(e.to_string());
+        let ledger_rows = sqlx::query(
+            "SELECT id, user_id, delta_shahi, balance_after, reason, reference, created_at \
+             FROM wallet_ledger ORDER BY created_at, id LIMIT 200000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let rating_rows = sqlx::query(
+            "SELECT user_id, points, wins, losses, streak, best_streak, last_delta, updated_at, xp \
+             FROM player_ratings LIMIT 10000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let xp_rows = sqlx::query(
+            "SELECT user_id, reference, amount FROM xp_grants LIMIT 50000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let applied = |table: &'static str| {
+            let pool = self.pool.clone();
+            async move {
+                let rows = sqlx::query(&format!("SELECT match_id FROM {table} LIMIT 50000"))
+                    .fetch_all(&pool).await.map_err(|e| RepoError(e.to_string()))?;
+                Ok::<Vec<Uuid>, RepoError>(rows.iter().map(|r| r.get("match_id")).collect())
+            }
+        };
+        let inventory_rows = sqlx::query(
+            "SELECT user_id, item_id FROM inventory LIMIT 50000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let temp_rows = sqlx::query(
+            "SELECT user_id, item_id, expires_at, reference FROM temp_item_grants LIMIT 50000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let ticket_rows = sqlx::query(
+            "SELECT user_id, grant_reference, consume_reference FROM entry_tickets LIMIT 50000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let news_rows = sqlx::query(
+            "SELECT id, title, body, created_at, publish_at, expires_at FROM news \
+             ORDER BY created_at DESC LIMIT 1000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let user_news_rows = sqlx::query(
+            "SELECT id, user_id, kind, title, body, created_at FROM user_news LIMIT 10000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let mission_rows = sqlx::query(
+            "SELECT user_id, day, played, won, won_hokm, won_shelem, won_haft \
+             FROM mission_progress LIMIT 50000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let wheel_rows = sqlx::query(
+            "SELECT user_id, day, spin_index, kind, segment, reward_shahi, reward_ashrafi, \
+             prize_kind, label_fa, reward_xp, item_id, duration_hours, expires_at, reference, created_at \
+             FROM wheel_spins ORDER BY created_at LIMIT 50000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let bot_rows = sqlx::query(
+            "SELECT user_id, game, profile FROM bot_learning LIMIT 10000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let report_rows = sqlx::query(
+            "SELECT id, reporter_user_id, reported_user_id, room_id, reason, created_at, \
+             COALESCE(status,'open') AS status FROM reports ORDER BY created_at DESC LIMIT 5000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        let audit_rows = sqlx::query(
+            "SELECT id, action, detail, created_at FROM admin_audit ORDER BY created_at DESC LIMIT 5000",
+        ).fetch_all(&self.pool).await.map_err(err)?;
+        Ok(SyncSnapshot {
+            users: self.list_sync_users().await?,
+            ledger: ledger_rows.iter().map(|r| LedgerEntry {
+                id: r.get("id"), user_id: r.get("user_id"),
+                delta_shahi: r.get("delta_shahi"), balance_after: r.get("balance_after"),
+                reason: r.get("reason"), reference: r.get("reference"),
+                created_at: r.get("created_at"),
+            }).collect(),
+            ratings: rating_rows.iter().map(rating_from_row).collect(),
+            xp_grants: xp_rows.iter().map(|r| XpGrantRow {
+                user_id: r.get("user_id"), reference: r.get("reference"),
+                amount: r.get("amount"),
+            }).collect(),
+            rating_applied: applied("rating_applied_matches").await?,
+            inventory: inventory_rows.iter().map(|r| InventoryRow {
+                user_id: r.get("user_id"), item_id: r.get("item_id"),
+            }).collect(),
+            temp_grants: temp_rows.iter().map(|r| TempGrantRow {
+                user_id: r.get("user_id"), item_id: r.get("item_id"),
+                expires_at: r.get("expires_at"), reference: r.get("reference"),
+            }).collect(),
+            tickets: ticket_rows.iter().map(|r| TicketRow {
+                user_id: r.get("user_id"), grant_reference: r.get("grant_reference"),
+                consume_reference: r.try_get("consume_reference").ok().flatten(),
+            }).collect(),
+            catalog: self.catalog().await?,
+            news: news_rows.iter().map(|r| NewsItem {
+                id: r.get("id"), title: r.get("title"), body: r.get("body"),
+                created_at: r.get("created_at"),
+                publish_at: r.try_get("publish_at").ok().flatten(),
+                expires_at: r.try_get("expires_at").ok().flatten(),
+            }).collect(),
+            user_news: user_news_rows.iter().map(|r| UserNewsRow {
+                user_id: r.get("user_id"), kind: r.get("kind"),
+                item: NewsItem {
+                    id: r.get("id"), title: r.get("title"), body: r.get("body"),
+                    created_at: r.get("created_at"), publish_at: None, expires_at: None,
+                },
+            }).collect(),
+            mission_progress: mission_rows.iter().map(|r| MissionProgressRow {
+                user_id: r.get("user_id"), day: r.get("day"),
+                counters: crate::missions::MissionCounters {
+                    played: r.get("played"), won: r.get("won"),
+                    won_hokm: r.get("won_hokm"), won_shelem: r.get("won_shelem"),
+                    won_haft: r.get("won_haft"), referrals: 0,
+                },
+            }).collect(),
+            mission_applied: applied("mission_applied_matches").await?,
+            wheel_spins: wheel_rows.iter().map(|r| crate::wheel::WheelSpinRecord {
+                user_id: r.get("user_id"), day: r.get("day"),
+                spin_index: r.get("spin_index"), kind: r.get("kind"),
+                segment: r.get("segment"), reward_shahi: r.get("reward_shahi"),
+                reward_ashrafi: r.get("reward_ashrafi"),
+                prize_kind: r.try_get("prize_kind").unwrap_or_default(),
+                label_fa: r.try_get("label_fa").unwrap_or_default(),
+                reward_xp: r.try_get("reward_xp").unwrap_or(0),
+                item_id: r.try_get("item_id").ok().flatten(),
+                duration_hours: r.try_get("duration_hours").unwrap_or(0),
+                expires_at: r.try_get("expires_at").ok().flatten(),
+                reference: r.get("reference"), created_at: r.get("created_at"),
+            }).collect(),
+            bot_profiles: bot_rows.iter().filter_map(|r| {
+                let value: serde_json::Value = r.try_get("profile").ok()?;
+                Some(BotProfileRow {
+                    user_id: r.get("user_id"), game: r.get("game"),
+                    profile: serde_json::from_value(value).ok()?,
+                })
+            }).collect(),
+            bot_learning_applied: applied("bot_learning_applied_matches").await?,
+            reports: report_rows.iter().map(|r| ReportRow {
+                report: crate::repo::ReportRecord {
+                    id: r.get("id"), reporter_user_id: r.get("reporter_user_id"),
+                    reported_user_id: r.try_get("reported_user_id").ok().flatten(),
+                    room_id: r.try_get("room_id").ok().flatten(),
+                    reason: r.try_get("reason").ok().flatten(),
+                    created_at: r.get("created_at"),
+                },
+                status: r.get("status"),
+            }).collect(),
+            audit: audit_rows.iter().map(|r| AdminAudit {
+                id: r.get("id"), action: r.get("action"),
+                detail: r.get("detail"), created_at: r.get("created_at"),
+            }).collect(),
+            chat: self.list_chat_messages(200).await?,
+        })
     }
 }

@@ -47,12 +47,19 @@ pub struct ServerConfig {
     pub smtp_user: Option<String>,
     pub smtp_pass: Option<String>,
     pub smtp_from: Option<String>,
-    /// Two-server account sync (docs/two-server-sync.md). When set,
-    /// this server is the SECONDARY: accounts, شاهی wallet and
-    /// شمار بازیکن live on the primary server and every read/write
-    /// is forwarded to its `/internal/*` API. Gameplay (rooms,
-    /// queues, chat) stays local. `None` = this server is primary
-    /// (or standalone) and owns the account data itself.
+    /// Two-server sync peer URL (docs/two-server-redundancy.md).
+    /// Env name stays `PRIMARY_SERVER_URL` for compatibility: the
+    /// Iran auto-update installer does not touch
+    /// `/etc/hokm-shah/env`, so installing the Iran-primary binary
+    /// must flip roles with NO env edit. Semantics in this binary:
+    /// when set (Iran), THIS server is the local PRIMARY for
+    /// account/شاهی/rating/news/shop/chat and the URL is the
+    /// peer/mirror/fallback server (Altare) that Iran reconciles
+    /// to/from with Iran-initiated sync. Reads/writes never wait
+    /// on the peer. `None` + `sync_secret` (Altare) = mirror/
+    /// fallback: local data serves fallback traffic and its
+    /// `/internal/*` API accepts Iran's push/snapshot/chat.
+    /// `None` + no secret = standalone.
     pub primary_server_url: Option<String>,
     /// Shared secret for the `/internal/*` sync API. Required on
     /// BOTH servers when sync is on; never sent to clients.
@@ -105,6 +112,26 @@ impl Default for ServerConfig {
 }
 
 impl ServerConfig {
+    /// True when this server is the local primary and
+    /// `primary_server_url` is its peer/mirror (Iran-primary mode).
+    pub fn is_local_primary(&self) -> bool {
+        self.primary_server_url.is_some()
+    }
+
+    /// Role label for admin stats / logs. `iran-primary` = local
+    /// authority with a peer mirror; `mirror` = fallback server
+    /// whose `/internal/*` API is open for the primary's sync;
+    /// `primary` = standalone (no sync peer configured).
+    pub fn server_role(&self) -> &'static str {
+        if self.primary_server_url.is_some() {
+            "iran-primary"
+        } else if self.sync_secret.is_some() {
+            "mirror"
+        } else {
+            "primary"
+        }
+    }
+
     /// Builds config from environment variables, falling back to defaults.
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
@@ -187,5 +214,20 @@ mod tests {
         std::env::remove_var("RECONNECT_WINDOW_MS");
         assert_eq!(cfg.default_turn_timeout, Duration::from_secs(15));
         assert_eq!(cfg.reconnect_window, Duration::from_secs(90));
+    }
+
+    /// Iran-primary flip needs no env edit: the existing
+    /// PRIMARY_SERVER_URL on Iran now means peer/mirror URL with
+    /// local authority; Altare (SYNC_SECRET only) is the mirror.
+    #[test]
+    fn existing_primary_server_url_env_means_iran_primary() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(cfg.server_role(), "primary");
+        cfg.sync_secret = Some("s".to_string());
+        assert_eq!(cfg.server_role(), "mirror");
+        assert!(!cfg.is_local_primary());
+        cfg.primary_server_url = Some("https://peer.example".to_string());
+        assert_eq!(cfg.server_role(), "iran-primary");
+        assert!(cfg.is_local_primary());
     }
 }

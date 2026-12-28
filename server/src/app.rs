@@ -20,6 +20,7 @@ use crate::repo::{
     AdminRepository, InMemoryRepo, MatchRepository, ModerationRepository, PresenceStore,
     MissionRepository, RatingRepository, ReportRecord, UserRepository, WalletRepository,
 };
+use crate::sync_store::{ChatSyncMessage, SyncRepository};
 use crate::table::{spawn_table, ActorEvent, SeatAssignment, TableCmd, TableSpawn};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -131,6 +132,13 @@ pub struct AppState {
     /// a slow reconnect fetch can never overwrite a newer
     /// post-entry / post-prize balance with a stale one.
     wallet_sync: [tokio::sync::Mutex<()>; 16],
+    /// Two-server redundancy store (phase 2+3): local mirror +
+    /// outbox + shared chat on this server. Set by main/tests.
+    sync_store: Mutex<Option<Arc<dyn SyncRepository>>>,
+    /// Iran-primary only: peer client for chat relay push/pull.
+    /// Chat is active-active: messages originate on both
+    /// servers, Iran pushes its own and pulls Altare's.
+    chat_remote: Mutex<Option<Arc<crate::sync::RemoteAccountRepo>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -204,6 +212,9 @@ struct QueueEntry {
 enum LobbyHistoryItem {
     Chat {
         id: u64,
+        /// Global message UUID for two-server dedup (None for
+        /// local-only persona lines).
+        uuid: Option<Uuid>,
         user_id: Uuid,
         display_name: String,
         text: String,
@@ -247,6 +258,7 @@ impl LobbyHistoryItem {
                 user_id,
                 display_name,
                 text,
+                ..
             } => ServerMsg::LobbyChat {
                 id: *id,
                 user_id: *user_id,
@@ -298,6 +310,8 @@ struct Registry {
     /// Last lobby items for reconnect resync (capped in push).
     lobby_history: VecDeque<LobbyHistoryItem>,
     lobby_next_id: u64,
+    /// Chat message UUIDs already shown here (relay dedup).
+    lobby_chat_uuids: HashSet<Uuid>,
     /// Pending friend requests (from, to) + accepted friendships
     /// (normalized pairs). Persisted in Postgres schema 0004; the
     /// in-memory registry is authoritative for this milestone.
@@ -620,6 +634,23 @@ impl AppState {
         self.missions.lock().expect("missions lock").clone()
     }
 
+    /// Enables the two-server redundancy store on this server
+    /// (mirror/outbox/shared chat; internal sync endpoints).
+    pub fn enable_sync_store(&self, repo: Arc<dyn SyncRepository>) {
+        *self.sync_store.lock().expect("sync store lock") = Some(repo);
+    }
+    fn sync_repo(&self) -> Option<Arc<dyn SyncRepository>> {
+        self.sync_store.lock().expect("sync store lock").clone()
+    }
+    /// Iran-primary only: peer client used to relay public
+    /// chat (push Iran messages, pull Altare messages).
+    pub fn enable_chat_relay(&self, remote: Arc<crate::sync::RemoteAccountRepo>) {
+        *self.chat_remote.lock().expect("chat relay lock") = Some(remote);
+    }
+    fn chat_remote(&self) -> Option<Arc<crate::sync::RemoteAccountRepo>> {
+        self.chat_remote.lock().expect("chat relay lock").clone()
+    }
+
     /// Swaps the bug/crash log store (Postgres on the primary,
     /// forwarding-to-primary on the secondary; see main).
     pub fn enable_log_store(&self, repo: Arc<dyn LogRepository>) {
@@ -728,6 +759,8 @@ impl AppState {
             log_limiter: RateLimiter::new(20.0, 20.0 / 60.0),
             server_log_last: Mutex::new(HashMap::new()),
             wallet_sync: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
+            sync_store: Mutex::new(None),
+            chat_remote: Mutex::new(None),
         });
         // Supervisor: persist finished matches, free their seats.
         let weak = Arc::downgrade(&state);
@@ -1012,6 +1045,110 @@ impl AppState {
         state
     }
 
+    /// Records + broadcasts one shared-chat message. Dedup by
+    /// UUID: a relayed copy of a known message is dropped.
+    /// Returns the local wire id (0 when duplicate). Persona
+    /// lines stay local-only and do not use this path.
+    pub async fn record_chat_message(&self, msg: &ChatSyncMessage, origin_local: bool) -> u64 {
+        if let Some(store) = self.sync_repo() {
+            let _ = store.record_chat_message(msg).await;
+            if origin_local && self.chat_remote().is_some() {
+                // Iran-primary: queue for the peer; the relay
+                // task / immediate push below delivers it, and
+                // a peer outage simply leaves it queued.
+                let _ = store
+                    .outbox_push(
+                        "chat",
+                        &format!("chat:{}", msg.uuid),
+                        serde_json::json!(msg),
+                    )
+                    .await;
+            }
+        }
+        let (id, targets) = {
+            let mut reg = self.registry.lock().expect("registry lock");
+            if !reg.lobby_chat_uuids.insert(msg.uuid) {
+                return 0;
+            }
+            if reg.lobby_chat_uuids.len() > 2000 {
+                reg.lobby_chat_uuids.clear();
+                reg.lobby_chat_uuids.insert(msg.uuid);
+            }
+            reg.lobby_next_id += 1;
+            let id = reg.lobby_next_id;
+            Self::push_lobby_history(
+                &mut reg,
+                LobbyHistoryItem::Chat {
+                    id,
+                    uuid: Some(msg.uuid),
+                    user_id: msg.user_id,
+                    display_name: msg.display_name.clone(),
+                    text: msg.text.clone(),
+                },
+            );
+            let targets = reg
+                .lobby_members
+                .iter()
+                .filter(|member| {
+                    !reg.lobby_muted
+                        .get(member)
+                        .map(|m| m.contains(&msg.user_id))
+                        .unwrap_or(false)
+                })
+                .filter_map(|member| reg.online.get(member).map(|(_, tx)| tx.clone()))
+                .collect::<Vec<_>>();
+            (id, targets)
+        };
+        let wire = ServerMsg::LobbyChat {
+            id,
+            user_id: msg.user_id,
+            display_name: msg.display_name.clone(),
+            text: msg.text.clone(),
+        }
+        .to_wire();
+        for tx in targets {
+            let _ = tx.try_send(wire.clone());
+        }
+        if origin_local {
+            if let Some(remote) = self.chat_remote() {
+                let msg = msg.clone();
+                let store = self.sync_repo();
+                tokio::spawn(async move {
+                    if remote.chat_push(std::slice::from_ref(&msg)).await.is_ok() {
+                        if let Some(store) = store {
+                            let _ = store.outbox_remove(&format!("chat:{}", msg.uuid)).await;
+                        }
+                    }
+                });
+            }
+        }
+        id
+    }
+
+    /// Iran-initiated chat relay round: push queued/local
+    /// messages to the peer, pull peer-origin messages and
+    /// broadcast the new ones here. Dedup by UUID both sides,
+    /// so active-active chat never shows a message twice.
+    pub async fn sync_chat_once(&self) {
+        let (Some(remote), Some(store)) = (self.chat_remote(), self.sync_repo()) else {
+            return;
+        };
+        if let Ok(local) = store.list_chat_messages(200).await {
+            if !local.is_empty() {
+                if let Ok(acked) = remote.chat_push(&local).await {
+                    for uuid in acked {
+                        let _ = store.outbox_remove(&format!("chat:{uuid}")).await;
+                    }
+                }
+            }
+        }
+        if let Ok(messages) = remote.chat_pull(200).await {
+            for msg in &messages {
+                self.record_chat_message(msg, false).await;
+            }
+        }
+    }
+
     /// Posts one persona line to the public lobby.
     fn post_persona_chat(&self, idx: usize, text: &str) {
         if !self.config.public_chat_enabled {
@@ -1033,6 +1170,7 @@ impl AppState {
                 &mut reg,
                 LobbyHistoryItem::Chat {
                     id,
+                    uuid: None,
                     user_id,
                     display_name: persona.username.to_string(),
                     text: text.clone(),
@@ -1309,6 +1447,15 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/rating/leaderboard", get(internal_rating_leaderboard))
         .route("/internal/rating/{id}", get(internal_rating))
         .route("/internal/admin/call", post(internal_admin_call))
+        // Phase 2+3 redundancy: outage account import, outbox
+        // push, snapshot pull, shared public chat relay.
+        .route("/internal/users/import", post(internal_import_user))
+        .route("/internal/sync/push", post(internal_sync_push))
+        .route("/internal/sync/snapshot", get(internal_sync_snapshot))
+        .route(
+            "/internal/chat/messages",
+            post(internal_chat_push).get(internal_chat_pull),
+        )
         // Secondary forwards its bug/crash log batches here so all
         // rows land on the primary (foreign) server.
         .route(
@@ -1495,9 +1642,9 @@ async fn shop_catalog(State(state): State<Arc<AppState>>) -> Response {
 }
 #[derive(Deserialize)]
 struct InternalAdminCallReq { method: String, args: serde_json::Value }
-/// Secondary (Iran) admin panel forwards account/shop/news actions
-/// to the primary so both panels act on the same authoritative
-/// data — no divergent grants/refunds. SYNC_SECRET guarded.
+/// Legacy secondary admin forwarding (old Iran binary during
+/// transition; Iran-primary admin acts locally and syncs via
+/// outbox). SYNC_SECRET guarded, served by Altare.
 async fn internal_admin_call(State(state): State<Arc<AppState>>, headers: HeaderMap,
     Json(req): Json<InternalAdminCallReq>) -> Response {
     if let Err(r) = sync_authorized(&state, &headers) { return r; }
@@ -1562,6 +1709,337 @@ async fn internal_admin_call(State(state): State<Arc<AppState>>, headers: Header
     internal_result(result)
 }
 
+
+// ---- Phase 2+3 redundancy endpoints (primary side) ----
+
+#[derive(Deserialize)]
+struct InternalImportUserReq {
+    user: crate::repo::UserRecord,
+}
+
+/// POST /internal/users/import — an account created on the
+/// secondary during an outage lands here with the same UUID;
+/// a username conflict resolves with a numeric suffix and the
+/// resolved record is returned for the secondary to adopt.
+async fn internal_import_user(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalImportUserReq>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(store) = state.sync_repo() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    internal_result(store.import_user(&req.user).await)
+}
+
+#[derive(Deserialize)]
+struct InternalSyncPushReq {
+    entries: Vec<crate::sync_store::OutboxEntry>,
+}
+
+/// POST /internal/sync/push — apply queued outage writes from
+/// the secondary. Every kind is idempotent on its dedup key;
+/// acked keys are removed from the secondary outbox, failures
+/// stay queued and are reported (never silently dropped).
+async fn internal_sync_push(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalSyncPushReq>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(store) = state.sync_repo() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let mut result = crate::sync::SyncPushResult::default();
+    for entry in &req.entries {
+        match apply_sync_entry(&state, &store, entry).await {
+            Ok(Some(user)) => {
+                result.acked.push(entry.dedup_key.clone());
+                result.users.push(user);
+            }
+            Ok(None) => result.acked.push(entry.dedup_key.clone()),
+            Err(err) => result
+                .errors
+                .push(format!("{}: {}", entry.dedup_key, err.0)),
+        }
+    }
+    Json(serde_json::to_value(result).unwrap_or_default()).into_response()
+}
+
+async fn apply_sync_entry(
+    state: &Arc<AppState>,
+    store: &Arc<dyn SyncRepository>,
+    entry: &crate::sync_store::OutboxEntry,
+) -> Result<Option<crate::repo::UserRecord>, crate::repo::RepoError> {
+    let a = &entry.payload;
+    let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let i = |k: &str| a.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    let u = |k: &str| s(k).parse::<Uuid>().unwrap_or_default();
+    fn parse<T: serde::de::DeserializeOwned>(
+        v: &serde_json::Value,
+    ) -> Result<T, crate::repo::RepoError> {
+        serde_json::from_value(v.clone())
+            .map_err(|e| crate::repo::RepoError(format!("bad sync payload: {e}")))
+    }
+    match entry.kind.as_str() {
+        "user_import" => {
+            let user: crate::repo::UserRecord = parse(&a["user"])?;
+            Ok(Some(store.import_user(&user).await?))
+        }
+        "ledger" => {
+            let ledger_entry: crate::repo::LedgerEntry = parse(&a["entry"])?;
+            // A purchase/refund must never also land as a raw
+            // delta (double charge): those push as their own
+            // kinds; a stray ledger row of those reasons is a
+            // no-op ack.
+            if ledger_entry.reason == "shop_purchase" || ledger_entry.reason == "shop_refund" {
+                return Ok(None);
+            }
+            store.import_ledger_entry(&ledger_entry).await?;
+            Ok(None)
+        }
+        "purchase" => {
+            let (user_id, item_id, price) = (u("user_id"), s("item_id"), i("price_shahi"));
+            let (_balance, already_owned) =
+                state.wallets.purchase_item(user_id, &item_id, price).await?;
+            if already_owned {
+                // Owned here (grant/purchase) but the outage
+                // charge has no ledger row yet: record exactly
+                // that charge once, by reason+reference.
+                let ledger = state.wallets.ledger(user_id).await.unwrap_or_default();
+                if !ledger.iter().any(|e| {
+                    e.reason == "shop_purchase" && e.reference.as_deref() == Some(item_id.as_str())
+                }) {
+                    state
+                        .wallets
+                        .debit(user_id, price, "shop_purchase", Some(&item_id))
+                        .await?;
+                }
+            }
+            Ok(None)
+        }
+        "shop_refund" => {
+            let ledger_id = u("ledger_id");
+            match state.admin_repo() {
+                Some(admin) => match admin.admin_shop_refund(ledger_id).await {
+                    Ok(_) => Ok(None),
+                    Err(err) if err.0.contains("already refunded") => Ok(None),
+                    Err(err) if err.0.contains("unknown purchase") => {
+                        // Outage purchase: its primary ledger id
+                        // differs. Credit the refund once by the
+                        // outage ledger reference + remove item.
+                        let user_id = u("user_id");
+                        let amount = i("amount_shahi");
+                        let reference = s("ledger_id");
+                        if amount > 0 {
+                            state.wallets.credit(
+                                user_id, amount, "shop_refund", Some(&reference),
+                            ).await?;
+                        }
+                        let item_id = s("item_id");
+                        if !item_id.is_empty() {
+                            if let Ok(items) = state.wallets.permanent_inventory(user_id).await {
+                                let kept: Vec<String> =
+                                    items.into_iter().filter(|x| x != &item_id).collect();
+                                let _ = store.set_inventory(user_id, &kept).await;
+                            }
+                        }
+                        Ok(None)
+                    }
+                    Err(err) => Err(err),
+                },
+                None => Err(crate::repo::RepoError("admin store unavailable".into())),
+            }
+        }
+        "grant_item" => {
+            state.wallets.grant_item(u("user_id"), &s("item_id")).await?;
+            Ok(None)
+        }
+        "grant_temp" => {
+            let row: crate::sync_store::TempGrantRow = parse(a)?;
+            store.import_temp_grant(&row).await?;
+            Ok(None)
+        }
+        "ticket_grant" => {
+            state.wallets.grant_entry_ticket(u("user_id"), &s("reference")).await?;
+            Ok(None)
+        }
+        "ticket_consume" => {
+            // False = no ticket here yet (grant may arrive in a
+            // later entry); keep queued by erroring.
+            if state.wallets.consume_entry_ticket(u("user_id"), &s("reference")).await? {
+                Ok(None)
+            } else {
+                Err(crate::repo::RepoError("no entry ticket to consume".into()))
+            }
+        }
+        "ticket_release" => {
+            state.wallets.release_entry_ticket(u("user_id"), &s("reference")).await?;
+            Ok(None)
+        }
+        "xp" => {
+            state.ratings.add_xp(u("user_id"), i("amount_xp"), &s("reference")).await?;
+            Ok(None)
+        }
+        "rating_match" => {
+            state.ratings.apply_match_rating(u("match_id"), &a["players"], i("winner_team") as i16).await?;
+            Ok(None)
+        }
+        "rating_merge" => {
+            state.ratings.merge_rating(u("canonical_id"), u("other_id")).await?;
+            Ok(None)
+        }
+        "bot_learning" => {
+            state.ratings.apply_bot_learning(
+                u("match_id"), &s("game"), &a["players"], i("winner_team") as i16,
+                &a["scores"], &a["action_log"],
+            ).await?;
+            Ok(None)
+        }
+        "mission_record" => {
+            let Some(missions) = state.missions_repo() else {
+                return Err(crate::repo::RepoError("missions unavailable".into()));
+            };
+            missions.record_match_missions(
+                u("match_id"), &s("game"), &a["players"], i("winner_team") as i16, &s("day"),
+            ).await?;
+            Ok(None)
+        }
+        "wheel_spin" => {
+            let Some(missions) = state.missions_repo() else {
+                return Err(crate::repo::RepoError("missions unavailable".into()));
+            };
+            let record: crate::wheel::WheelSpinRecord = parse(a)?;
+            missions.record_wheel_spin(&record).await?;
+            Ok(None)
+        }
+        "news_import" => {
+            let item: crate::repo::NewsItem = parse(&a["item"])?;
+            store.import_news(&item).await?;
+            Ok(None)
+        }
+        "news_delete" => {
+            if let Some(admin) = state.admin_repo() {
+                let _ = admin.delete_news(u("id")).await;
+            }
+            Ok(None)
+        }
+        "catalog_price" => {
+            if let Some(admin) = state.admin_repo() {
+                admin.admin_shop_set_price(&s("item_id"), i("price")).await?;
+            }
+            Ok(None)
+        }
+        "catalog_active" => {
+            if let Some(admin) = state.admin_repo() {
+                admin.admin_shop_set_active(
+                    &s("item_id"),
+                    a.get("active").and_then(|v| v.as_bool()).unwrap_or(false),
+                ).await?;
+            }
+            Ok(None)
+        }
+        "ban" => {
+            if let Some(admin) = state.admin_repo() {
+                admin.admin_set_banned(
+                    u("user_id"),
+                    a.get("banned").and_then(|v| v.as_bool()).unwrap_or(false),
+                    a.get("reason").and_then(|v| v.as_str()),
+                    a.get("until").and_then(|v| v.as_i64()),
+                ).await?;
+            }
+            Ok(None)
+        }
+        "touch" => {
+            if let Some(admin) = state.admin_repo() {
+                let _ = admin.admin_touch_last_seen(u("user_id"), i("now")).await;
+            }
+            Ok(None)
+        }
+        "report_status" => {
+            if let Some(admin) = state.admin_repo() {
+                admin.admin_set_report_status(u("id"), &s("status")).await?;
+            }
+            Ok(None)
+        }
+        "report_import" => {
+            let row: crate::sync_store::ReportRow = parse(a)?;
+            store.import_report(&row).await?;
+            Ok(None)
+        }
+        "audit_import" => {
+            let item: crate::repo::AdminAudit = parse(a)?;
+            store.import_audit(&item).await?;
+            Ok(None)
+        }
+        "chat" => {
+            let msg: ChatSyncMessage = parse(a)?;
+            state.record_chat_message(&msg, false).await;
+            Ok(None)
+        }
+        other => Err(crate::repo::RepoError(format!("unknown sync kind {other}"))),
+    }
+}
+
+/// GET /internal/sync/snapshot — full account snapshot the
+/// secondary mirrors (users/ledger/rating/shop/news/chat...).
+async fn internal_sync_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(store) = state.sync_repo() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    internal_result(store.sync_snapshot().await)
+}
+
+#[derive(Deserialize)]
+struct InternalChatPushReq {
+    messages: Vec<ChatSyncMessage>,
+}
+
+/// POST /internal/chat/messages — secondary pushes public-chat
+/// messages; each is stored + broadcast here once (UUID dedup).
+async fn internal_chat_push(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalChatPushReq>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    if state.sync_repo().is_none() {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    let mut acked = Vec::new();
+    for msg in &req.messages {
+        if crate::chat::sanitize_chat(&msg.text).is_some() {
+            state.record_chat_message(msg, false).await;
+            acked.push(msg.uuid);
+        }
+    }
+    Json(serde_json::json!({ "acked": acked })).into_response()
+}
+
+#[derive(Deserialize)]
+struct InternalChatPullQuery {
+    limit: Option<i64>,
+}
+
+/// GET /internal/chat/messages — secondary pulls recent public
+/// chat (its own pushed messages dedup by UUID on arrival).
+async fn internal_chat_pull(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<InternalChatPullQuery>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(store) = state.sync_repo() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    internal_result(store.list_chat_messages(q.limit.unwrap_or(200)).await)
+}
+
 async fn admin_page(State(state): State<Arc<AppState>>) -> Response {
     if state.config.admin_token.is_none() || state.admin_repo().is_none() {
         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -1576,8 +2054,7 @@ async fn admin_stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             let online_now = state.registry.lock().expect("registry lock").online.len();
             let mut value = serde_json::to_value(stats).unwrap_or_default();
             value["online_now"] = serde_json::json!(online_now);
-            value["server_role"] = serde_json::json!(
-                if state.config.primary_server_url.is_some() { "iran" } else { "primary" });
+            value["server_role"] = serde_json::json!(state.config.server_role());
             Json(value).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "stats failed").into_response(),
@@ -1608,7 +2085,9 @@ async fn admin_shahi(State(state): State<Arc<AppState>>, headers: HeaderMap,
     if req.delta == 0 || req.delta.abs() > 1_000_000 {
         return (StatusCode::BAD_REQUEST, "bad delta").into_response();
     }
-    let reference = format!("admin-{}", crate::repo::now_unix());
+    // Unique per grant: active-active, grants on both servers
+    // in the same second must not dedup into one on merge.
+    let reference = format!("admin-{}-{}", crate::repo::now_unix(), Uuid::new_v4());
     let result = if req.delta > 0 {
         state.wallets.credit(id, req.delta, "admin_grant", Some(&reference)).await
     } else {
@@ -1785,8 +2264,9 @@ async fn internal_client_logs(
 
 // ---- News inbox (owner 2026-12-27) ----
 /// Public announcements for the Iranian letter in the main menu.
-/// News lives on the primary server; the secondary forwards the
-/// read there so both servers show the same news.
+/// News is local on both active servers (Iran-authoritative,
+/// synced both ways); forwarding below only covers a legacy
+/// secondary wiring with no local admin store.
 async fn public_news(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(repo) = state.admin_repo() {
         return match repo.list_news(50).await {
@@ -2102,8 +2582,11 @@ fn sync_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), Response
     let Some(secret) = state.config.sync_secret.as_deref() else {
         return Err((StatusCode::NOT_FOUND, "not found").into_response());
     };
-    // A primary must never forward to itself; if this server is a
-    // secondary, its internal surface stays closed too.
+    // Iran-primary (peer URL set) keeps its internal surface
+    // closed: sync is Iran-initiated, Altare never calls in.
+    // Altare/standalone with SYNC_SECRET serves /internal/*,
+    // including to an old secondary-mode Iran binary during
+    // the transition.
     if state.config.primary_server_url.is_some() {
         return Err((StatusCode::NOT_FOUND, "not found").into_response());
     }
@@ -3720,15 +4203,7 @@ async fn email_request(
     let sent = send_code_email(&state.config, &host, &from, &email, &code).await;
     if let Err(err) = sent {
         tracing::error!(%err, "email code send failed");
-        // Persist the SMTP error (never the code or credentials) so
-        // the failure is diagnosable from the bug logs. 503, not 502:
-        // Cloudflare replaces origin 502 bodies with its own page, so
-        // the app never saw the Persian message.
-        state.log_server_error(
-            "auth.email",
-            &format!("email code send failed: {err}"),
-        );
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_failed","message_fa":"کد فرستاده نشد؛ دوباره تلاش کن"}))).into_response();
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":"smtp_failed","message_fa":"کد فرستاده نشد؛ دوباره تلاش کن"}))).into_response();
     }
     state.email_codes.lock().expect("email codes").insert(
         email.clone(),
@@ -3742,22 +4217,8 @@ async fn send_code_email(
 ) -> Result<(), String> {
     use lettre::transport::smtp::authentication::Credentials;
     use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
-    // A Persian display name in SMTP_FROM ("حکم شاه <a@b>") can fail
-    // mailbox parsing; fall back to the bare address inside <>.
-    let from_box: lettre::message::Mailbox = match from.parse() {
-        Ok(m) => m,
-        Err(_) => {
-            let addr = from
-                .split('<')
-                .nth(1)
-                .and_then(|s| s.split('>').next())
-                .map(str::trim)
-                .unwrap_or(from.trim());
-            addr.parse().map_err(|e| format!("from: {e}"))?
-        }
-    };
     let email = Message::builder()
-        .from(from_box)
+        .from(from.parse().map_err(|e| format!("from: {e}"))?)
         .to(to.parse().map_err(|e| format!("to: {e}"))?)
         .subject("کد ورود حکم شاه")
         .body(format!("کد ورودت به حکم شاه: {code}\nاین کد ۱۰ دقیقه کار می‌کنه."))
@@ -4880,45 +5341,24 @@ impl AppState {
         }
         let text = crate::chat::sanitize_chat(&text)
             .ok_or_else(|| ProtocolError::new("malformed_message", "پیام نامعتبر است"))?;
-        let (id, targets) = {
-            let mut reg = self.registry.lock().expect("registry lock");
+        {
+            let reg = self.registry.lock().expect("registry lock");
             if !reg.lobby_members.contains(&user_id) {
                 return Err(ProtocolError::new("not_in_lobby", "اول وارد گفتگوی عمومی شو"));
             }
-            reg.lobby_next_id += 1;
-            let id = reg.lobby_next_id;
-            Self::push_lobby_history(
-                &mut reg,
-                LobbyHistoryItem::Chat {
-                    id,
-                    user_id,
-                    display_name: display_name.to_string(),
-                    text: text.clone(),
-                },
-            );
-            let targets = reg
-                .lobby_members
-                .iter()
-                .filter(|id| {
-                    !reg.lobby_muted
-                        .get(id)
-                        .map(|m| m.contains(&user_id))
-                        .unwrap_or(false)
-                })
-                .filter_map(|id| reg.online.get(id).map(|(_, tx)| tx.clone()))
-                .collect::<Vec<_>>();
-            (id, targets)
-        };
-        let wire = ServerMsg::LobbyChat {
-            id,
+        }
+        // Shared public chat (phase 3): one UUID per message on
+        // both servers; stored locally, relayed to the primary
+        // (secondary) or pulled by it (primary). During an
+        // outage the message queues in the outbox.
+        let msg = ChatSyncMessage {
+            uuid: Uuid::new_v4(),
             user_id,
             display_name: display_name.to_string(),
             text: text.clone(),
-        }
-        .to_wire();
-        for tx in targets {
-            let _ = tx.try_send(wire.clone());
-        }
+            created_at: crate::repo::now_unix(),
+        };
+        let id = self.record_chat_message(&msg, true).await;
         // Personas answer only a real user's message (owner
         // 2026-12-19): never on their own, never an invite, and
         // only one or two of them, spaced naturally — never all

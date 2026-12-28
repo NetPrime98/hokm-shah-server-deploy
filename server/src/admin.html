@@ -132,7 +132,11 @@ async function enter(){T=$('token').value.trim();
 function show(){$('login').style.display='none';$('panel').style.display='block';showTab('dash');loadAll();}
 async function loadAll(){let s;try{s=await api('/admin/api/stats');}
  catch(e){sessionStorage.removeItem('admin_token');location.reload();return;}
- $('roleNote').textContent=s.server_role==='iran'
+ $('roleNote').textContent=s.server_role==='iran-primary'
+  ?'🇮🇷 سرور ایران (اصلی): حساب، شاهی، رتبه، نامه، فروشگاه و چت همین‌جا اعمال می‌شود و با سرور خارجی سینک می‌شود؛ هر دو سرور همزمان فعال‌اند.'
+  :s.server_role==='mirror'
+  ?'🌍 سرور خارجی (آینه/جایگزین): همزمان فعال است؛ داده‌ها با سرور ایران سینک می‌شود و ایران مرجع اصلی است.'
+  :s.server_role==='iran'
   ?'🇮🇷 سرور ایران: حساب، شاهی، نامه و فروشگاه از سرور اصلی خوانده و همان‌جا اعمال می‌شود؛ آنلاین و اتاق‌ها مال همین سرور است.'
   :'🌍 سرور اصلی: همه داده‌ها همین‌جاست.';
  const items=[['آنلاین الان',s.online_now],['فعال امروز',s.active_today],

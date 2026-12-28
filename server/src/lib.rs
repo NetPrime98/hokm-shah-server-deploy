@@ -20,6 +20,7 @@ pub mod ratelimit;
 pub mod rating;
 pub mod repo;
 pub mod sync;
+pub mod sync_store;
 pub mod personas;
 pub mod table;
 

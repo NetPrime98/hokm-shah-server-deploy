@@ -686,48 +686,50 @@ pub fn now_unix() -> i64 {
 
 /// One temporary cosmetic grant (wheel temp_* prize).
 #[derive(Debug, Clone)]
-struct TempGrant {
-    user_id: Uuid,
-    item_id: String,
-    expires_at: i64,
-    reference: String,
+pub(crate) struct TempGrant {
+    pub(crate) user_id: Uuid,
+    pub(crate) item_id: String,
+    pub(crate) expires_at: i64,
+    pub(crate) reference: String,
 }
 
 /// One free-entry ticket (wheel entry_ticket prize).
 #[derive(Debug, Clone)]
-struct EntryTicket {
-    user_id: Uuid,
-    grant_reference: String,
-    consume_reference: Option<String>,
+pub(crate) struct EntryTicket {
+    pub(crate) user_id: Uuid,
+    pub(crate) grant_reference: String,
+    pub(crate) consume_reference: Option<String>,
 }
 
 /// In-memory user + match store (tests / local dev).
 #[derive(Debug, Default)]
 pub struct InMemoryRepo {
-    users: Mutex<HashMap<Uuid, UserRecord>>,
-    matches: Mutex<HashMap<Uuid, MatchRecord>>,
-    wallets: Mutex<HashMap<Uuid, i64>>,
-    ledger: Mutex<Vec<LedgerEntry>>,
-    inventory: Mutex<HashMap<Uuid, Vec<String>>>,
-    reports: Mutex<Vec<ReportRecord>>,
-    ratings: Mutex<HashMap<Uuid, crate::rating::RatingRecord>>,
-    rating_applied: Mutex<std::collections::HashSet<Uuid>>,
-    bot_profiles: Mutex<HashMap<(Uuid, String), BotProfile>>,
-    bot_learning_applied: Mutex<std::collections::HashSet<Uuid>>,
-    last_seen: Mutex<HashMap<Uuid, i64>>,
-    banned: Mutex<std::collections::HashSet<Uuid>>,
-    ban_info: Mutex<HashMap<Uuid, (Option<String>, Option<i64>)>>,
-    report_status: Mutex<HashMap<Uuid, String>>,
-    audit: Mutex<Vec<AdminAudit>>,
-    news: Mutex<Vec<NewsItem>>,
-    mission_progress: Mutex<HashMap<(Uuid, String), crate::missions::MissionCounters>>,
-    mission_applied: Mutex<std::collections::HashSet<Uuid>>,
-    wheel_spins: Mutex<Vec<crate::wheel::WheelSpinRecord>>,
-    temp_grants: Mutex<Vec<TempGrant>>,
-    entry_tickets: Mutex<Vec<EntryTicket>>,
-    xp_applied: Mutex<std::collections::HashSet<(Uuid, String)>>,
-    catalog: Mutex<HashMap<String, CatalogItem>>,
-    user_news: Mutex<Vec<(Uuid, String, NewsItem)>>,
+    pub(crate) users: Mutex<HashMap<Uuid, UserRecord>>,
+    pub(crate) matches: Mutex<HashMap<Uuid, MatchRecord>>,
+    pub(crate) wallets: Mutex<HashMap<Uuid, i64>>,
+    pub(crate) ledger: Mutex<Vec<LedgerEntry>>,
+    pub(crate) inventory: Mutex<HashMap<Uuid, Vec<String>>>,
+    pub(crate) reports: Mutex<Vec<ReportRecord>>,
+    pub(crate) ratings: Mutex<HashMap<Uuid, crate::rating::RatingRecord>>,
+    pub(crate) rating_applied: Mutex<std::collections::HashSet<Uuid>>,
+    pub(crate) bot_profiles: Mutex<HashMap<(Uuid, String), BotProfile>>,
+    pub(crate) bot_learning_applied: Mutex<std::collections::HashSet<Uuid>>,
+    pub(crate) last_seen: Mutex<HashMap<Uuid, i64>>,
+    pub(crate) banned: Mutex<std::collections::HashSet<Uuid>>,
+    pub(crate) ban_info: Mutex<HashMap<Uuid, (Option<String>, Option<i64>)>>,
+    pub(crate) report_status: Mutex<HashMap<Uuid, String>>,
+    pub(crate) audit: Mutex<Vec<AdminAudit>>,
+    pub(crate) news: Mutex<Vec<NewsItem>>,
+    pub(crate) mission_progress: Mutex<HashMap<(Uuid, String), crate::missions::MissionCounters>>,
+    pub(crate) mission_applied: Mutex<std::collections::HashSet<Uuid>>,
+    pub(crate) wheel_spins: Mutex<Vec<crate::wheel::WheelSpinRecord>>,
+    pub(crate) temp_grants: Mutex<Vec<TempGrant>>,
+    pub(crate) entry_tickets: Mutex<Vec<EntryTicket>>,
+    pub(crate) xp_applied: Mutex<std::collections::HashSet<(Uuid, String)>>,
+    pub(crate) catalog: Mutex<HashMap<String, CatalogItem>>,
+    pub(crate) user_news: Mutex<Vec<(Uuid, String, NewsItem)>>,
+    pub(crate) sync_outbox: Mutex<Vec<crate::sync_store::OutboxEntry>>,
+    pub(crate) chat_messages: Mutex<Vec<crate::sync_store::ChatSyncMessage>>,
 }
 
 impl InMemoryRepo {
@@ -1500,6 +1502,15 @@ impl AdminRepository for InMemoryRepo {
         let banned_now = self.banned.lock().expect("repo lock").iter()
             .filter(|id| self.ban_info.lock().expect("repo lock").get(id)
                 .and_then(|(_, u)| *u).map(|u| u > now).unwrap_or(true)).count() as i64;
+        // Precompute: a MutexGuard temporary in a struct
+        // literal lives to the end of the statement, so locking
+        // reports again for reports_open below would deadlock.
+        let total_shahi: i64 = self.wallets.lock().expect("repo lock").values().sum();
+        let reports_count = self.reports.lock().expect("repo lock").len() as i64;
+        let news_count = self.news.lock().expect("repo lock").len() as i64;
+        let reports_open = self.reports.lock().expect("repo lock").iter()
+            .filter(|r| self.report_status.lock().expect("repo lock").get(&r.id)
+                .map(|s| s == "open").unwrap_or(true)).count() as i64;
         Ok(AdminStats {
             total_users: users.len() as i64,
             registered_users: users.values().filter(|u| u.username.is_some()).count() as i64,
@@ -1513,8 +1524,8 @@ impl AdminRepository for InMemoryRepo {
             matches_hokm: count_game("hokm"),
             matches_shelem: count_game("shelem"),
             matches_haft: count_game("haft"),
-            total_shahi: self.wallets.lock().expect("repo lock").values().sum(),
-            reports: self.reports.lock().expect("repo lock").len() as i64,
+            total_shahi,
+            reports: reports_count,
             active_today: last.values().filter(|&&t| t >= day).count() as i64,
             new_7d: users.values().filter(|u| u.created_at >= now - 7 * 86_400).count() as i64,
             new_30d: users.values().filter(|u| u.created_at >= now - 30 * 86_400).count() as i64,
@@ -1525,10 +1536,8 @@ impl AdminRepository for InMemoryRepo {
             referrals: ledger.iter().filter(|e| e.reason == "referral").count() as i64,
             purchases: ledger.iter().filter(|e| e.reason == "shop_purchase").count() as i64,
             friendships: 0,
-            news_count: self.news.lock().expect("repo lock").len() as i64,
-            reports_open: self.reports.lock().expect("repo lock").iter()
-                .filter(|r| self.report_status.lock().expect("repo lock").get(&r.id)
-                    .map(|s| s == "open").unwrap_or(true)).count() as i64,
+            news_count,
+            reports_open,
         })
     }
     async fn admin_list_users(&self, query: &str, limit: i64, offset: i64, sort: &str, filter: &str)
@@ -1841,7 +1850,7 @@ impl AdminRepository for InMemoryRepo {
 /// In-memory presence store (tests / local dev).
 #[derive(Debug, Default)]
 pub struct InMemoryPresence {
-    map: Mutex<HashMap<Uuid, Uuid>>,
+    pub(crate) map: Mutex<HashMap<Uuid, Uuid>>,
 }
 
 impl InMemoryPresence {
