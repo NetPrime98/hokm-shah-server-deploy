@@ -178,6 +178,56 @@ pub fn username_suggestions(base: &str) -> Vec<String> {
     .collect()
 }
 
+/// Derives a username base from a Google profile (owner
+/// 2026-12-28: «خودکار از گوگل بگیر»): display name first, email
+/// prefix when the name has no usable English letters (e.g. a
+/// Persian name). Sanitized to the username rules; uniqueness
+/// numbering is the caller's job ([`username_candidate`]).
+pub fn derive_username_base(name: Option<&str>, email: Option<&str>) -> String {
+    fn sanitize(raw: &str) -> String {
+        let mut out = String::new();
+        for c in raw.chars() {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == '-' {
+                out.push(c);
+            } else if (c == ' ' || c == '.' || c == '_') && !out.ends_with('_') && !out.is_empty() {
+                out.push('_');
+            }
+        }
+        let out: String = out.trim_matches(['_', '-']).chars().take(20).collect();
+        out.trim_end_matches(['_', '-']).to_string()
+    }
+    let from_name = name.map(sanitize).unwrap_or_default();
+    if from_name.len() >= 3 {
+        return from_name;
+    }
+    let from_email = email
+        .and_then(|e| e.split('@').next())
+        .map(sanitize)
+        .unwrap_or_default();
+    if from_email.len() >= 3 {
+        return from_email;
+    }
+    // Nothing usable (Persian name, short email): a friendly base
+    // the numbering step makes unique.
+    if from_name.is_empty() && from_email.is_empty() {
+        "shah_player".to_string()
+    } else {
+        format!("{}_shah", if from_name.is_empty() { from_email } else { from_name })
+    }
+}
+
+/// Nth candidate for a derived base: base, base2, base3, ...
+/// always inside the 3..=20 username rules.
+pub fn username_candidate(base: &str, n: u32) -> String {
+    if n <= 1 {
+        return base.chars().take(20).collect();
+    }
+    let suffix = n.to_string();
+    let stem: String = base.chars().take(20 - suffix.len()).collect();
+    format!("{}{}", stem.trim_end_matches(['_', '-']), suffix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +355,26 @@ vUlhMMf3oiN8IzazReNgmc0=
         assert!(validate_username("x".repeat(21).as_str()).is_none());
     }
 
+
+    #[test]
+    fn derive_username_from_google() {
+        // English display name wins, spaces become underscores.
+        assert_eq!(derive_username_base(Some("Mehran Musazade"), Some("x@y.com")), "mehran_musazade");
+        // Persian name falls back to the email prefix.
+        assert_eq!(derive_username_base(Some("مهران"), Some("mehran.musazade2@gmail.com")), "mehran_musazade2");
+        // Invalid chars are dropped, length capped at 20.
+        assert_eq!(derive_username_base(Some("Ali!@# Rezaei$%"), None), "ali_rezaei");
+        assert!(derive_username_base(Some("a very long english name here"), None).len() <= 20);
+        // Nothing usable still yields a valid base.
+        assert!(validate_username(&derive_username_base(Some("علی"), Some("a@b.com"))).is_some());
+        assert!(validate_username(&derive_username_base(None, None)).is_some());
+        // Numbering stays inside the rules.
+        assert_eq!(username_candidate("mehran", 1), "mehran");
+        assert_eq!(username_candidate("mehran", 2), "mehran2");
+        assert_eq!(username_candidate(&"x".repeat(20), 12).len(), 20);
+        assert!(validate_username(&username_candidate("mehran_musazade2", 99)).is_some());
+    }
+
     #[tokio::test]
     async fn google_user_and_username_uniqueness() {
         let repo = InMemoryRepo::new();
@@ -333,5 +403,24 @@ vUlhMMf3oiN8IzazReNgmc0=
             repo.set_username(a.id, "other_name", 1).await.unwrap_err().0,
             "username_change_too_soon"
         );
+    }
+
+    #[tokio::test]
+    async fn email_user_duplicate_and_auto_username() {
+        // Owner 2026-12-28: email registration active; duplicate
+        // email logs into the same account, username auto-derived
+        // from the email prefix and numbered when taken.
+        let repo = InMemoryRepo::new();
+        let a = repo.get_or_create_email_user("mehran.musazade2@gmail.com", "mehran")
+            .await.unwrap();
+        let again = repo.get_or_create_email_user("mehran.musazade2@gmail.com", "mehran")
+            .await.unwrap();
+        assert_eq!(a.id, again.id);
+        assert_eq!(derive_username_base(None, Some("mehran.musazade2@gmail.com")),
+                   "mehran_musazade2");
+        repo.set_username(a.id, "mehran_musazade2", 3).await.unwrap();
+        assert!(repo.username_taken("mehran_musazade2", None).await.unwrap());
+        assert_eq!(username_candidate("mehran_musazade2", 2), "mehran_musazade22");
+        assert!(validate_username(&username_candidate("mehran_musazade2", 2)).is_some());
     }
 }

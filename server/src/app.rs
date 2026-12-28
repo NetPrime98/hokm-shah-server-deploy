@@ -18,7 +18,7 @@ use crate::protocol::{
 use crate::ratelimit::RateLimiter;
 use crate::repo::{
     AdminRepository, InMemoryRepo, MatchRepository, ModerationRepository, PresenceStore,
-    RatingRepository, ReportRecord, UserRepository, WalletRepository,
+    MissionRepository, RatingRepository, ReportRecord, UserRepository, WalletRepository,
 };
 use crate::table::{spawn_table, ActorEvent, SeatAssignment, TableCmd, TableSpawn};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -114,6 +114,8 @@ pub struct AppState {
     supervisor_tx: mpsc::Sender<ActorEvent>,
     /// Admin panel store; set only on the primary server.
     admin: Mutex<Option<Arc<dyn AdminRepository>>>,
+    /// ماموریت روزانه store (primary account data, like wallet).
+    missions: Mutex<Option<Arc<dyn MissionRepository>>>,
     /// Bug/crash log store (client_logs.rs). Defaults to in-memory;
     /// main swaps in Postgres (primary) or the forwarding remote
     /// repo (secondary) via `enable_log_store`.
@@ -595,9 +597,11 @@ impl AppState {
         // `with_account_repos` so شاهی/رتبه survive restarts and are
         // shared between the two servers.
         let account = Arc::new(InMemoryRepo::new());
-        Self::with_account_repos(
-            config, users, matches, moderation, presence, account.clone(), account,
-        )
+        let state = Self::with_account_repos(
+            config, users, matches, moderation, presence, account.clone(), account.clone(),
+        );
+        state.enable_missions(account);
+        state
     }
 
     /// Enables the /admin panel data store (primary server only).
@@ -606,6 +610,14 @@ impl AppState {
     }
     fn admin_repo(&self) -> Option<Arc<dyn AdminRepository>> {
         self.admin.lock().expect("admin lock").clone()
+    }
+
+    /// Enables daily missions with the account-data store.
+    pub fn enable_missions(&self, repo: Arc<dyn MissionRepository>) {
+        *self.missions.lock().expect("missions lock") = Some(repo);
+    }
+    fn missions_repo(&self) -> Option<Arc<dyn MissionRepository>> {
+        self.missions.lock().expect("missions lock").clone()
     }
 
     /// Swaps the bug/crash log store (Postgres on the primary,
@@ -711,6 +723,7 @@ impl AppState {
             registry: Mutex::new(Registry::default()),
             supervisor_tx,
             admin: Mutex::new(None),
+            missions: Mutex::new(None),
             logs: Mutex::new(Arc::new(InMemoryLogStore::new())),
             log_limiter: RateLimiter::new(20.0, 20.0 / 60.0),
             server_log_last: Mutex::new(HashMap::new()),
@@ -791,6 +804,31 @@ impl AppState {
                                                     &format!("rating apply failed after retries: {err}"),
                                                 );
                                             }
+                                            tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        // ماموریت روزانه: record mission progress
+                        // server-side from the finished match.
+                        if let (Some(winner_team), Some(missions)) =
+                            (record.winner_team, state.missions_repo())
+                        {
+                            let (match_id, game, players) =
+                                (record.id, record.game.clone(), record.players.clone());
+                            let day = tehran_day_key(record.finished_at);
+                            tokio::spawn(async move {
+                                for attempt in 0..5 {
+                                    match missions
+                                        .record_match_missions(
+                                            match_id, &game, &players, winner_team, &day,
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) => return,
+                                        Err(err) => {
+                                            tracing::error!(%err, attempt, "mission record failed");
                                             tokio::time::sleep(Duration::from_secs(2 << attempt)).await;
                                         }
                                     }
@@ -1191,6 +1229,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/wallet/daily-reward", post(daily_reward))
         .route("/wallet/referral", get(referral_info).post(referral_claim))
         .route("/wallet/rewarded-ad", post(rewarded_ad))
+        .route("/missions", get(missions_list))
+        .route("/missions/claim", post(missions_claim))
         .route("/wallet/shop/purchase", post(shop_purchase))
         .route("/wallet/shop/inventory", get(shop_inventory))
         .route("/ws", get(ws_upgrade))
@@ -1218,6 +1258,12 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/admin/api/live", get(admin_live))
         .route("/admin/api/bulk-shahi", post(admin_bulk_shahi))
         .route("/admin/api/export/users.csv", get(admin_export_users))
+        .route("/admin/api/shop", get(admin_shop))
+        .route("/admin/api/shop/items/{item_id}/price", post(admin_shop_price))
+        .route("/admin/api/shop/items/{item_id}/active", post(admin_shop_active))
+        .route("/admin/api/shop/grant", post(admin_shop_grant))
+        .route("/admin/api/shop/refund/{ledger_id}", post(admin_shop_refund))
+        .route("/wallet/shop/catalog", get(shop_catalog))
         .route("/admin/api/logs", get(admin_logs))
         // Two-server account sync (docs/two-server-sync.md): the
         // secondary server forwards account data here. Every
@@ -1238,6 +1284,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/rating/merge", post(internal_rating_merge))
         .route("/internal/bot-profile/{id}", get(internal_bot_profile))
         .route("/internal/bot-learning/apply", post(internal_bot_learning_apply))
+        .route("/internal/missions/record", post(internal_missions_record))
+        .route("/internal/missions/counters", post(internal_missions_counters))
         .route("/internal/users/{id}", get(internal_get_user))
         .route("/internal/wallet/credit", post(internal_wallet_credit))
         .route("/internal/wallet/debit", post(internal_wallet_debit))
@@ -1249,6 +1297,7 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/internal/rating/apply", post(internal_rating_apply))
         .route("/internal/rating/leaderboard", get(internal_rating_leaderboard))
         .route("/internal/rating/{id}", get(internal_rating))
+        .route("/internal/admin/call", post(internal_admin_call))
         // Secondary forwards its bug/crash log batches here so all
         // rows land on the primary (foreign) server.
         .route(
@@ -1348,6 +1397,160 @@ fn logs_authorized(state: &AppState, headers: &HeaderMap) -> Result<(), Response
     }
 }
 
+
+// ---- Admin shop section (owner 2026-12-28) ----
+async fn admin_shop(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_shop().await {
+        Ok(shop) => Json(serde_json::to_value(shop).unwrap_or_default()).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "shop failed").into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct AdminShopPriceReq { price: i64 }
+async fn admin_shop_price(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(item_id): Path<String>, Json(req): Json<AdminShopPriceReq>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    if !(0..=1_000_000).contains(&req.price) {
+        return (StatusCode::BAD_REQUEST, "bad price").into_response();
+    }
+    match repo.admin_shop_set_price(&item_id, req.price).await {
+        Ok(true) => {
+            let _ = repo.admin_audit_add("shop_price",
+                &format!("item={item_id} price={}", req.price)).await;
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown item").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "shop failed").into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct AdminShopActiveReq { active: bool }
+async fn admin_shop_active(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(item_id): Path<String>, Json(req): Json<AdminShopActiveReq>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_shop_set_active(&item_id, req.active).await {
+        Ok(true) => {
+            let _ = repo.admin_audit_add("shop_active",
+                &format!("item={item_id} active={}", req.active)).await;
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, "unknown item").into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "shop failed").into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct AdminShopGrantReq { user_id: Uuid, item_id: String, reason: Option<String> }
+async fn admin_shop_grant(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<AdminShopGrantReq>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_shop_grant(req.user_id, &req.item_id).await {
+        Ok(granted) => {
+            let _ = repo.admin_audit_add("shop_grant", &format!(
+                "user={} item={} granted={granted} reason={}",
+                req.user_id, req.item_id, req.reason.as_deref().unwrap_or(""))).await;
+            Json(serde_json::json!({ "granted": granted })).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.0 }))).into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct AdminShopRefundReq { reason: Option<String> }
+async fn admin_shop_refund(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Path(ledger_id): Path<Uuid>, Json(req): Json<AdminShopRefundReq>) -> Response {
+    let repo = match admin_authorized(&state, &headers) { Ok(r) => r, Err(r) => return r };
+    match repo.admin_shop_refund(ledger_id).await {
+        Ok((user_id, item_id, amount)) => {
+            let _ = repo.admin_audit_add("shop_refund", &format!(
+                "ledger={ledger_id} user={user_id} item={item_id} amount={amount} reason={}",
+                req.reason.as_deref().unwrap_or(""))).await;
+            state.spawn_sync_wallet(user_id);
+            Json(serde_json::json!({
+                "user_id": user_id, "item_id": item_id, "amount_shahi": amount,
+            })).into_response()
+        }
+        Err(err) => (StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.0 }))).into_response(),
+    }
+}
+/// Public catalog: server prices/active flags (app may read these;
+/// شاهی purchase always re-validates server-side).
+async fn shop_catalog(State(state): State<Arc<AppState>>) -> Response {
+    match state.wallets.catalog().await {
+        Ok(items) => Json(serde_json::json!({ "items": items })).into_response(),
+        Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response(),
+    }
+}
+#[derive(Deserialize)]
+struct InternalAdminCallReq { method: String, args: serde_json::Value }
+/// Secondary (Iran) admin panel forwards account/shop/news actions
+/// to the primary so both panels act on the same authoritative
+/// data — no divergent grants/refunds. SYNC_SECRET guarded.
+async fn internal_admin_call(State(state): State<Arc<AppState>>, headers: HeaderMap,
+    Json(req): Json<InternalAdminCallReq>) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(repo) = state.admin_repo() else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let a = &req.args;
+    let s = |k: &str| a.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let i = |k: &str| a.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    let u = |k: &str| s(k).parse::<Uuid>().unwrap_or_default();
+    let result: Result<serde_json::Value, crate::repo::RepoError> = match req.method.as_str() {
+        "stats" => repo.admin_stats(i("now")).await.map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "users" => repo.admin_list_users(&s("q"), i("limit"), i("offset"), &s("sort"), &s("filter"))
+            .await.map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "trends" => repo.admin_trends(i("now"), i("days")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "user_detail" => repo.admin_user_detail(u("id")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "reports" => repo.admin_reports(i("limit")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "report_status" => repo.admin_set_report_status(u("id"), &s("status")).await
+            .map(|v| serde_json::json!(v)),
+        "audit_list" => repo.admin_audit_list(i("limit")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "audit_add" => repo.admin_audit_add(&s("action"), &s("detail")).await
+            .map(|_| serde_json::json!(null)),
+        "set_banned" => repo.admin_set_banned(u("id"),
+            a.get("banned").and_then(|v| v.as_bool()).unwrap_or(false),
+            a.get("reason").and_then(|v| v.as_str()),
+            a.get("until").and_then(|v| v.as_i64())).await
+            .map(|v| serde_json::json!(v)),
+        "is_banned" => repo.admin_is_banned(u("id")).await.map(|v| serde_json::json!(v)),
+        "touch" => repo.admin_touch_last_seen(u("id"), i("now")).await
+            .map(|_| serde_json::json!(null)),
+        "list_news" => repo.list_news(i("limit")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "admin_list_news" => repo.admin_list_news(i("limit")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "create_news" => repo.create_news(&s("title"), &s("body"),
+            a.get("publish_at").and_then(|v| v.as_i64()),
+            a.get("expires_at").and_then(|v| v.as_i64())).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "delete_news" => repo.delete_news(u("id")).await.map(|v| serde_json::json!(v)),
+        "list_user_news" => repo.list_user_news(u("user_id"), i("limit")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "shop" => repo.admin_shop().await.map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "shop_set_price" => repo.admin_shop_set_price(&s("item_id"), i("price")).await
+            .map(|v| serde_json::json!(v)),
+        "shop_set_active" => repo.admin_shop_set_active(&s("item_id"),
+            a.get("active").and_then(|v| v.as_bool()).unwrap_or(false)).await
+            .map(|v| serde_json::json!(v)),
+        "shop_grant" => repo.admin_shop_grant(u("user_id"), &s("item_id")).await
+            .map(|v| serde_json::json!(v)),
+        "shop_refund" => repo.admin_shop_refund(u("ledger_id")).await
+            .map(|(user_id, item_id, amount)| serde_json::json!([user_id, item_id, amount])),
+        "catalog" => state.wallets.catalog().await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        "catalog_item" => state.wallets.catalog_item(&s("item_id")).await
+            .map(|v| serde_json::to_value(v).unwrap_or_default()),
+        _ => return (StatusCode::BAD_REQUEST, "unknown method").into_response(),
+    };
+    internal_result(result)
+}
+
 async fn admin_page(State(state): State<Arc<AppState>>) -> Response {
     if state.config.admin_token.is_none() || state.admin_repo().is_none() {
         return (StatusCode::NOT_FOUND, "not found").into_response();
@@ -1362,6 +1565,8 @@ async fn admin_stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
             let online_now = state.registry.lock().expect("registry lock").online.len();
             let mut value = serde_json::to_value(stats).unwrap_or_default();
             value["online_now"] = serde_json::json!(online_now);
+            value["server_role"] = serde_json::json!(
+                if state.config.primary_server_url.is_some() { "iran" } else { "primary" });
             Json(value).into_response()
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "stats failed").into_response(),
@@ -1571,10 +1776,20 @@ async fn internal_client_logs(
 /// Public announcements for the Iranian letter in the main menu.
 /// News lives on the primary server; the secondary forwards the
 /// read there so both servers show the same news.
-async fn public_news(State(state): State<Arc<AppState>>) -> Response {
+async fn public_news(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(repo) = state.admin_repo() {
         return match repo.list_news(50).await {
-            Ok(news) => Json(serde_json::json!({ "news": news })).into_response(),
+            Ok(mut news) => {
+                // Per-user letters (welcome) merge in when signed in.
+                if let Some(user_id) = bearer_user(&state, &headers) {
+                    if let Ok(mut mine) = repo.list_user_news(user_id, 50).await {
+                        news.append(&mut mine);
+                        news.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                        news.truncate(50);
+                    }
+                }
+                Json(serde_json::json!({ "news": news })).into_response()
+            }
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "news failed").into_response(),
         };
     }
@@ -1583,7 +1798,11 @@ async fn public_news(State(state): State<Arc<AppState>>) -> Response {
             .timeout(Duration::from_secs(8))
             .build();
         if let Ok(client) = client {
-            if let Ok(resp) = client.get(format!("{primary}/news")).send().await {
+            let mut req = client.get(format!("{primary}/news"));
+            if let Some(auth) = headers.get("authorization") {
+                req = req.header("authorization", auth);
+            }
+            if let Ok(resp) = req.send().await {
                 if resp.status().is_success() {
                     if let Ok(value) = resp.json::<serde_json::Value>().await {
                         return Json(value).into_response();
@@ -2523,17 +2742,6 @@ async fn wallet_balance(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 /// «بعضی از ایتم های فروشگاه رو با شاهی اضافه کن»). Prices are
 /// server-side only; the client never sends a price. Other shop
 /// items stay اشرفی (offline) in the app catalog.
-fn shahi_shop_price(item_id: &str) -> Option<i64> {
-    Some(match item_id {
-        "deck_achaemenid" => 400,
-        "deck_sassanid" => 400,
-        "deck_pahlavi" => 400,
-        "table_royal_night" => 350,
-        "frame_jeweled" => 300,
-        "frame_anim_simorgh" => 600,
-        _ => return None,
-    })
-}
 
 #[derive(Deserialize)]
 struct ShopPurchaseReq {
@@ -2558,11 +2766,14 @@ async fn shop_purchase(
     let Some(user_id) = bearer_user(&state, &headers) else {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
-    let Some(price) = shahi_shop_price(&req.item_id) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
+    // Price/active/currency from the server catalog (admin-editable).
+    let item = match state.wallets.catalog_item(&req.item_id).await {
+        Ok(Some(item)) if item.active && item.currency == "shahi" && item.price > 0 => item,
+        _ => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({
             "error": "unknown_item", "message_fa": "این آیتم با شاهی فروخته نمی‌شه"
-        }))).into_response();
+        }))).into_response(),
     };
+    let price = item.price;
     // Starter grant first, same as /wallet.
     if state.wallets.ledger(user_id).await.map(|l| l.is_empty()).unwrap_or(false) {
         let _ = state.wallets.credit(user_id, 200, "starter", Some("starter")).await;
@@ -2590,6 +2801,193 @@ async fn shop_purchase(
             (StatusCode::SERVICE_UNAVAILABLE, "wallet unavailable").into_response()
         }
     }
+}
+
+/// ماموریت روزانه (daily missions, owner 2026-12-27). Progress is
+/// recorded server-side from finished online matches; the reward
+/// is claimed once through the شاهی ledger.
+fn day_key_of(day_number: i64) -> String {
+    // Midday Tehran of that day number, back through the same key fn.
+    tehran_day_key(day_number * 86_400 - 12_600 + 43_200)
+}
+
+async fn mission_state(
+    state: &AppState,
+    user_id: Uuid,
+) -> Option<(String, i64, Vec<crate::missions::MissionView>, i64)> {
+    let missions = state.missions_repo()?;
+    let now = crate::repo::now_unix();
+    let day_number = crate::missions::tehran_day_number(now);
+    let day_key = tehran_day_key(now);
+    let week = crate::missions::tehran_week_number(day_number);
+    let week_keys: Vec<String> = crate::missions::week_day_numbers(day_number)
+        .iter()
+        .map(|d| day_key_of(*d))
+        .collect();
+    let mut daily = missions
+        .mission_counters(user_id, std::slice::from_ref(&day_key))
+        .await
+        .ok()?;
+    let mut weekly = missions.mission_counters(user_id, &week_keys).await.ok()?;
+    let ledger = state.wallets.ledger(user_id).await.ok()?;
+    // Invite mission: referral rewards credited today (Tehran).
+    let referrals_today = ledger
+        .iter()
+        .filter(|e| e.reason == "referral" && tehran_day_key(e.created_at) == day_key)
+        .count() as i64;
+    daily.referrals = referrals_today;
+    weekly.referrals = ledger
+        .iter()
+        .filter(|e| {
+            e.reason == "referral" && week_keys.contains(&tehran_day_key(e.created_at))
+        })
+        .count() as i64;
+    let views = crate::missions::missions_for_day(day_number)
+        .iter()
+        .map(|m| {
+            let reference = crate::missions::claim_reference(&day_key, week, m);
+            let claimed = ledger
+                .iter()
+                .any(|e| e.reference.as_deref() == Some(reference.as_str()));
+            crate::missions::mission_view(m, &daily, &weekly, claimed)
+        })
+        .collect::<Vec<_>>();
+    let balance = state.wallets.balance(user_id).await.ok()?;
+    Some((day_key, week, views, balance))
+}
+
+async fn missions_list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    match mission_state(&state, user_id).await {
+        Some((day, _week, views, balance)) => {
+            let claimable = views.iter().filter(|v| v.done && !v.claimed).count();
+            Json(serde_json::json!({
+                "day": day,
+                "missions": views,
+                "claimable": claimable,
+                "balance_shahi": balance,
+            }))
+            .into_response()
+        }
+        None => (StatusCode::SERVICE_UNAVAILABLE, "missions unavailable").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MissionClaimRequest {
+    id: String,
+}
+
+async fn missions_claim(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MissionClaimRequest>,
+) -> Response {
+    let Some(user_id) = bearer_user(&state, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    let now = crate::repo::now_unix();
+    let day_number = crate::missions::tehran_day_number(now);
+    let Some(mission) = crate::missions::find_mission(day_number, &req.id) else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({
+            "error": "unknown_mission", "message_fa": "این ماموریت مال امروز نیست"
+        })))
+        .into_response();
+    };
+    let Some((day_key, week, views, _)) = mission_state(&state, user_id).await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "missions unavailable").into_response();
+    };
+    let view = views.iter().find(|v| v.id == mission.id);
+    match view {
+        Some(v) if v.claimed => {
+            let reference = crate::missions::claim_reference(&day_key, week, &mission);
+            return Json(serde_json::json!({
+                "claimed": false, "already_claimed": true,
+                "reward_shahi": mission.reward_shahi,
+                "reward_ashrafi": mission.reward_ashrafi,
+                "claim_reference": reference,
+                "title_fa": mission.title_fa,
+            }))
+            .into_response();
+        }
+        Some(v) if !v.done => {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({
+                "error": "not_done", "message_fa": "هنوز تمومش نکردی",
+                "progress": v.progress, "target": v.target,
+            })))
+            .into_response();
+        }
+        Some(_) => {}
+        None => return (StatusCode::NOT_FOUND, "unknown mission").into_response(),
+    }
+    let reference = crate::missions::claim_reference(&day_key, week, &mission);
+    match state
+        .wallets
+        .credit(user_id, mission.reward_shahi, "daily_mission", Some(&reference))
+        .await
+    {
+        Ok(balance) => {
+            state.sync_wallet(user_id).await;
+            Json(serde_json::json!({
+                "claimed": true, "already_claimed": false,
+                "reward_shahi": mission.reward_shahi,
+                "reward_ashrafi": mission.reward_ashrafi,
+                "claim_reference": reference,
+                "balance_shahi": balance,
+                "title_fa": mission.title_fa,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            tracing::error!(%err, "mission claim credit failed");
+            (StatusCode::INTERNAL_SERVER_ERROR, "wallet failed").into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct InternalMissionsRecordRequest {
+    match_id: Uuid,
+    game: String,
+    players: serde_json::Value,
+    winner_team: i16,
+    day: String,
+}
+
+async fn internal_missions_record(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalMissionsRecordRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(missions) = state.missions_repo() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "missions unavailable").into_response();
+    };
+    internal_result(
+        missions
+            .record_match_missions(req.match_id, &req.game, &req.players, req.winner_team, &req.day)
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+struct InternalMissionsCountersRequest {
+    user_id: Uuid,
+    days: Vec<String>,
+}
+
+async fn internal_missions_counters(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<InternalMissionsCountersRequest>,
+) -> Response {
+    if let Err(r) = sync_authorized(&state, &headers) { return r; }
+    let Some(missions) = state.missions_repo() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "missions unavailable").into_response();
+    };
+    internal_result(missions.mission_counters(req.user_id, &req.days).await)
 }
 
 /// Daily login reward: ۵۰ شاهی once per Tehran calendar day.
@@ -2880,20 +3278,20 @@ async fn email_request(
     Json(req): Json<EmailRequest>,
 ) -> Response {
     if !state.ip_limiter.check(&addr.ip().to_string()) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"کمی صبر کن و دوباره بیازما"}))).into_response();
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"یه کم صبر کن و دوباره تلاش کن"}))).into_response();
     }
     let Some(email) = valid_email(&req.email) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"رایانامه درست نیست"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"ایمیل درست نیست"}))).into_response();
     };
     let (Some(host), Some(from)) = (state.config.smtp_host.clone(), state.config.smtp_from.clone()) else {
-        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_not_configured","message_fa":"ورود با رایانامه هنوز فعال نیست؛ با گوگل یا مهمان وارد شو"}))).into_response();
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error":"smtp_not_configured","message_fa":"ورود با ایمیل هنوز فعال نیست؛ با گوگل یا مهمان وارد شو"}))).into_response();
     };
     let now = crate::repo::now_unix();
     {
         let codes = state.email_codes.lock().expect("email codes");
         if let Some((_, _, _, last)) = codes.get(&email) {
             if now - last < 60 {
-                return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"نشانه تازه فرستاده شد؛ یک دقیقه صبر کن"}))).into_response();
+                return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"کد تازه فرستاده شد؛ یه دقیقه صبر کن"}))).into_response();
             }
         }
     }
@@ -2902,13 +3300,13 @@ async fn email_request(
     let sent = send_code_email(&state.config, &host, &from, &email, &code).await;
     if let Err(err) = sent {
         tracing::error!(%err, "email code send failed");
-        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":"smtp_failed","message_fa":"نشانه فرستاده نشد؛ دوباره بیازما"}))).into_response();
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error":"smtp_failed","message_fa":"کد فرستاده نشد؛ دوباره تلاش کن"}))).into_response();
     }
     state.email_codes.lock().expect("email codes").insert(
         email.clone(),
         (code_hash(&state.config.jwt_secret, &email, &code), now + 600, 0, now),
     );
-    Json(serde_json::json!({"ok": true, "message_fa": "نشانه به رایانامه‌ت فرستاده شد"})).into_response()
+    Json(serde_json::json!({"ok": true, "message_fa": "کد به ایمیلت فرستاده شد"})).into_response()
 }
 
 async fn send_code_email(
@@ -2919,12 +3317,13 @@ async fn send_code_email(
     let email = Message::builder()
         .from(from.parse().map_err(|e| format!("from: {e}"))?)
         .to(to.parse().map_err(|e| format!("to: {e}"))?)
-        .subject("نشانه ورود حکم شاه")
-        .body(format!("نشانه ورود تو به حکم شاه: {code}\nاین نشانه ۱۰ دقیقه کار می‌کند."))
+        .subject("کد ورود حکم شاه")
+        .body(format!("کد ورودت به حکم شاه: {code}\nاین کد ۱۰ دقیقه کار می‌کنه."))
         .map_err(|e| e.to_string())?;
     let mut builder = AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(host)
         .map_err(|e| e.to_string())?
-        .port(config.smtp_port);
+        .port(config.smtp_port)
+        .timeout(Some(std::time::Duration::from_secs(10)));
     if let (Some(user), Some(pass)) = (&config.smtp_user, &config.smtp_pass) {
         builder = builder.credentials(Credentials::new(user.clone(), pass.clone()));
     }
@@ -2947,10 +3346,10 @@ async fn email_verify(
     Json(req): Json<EmailVerify>,
 ) -> Response {
     if !state.ip_limiter.check(&addr.ip().to_string()) {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"کمی صبر کن و دوباره بیازما"}))).into_response();
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error":"rate_limited","message_fa":"یه کم صبر کن و دوباره تلاش کن"}))).into_response();
     }
     let Some(email) = valid_email(&req.email) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"رایانامه درست نیست"}))).into_response();
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error":"invalid_email","message_fa":"ایمیل درست نیست"}))).into_response();
     };
     let now = crate::repo::now_unix();
     let ok = {
@@ -2967,7 +3366,7 @@ async fn email_verify(
         }
     };
     if !ok {
-        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"bad_code","message_fa":"نشانه درست نیست یا زمانش گذشته"}))).into_response();
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error":"bad_code","message_fa":"کد درست نیست یا وقتش گذشته"}))).into_response();
     }
     let name = req.display_name.as_deref().and_then(validate_display_name)
         .unwrap_or_else(|| email.split('@').next().unwrap_or("بازیکن").to_string());
@@ -2985,11 +3384,31 @@ async fn email_verify(
         None, Some(&email), device_id.as_deref(), &name,
     ).await {
         Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
-            Ok(token) => Json(serde_json::json!({
+            Ok(token) => {
+                // Owner 2026-12-28 «ثبت نام با ایمیل رو هم فعال
+                // کنیم»: same auto-username as Google, derived
+                // from the email prefix, numbered if taken,
+                // prefilled for one-tap confirm (not claimed yet).
+                let suggested = if user.username.is_none() {
+                    let base = crate::auth::derive_username_base(None, Some(&email));
+                    let mut found = None;
+                    for n in 1..=999u32 {
+                        let cand = crate::auth::username_candidate(&base, n);
+                        match state.users.username_taken(&cand, Some(user.id)).await {
+                            Ok(false) => { found = Some(cand); break; }
+                            Ok(true) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    found
+                } else { None };
+                Json(serde_json::json!({
                 "user_id": user.id, "display_name": user.display_name,
-                "username": user.username, "avatar_id": normalize_player_avatar(user.avatar_id),
+                "username": user.username, "suggested_username": suggested,
+                "avatar_id": normalize_player_avatar(user.avatar_id),
                 "needs_username": user.username.is_none(), "token": token,
-            })).into_response(),
+            })).into_response()
+            }
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response(),
         },
         Err(err) => {
@@ -3062,15 +3481,37 @@ async fn google_login(
         Some(&claims.sub), claims.email.as_deref(), device_id.as_deref(), &name,
     ).await {
         Ok(user) => match issue_token(&state.config.jwt_secret, &user, state.config.jwt_ttl) {
-            Ok(token) => Json(serde_json::json!({
+            Ok(token) => {
+                // Owner 2026-12-28 «خودکار از گوگل بگیر»: a new
+                // Google user gets a ready-made unique username
+                // derived from their Google name/email, prefilled
+                // in the app for one-tap confirm (editable; not
+                // claimed until they confirm, so no 30-day lock).
+                let suggested = if user.username.is_none() {
+                    let base = crate::auth::derive_username_base(
+                        claims.name.as_deref(), claims.email.as_deref());
+                    let mut found = None;
+                    for n in 1..=999u32 {
+                        let cand = crate::auth::username_candidate(&base, n);
+                        match state.users.username_taken(&cand, Some(user.id)).await {
+                            Ok(false) => { found = Some(cand); break; }
+                            Ok(true) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    found
+                } else { None };
+                Json(serde_json::json!({
                 "user_id": user.id,
                 "display_name": user.display_name,
                 "username": user.username,
+                "suggested_username": suggested,
                 "avatar_id": normalize_player_avatar(user.avatar_id),
                 "needs_username": user.username.is_none(),
                 "token": token,
             }))
-            .into_response(),
+            .into_response()
+            }
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "auth failed").into_response(),
         },
         Err(err) => {
@@ -6137,6 +6578,30 @@ mod tests {
         assert_eq!(normalize_room_code("AB3K9"), "AB3K9");
         // Ambiguous chars (0/O/1/I/L) are dropped, never mapped.
         assert_eq!(normalize_room_code("AB0K9Q"), "ABK9Q");
+    }
+
+
+    #[tokio::test]
+    async fn admin_shop_requires_token_and_locks_without_env() {
+        let repo = Arc::new(InMemoryRepo::new());
+        let mut config = ServerConfig::default();
+        config.admin_token = Some("secret123".to_string());
+        let state = AppState::new(config, repo.clone(), repo.clone(), repo.clone(),
+            Arc::new(crate::repo::InMemoryPresence::new()));
+        state.enable_admin(repo.clone());
+        // No token header -> 401 on every admin shop endpoint guard.
+        let err = match admin_authorized(&state, &HeaderMap::new()) { Ok(_) => panic!("must reject"), Err(e) => e };
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-admin-token", "secret123".parse().unwrap());
+        assert!(admin_authorized(&state, &headers).is_ok());
+        // ADMIN_TOKEN unset (e.g. Iran env not configured) -> locked 404.
+        let locked = AppState::new(ServerConfig::default(),
+            repo.clone(), repo.clone(), repo.clone(),
+            Arc::new(crate::repo::InMemoryPresence::new()));
+        locked.enable_admin(repo);
+        let err = match admin_authorized(&locked, &headers) { Ok(_) => panic!("must lock"), Err(e) => e };
+        assert_eq!(err.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

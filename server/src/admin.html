@@ -31,7 +31,7 @@ dialog::backdrop{background:#000a}
 <p><button onclick="enter()">ورود</button></p><p id="err" style="color:#ff9c9c"></p></div>
 <div id="panel" style="display:none">
 <h1>مدیریت حکم شاه 👑 <button class="ghost" onclick="loadAll()" style="float:left">تازه‌سازی</button></h1>
-<div class="tabs" id="tabs"></div>
+<div class="tabs" id="tabs"></div><p id="roleNote" class="muted"></p>
 
 <section id="tab-dash">
 <div class="grid" id="stats"></div>
@@ -78,6 +78,25 @@ dialog::backdrop{background:#000a}
 <div id="newsList"></div></div>
 </section>
 
+
+<section id="tab-shop" style="display:none">
+<h2>فروشگاه 🛒</h2>
+<div class="grid" id="shopStats"></div>
+<p class="muted">قیمت و فعال/غیرفعال آیتم‌های شاهی مستقیم روی سرور اعمال می‌شود. آیتم‌های اشرفی آفلاین‌اند و فروششان روی سرور ثبت نمی‌شود؛ قیمتشان این‌جا فقط کاتالوگ سرور است.</p>
+<div class="row"><select id="shopFilter" onchange="shop()">
+<option value="all">همه آیتم‌ها</option><option value="shahi">فقط شاهی</option>
+<option value="ashrafi">فقط اشرفی</option></select>
+<span id="shopMsg" class="muted"></span></div>
+<div id="shopItems"></div>
+<h2>اهدای آیتم به کاربر 🎁</h2><div class="card"><div class="row">
+<input id="grantUser" placeholder="شناسه کاربر (از بخش کاربران)" style="flex:1;min-width:220px">
+<select id="grantItem"></select>
+<input id="grantReason" placeholder="دلیل" style="flex:1;min-width:140px">
+<button onclick="grantItem()">اهدا کن</button><span id="grantMsg" class="muted"></span></div></div>
+<h2>خریدهای اخیر 🧾</h2><div id="shopRecent"></div>
+<h2>بهترین خریدارها 🏆</h2><div id="shopTop"></div>
+</section>
+
 <section id="tab-reports" style="display:none"><h2>گزارش‌های کاربران 🚩</h2><div id="reports"></div></section>
 
 <section id="tab-live" style="display:none"><h2>الان توی بازی 🟢</h2>
@@ -102,17 +121,20 @@ const dt=t=>t?new Date(t*1000).toLocaleString('fa-IR'):'—';
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path,opt={}){opt.headers={...(opt.headers||{}),'x-admin-token':encodeURIComponent(T),'content-type':'application/json'};
  const r=await fetch(path,opt);if(!r.ok)throw new Error(r.status);return r.json();}
-const TABS=[['dash','داشبورد 📊'],['users','کاربران 👥'],['news','نامه‌ها ✉️'],['reports','گزارش‌ها 🚩'],['live','زنده 🟢'],['logs','لاگ‌ها 🐞'],['audit','سابقه 🧾']];
+const TABS=[['dash','داشبورد 📊'],['users','کاربران 👥'],['news','نامه‌ها ✉️'],['shop','فروشگاه 🛒'],['reports','گزارش‌ها 🚩'],['live','زنده 🟢'],['logs','لاگ‌ها 🐞'],['audit','سابقه 🧾']];
 $('tabs').innerHTML=TABS.map(([k,v])=>`<button data-t="${k}" onclick="showTab('${k}')">${v}</button>`).join('');
 function showTab(k){TABS.forEach(([x])=>$('tab-'+x).style.display=x===k?'block':'none');
  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.t===k));
- if(k==='reports')reports();if(k==='live')live();if(k==='logs')logs();if(k==='audit')audit();if(k==='news')news();}
+ if(k==='reports')reports();if(k==='live')live();if(k==='logs')logs();if(k==='audit')audit();if(k==='news')news();if(k==='shop')shop();}
 async function enter(){T=$('token').value.trim();
  try{await api('/admin/api/stats');sessionStorage.setItem('admin_token',T);show();}
  catch(e){$('err').textContent=e.message==='401'?'رمز درست نیست.':'سرور جواب نداد؛ چند لحظه دیگر دوباره بزن.';}}
 function show(){$('login').style.display='none';$('panel').style.display='block';showTab('dash');loadAll();}
 async function loadAll(){let s;try{s=await api('/admin/api/stats');}
  catch(e){sessionStorage.removeItem('admin_token');location.reload();return;}
+ $('roleNote').textContent=s.server_role==='iran'
+  ?'🇮🇷 سرور ایران: حساب، شاهی، نامه و فروشگاه از سرور اصلی خوانده و همان‌جا اعمال می‌شود؛ آنلاین و اتاق‌ها مال همین سرور است.'
+  :'🌍 سرور اصلی: همه داده‌ها همین‌جاست.';
  const items=[['آنلاین الان',s.online_now],['فعال امروز',s.active_today],
  ['نصب فعال (۳۰ روز)',s.active_30d],['فعال ۷ روز',s.active_7d],
  ['کل نصب‌ها',s.device_installs],['کل کاربران',s.total_users],
@@ -238,5 +260,59 @@ async function audit(){const d=await api('/admin/api/audit');
  $('auditList').innerHTML=d.audit.length?`<table><tr><th>کار</th><th>جزئیات</th><th>وقت</th></tr>
  ${d.audit.map(a=>`<tr><td>${esc(a.action)}</td><td>${esc(a.detail)}</td><td>${dt(a.created_at)}</td></tr>`).join('')}</table>`
  :'<p class="muted">هنوز کاری ثبت نشده.</p>';}
+
+let shopData=null;
+async function shop(){try{const d=await api('/admin/api/shop');shopData=d;
+ $('shopStats').innerHTML=[['کل فروش شاهی',d.total_sales],
+  ['درآمد شاهی (بعد از برگشت)',d.total_revenue_shahi],
+  ['آیتم‌های فعال',d.items.filter(i=>i.active).length],
+  ['کل آیتم‌ها',d.items.length]]
+  .map(([k,v])=>`<div class="card"><b>${fa(v)}</b><span>${k}</span></div>`).join('');
+ const f=$('shopFilter').value;
+ const items=d.items.filter(i=>f==='all'||i.currency===f);
+ const typeFa={deck:'دسته کارت',table:'طرح میز',frame:'قاب پروفایل'};
+ $('shopItems').innerHTML=`<table><tr><th>آیتم</th><th>نوع</th><th>قیمت</th><th>مالک</th><th>فروش</th><th>درآمد شاهی</th><th>وضعیت</th><th></th></tr>
+ ${items.map(i=>`<tr><td><b>${esc(i.name_fa||i.id)}</b><br><span class="muted">${esc(i.id)}</span></td>
+ <td>${typeFa[i.item_type]||esc(i.item_type)}</td>
+ <td><input id="price-${i.id}" type="number" min="0" value="${i.price}" style="width:90px">
+ ${i.currency==='shahi'?'شاهی':'اشرفی'}</td>
+ <td>${fa(i.owners)}</td><td>${fa(i.sales)}</td><td>${fa(i.revenue_shahi)}</td>
+ <td>${i.active?'<span class="badge green">فعال</span>':'<span class="badge">غیرفعال</span>'}</td>
+ <td><button onclick="setPrice('${i.id}')">ذخیره قیمت</button>
+ <button class="ghost" onclick="setActive('${i.id}',${!i.active})">${i.active?'غیرفعال کن':'فعال کن'}</button></td></tr>`).join('')}</table>`;
+ $('grantItem').innerHTML=d.items.map(i=>
+  `<option value="${i.id}">${esc(i.name_fa||i.id)}</option>`).join('');
+ const nameOf=id=>{const it=d.items.find(i=>i.id===id);return it?it.name_fa:id;};
+ $('shopRecent').innerHTML=d.recent_purchases.length?`<table><tr><th>کاربر</th><th>آیتم</th><th>قیمت شاهی</th><th>وقت</th><th></th></tr>
+ ${d.recent_purchases.map(p=>`<tr><td>${esc(p.username||p.display_name)}<br><span class="muted">${p.user_id}</span></td>
+ <td>${esc(nameOf(p.item_id))}</td><td>${fa(p.price_shahi)}</td><td>${dt(p.created_at)}</td>
+ <td>${p.refunded?'<span class="badge gold">برگشت خورده</span>':
+ `<button class="ban" onclick="refundPurchase('${p.ledger_id}')">برگشت خرید</button>`}</td></tr>`).join('')}</table>`
+ :'<p class="muted">هنوز خرید شاهی ثبت نشده.</p>';
+ $('shopTop').innerHTML=d.top_buyers.length?`<table><tr><th>کاربر</th><th>خرید</th><th>خرج شاهی</th></tr>
+ ${d.top_buyers.map(b=>`<tr><td>${esc(b.username||b.display_name)}</td>
+ <td>${fa(b.purchases)}</td><td>${fa(b.spent_shahi)}</td></tr>`).join('')}</table>`
+ :'<p class="muted">خریداری نیست.</p>';
+ }catch(e){$('shopMsg').textContent='خواندن فروشگاه نشد.';}}
+async function setPrice(id){const price=parseInt($('price-'+id).value);
+ if(isNaN(price)||price<0){$('shopMsg').textContent='قیمت درست نیست.';return;}
+ try{await api('/admin/api/shop/items/'+id+'/price',{method:'POST',
+  body:JSON.stringify({price})});$('shopMsg').textContent='قیمت ذخیره شد ✅';shop();}
+ catch(e){$('shopMsg').textContent='ذخیره قیمت نشد.';}}
+async function setActive(id,active){try{await api('/admin/api/shop/items/'+id+'/active',
+ {method:'POST',body:JSON.stringify({active})});shop();}
+ catch(e){$('shopMsg').textContent='تغییر وضعیت نشد.';}}
+async function grantItem(){const user_id=$('grantUser').value.trim();
+ const item_id=$('grantItem').value,reason=$('grantReason').value.trim();
+ if(!user_id){$('grantMsg').textContent='شناسه کاربر را بنویس.';return;}
+ try{const r=await api('/admin/api/shop/grant',{method:'POST',
+  body:JSON.stringify({user_id,item_id,reason})});
+  $('grantMsg').textContent=r.granted?'اهدا شد ✅':'کاربر این آیتم را داشت.';
+  shop();}catch(e){$('grantMsg').textContent='اهدا نشد؛ شناسه کاربر را چک کن.';}}
+async function refundPurchase(id){if(!confirm('خرید برگشت بخورد؟ شاهی برمی‌گردد و آیتم از کاربر گرفته می‌شود.'))return;
+ try{await api('/admin/api/shop/refund/'+id,{method:'POST',
+  body:JSON.stringify({reason:'admin panel'})});shop();loadAll();}
+ catch(e){alert('برگشت خرید نشد.');}}
+
 if(T)show();
 </script></body></html>

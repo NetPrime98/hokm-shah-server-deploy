@@ -26,6 +26,17 @@ impl PostgresRepo {
         Ok(Self { pool })
     }
 
+    async fn insert_welcome_news(&self, user_id: Uuid) {
+        let _ = sqlx::query(
+            "INSERT INTO user_news (id, user_id, kind, title, body, created_at) \
+             VALUES ($1,$2,'welcome',$3,$4,$5) ON CONFLICT (user_id, kind) DO NOTHING",
+        ).bind(Uuid::new_v4()).bind(user_id)
+        .bind(crate::repo::WELCOME_NEWS_TITLE)
+        .bind(crate::repo::WELCOME_NEWS_BODY)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool).await;
+    }
+
     /// Applies `server/migrations/*.sql` in order (idempotent).
     pub async fn run_migrations(&self) -> RepoResult<()> {
         for sql in [
@@ -44,6 +55,9 @@ impl PostgresRepo {
             include_str!("../migrations/0013_news.sql"),
             include_str!("../migrations/0014_admin_pro.sql"),
             include_str!("../migrations/0015_xp.sql"),
+            include_str!("../migrations/0016_missions.sql"),
+            include_str!("../migrations/0017_shop_admin.sql"),
+            include_str!("../migrations/0018_user_news.sql"),
         ] {
             sqlx::raw_sql(sql)
                 .execute(&self.pool)
@@ -75,6 +89,7 @@ impl UserRepository for PostgresRepo {
             .execute(&self.pool)
             .await
             .map_err(|e| RepoError(e.to_string()))?;
+        self.insert_welcome_news(user.id).await;
         Ok(user)
     }
 
@@ -146,6 +161,7 @@ impl UserRepository for PostgresRepo {
         .execute(&self.pool)
         .await
         .map_err(|e| RepoError(e.to_string()))?;
+        self.insert_welcome_news(user.id).await;
         Ok(user)
     }
 
@@ -198,6 +214,7 @@ impl UserRepository for PostgresRepo {
         .execute(&self.pool)
         .await
         .map_err(|e| RepoError(e.to_string()))?;
+        self.insert_welcome_news(user.id).await;
         Ok(user)
     }
 
@@ -250,6 +267,7 @@ impl UserRepository for PostgresRepo {
         .execute(&self.pool)
         .await
         .map_err(|e| RepoError(e.to_string()))?;
+        self.insert_welcome_news(user.id).await;
         Ok(user)
     }
 
@@ -551,6 +569,31 @@ impl WalletRepository for PostgresRepo {
         Ok(rows.into_iter().map(|row| row.get("item_id")).collect())
     }
 
+
+    async fn catalog_item(&self, item_id: &str) -> RepoResult<Option<crate::repo::CatalogItem>> {
+        let row = sqlx::query(
+            "SELECT id, name_fa, item_type, currency, price_shahi, active \
+             FROM catalog_items WHERE id = $1",
+        ).bind(item_id).fetch_optional(&self.pool).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(row.map(|r| crate::repo::CatalogItem {
+            id: r.get("id"), name_fa: r.get("name_fa"),
+            item_type: r.get("item_type"), currency: r.get("currency"),
+            price: r.get("price_shahi"), active: r.get("active"),
+        }))
+    }
+    async fn catalog(&self) -> RepoResult<Vec<crate::repo::CatalogItem>> {
+        let rows = sqlx::query(
+            "SELECT id, name_fa, item_type, currency, price_shahi, active \
+             FROM catalog_items WHERE item_type <> 'marker' ORDER BY item_type, id",
+        ).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|r| crate::repo::CatalogItem {
+            id: r.get("id"), name_fa: r.get("name_fa"),
+            item_type: r.get("item_type"), currency: r.get("currency"),
+            price: r.get("price_shahi"), active: r.get("active"),
+        }).collect())
+    }
+
     async fn purchase_item(
         &self,
         user_id: Uuid,
@@ -591,8 +634,7 @@ impl WalletRepository for PostgresRepo {
         .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
         sqlx::query(
             "INSERT INTO catalog_items (id, item_type, price_shahi, active) \
-             VALUES ($1, 'shop', $2, TRUE) \
-             ON CONFLICT (id) DO UPDATE SET price_shahi = EXCLUDED.price_shahi, active = TRUE",
+             VALUES ($1, 'shop', $2, TRUE) ON CONFLICT (id) DO NOTHING",
         ).bind(item_id).bind(price_shahi)
         .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
         sqlx::query(
@@ -1260,6 +1302,146 @@ impl AdminRepository for PostgresRepo {
             .map_err(|e| RepoError(e.to_string()))?;
         Ok(res.rows_affected() > 0)
     }
+    async fn list_user_news(&self, user_id: Uuid, limit: i64)
+        -> RepoResult<Vec<crate::repo::NewsItem>> {
+        let rows = sqlx::query(
+            "SELECT id, title, body, created_at FROM user_news \
+             WHERE user_id=$1 ORDER BY created_at DESC LIMIT $2",
+        ).bind(user_id).bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(rows.iter().map(|r| crate::repo::NewsItem {
+            id: r.get("id"), title: r.get("title"), body: r.get("body"),
+            created_at: r.get("created_at"), publish_at: None, expires_at: None,
+        }).collect())
+    }
+    async fn admin_shop(&self) -> RepoResult<crate::repo::AdminShop> {
+        let item_rows = sqlx::query(
+            "SELECT c.id, c.name_fa, c.item_type, c.currency, c.price_shahi, c.active, \
+             (SELECT COUNT(*) FROM inventory i WHERE i.item_id = c.id) AS owners, \
+             (SELECT COUNT(*) FROM wallet_ledger l WHERE l.reason='shop_purchase' AND l.reference=c.id) AS sales, \
+             (SELECT COALESCE(SUM(-l.delta_shahi),0) FROM wallet_ledger l \
+               WHERE l.reason='shop_purchase' AND l.reference=c.id \
+               AND NOT EXISTS (SELECT 1 FROM wallet_ledger r \
+                 WHERE r.reason='shop_refund' AND r.reference=l.id::text)) AS revenue \
+             FROM catalog_items c WHERE c.item_type <> 'marker' \
+             ORDER BY c.item_type, c.id",
+        ).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        let items: Vec<crate::repo::AdminShopItem> = item_rows.iter().map(|r| {
+            crate::repo::AdminShopItem {
+                item: crate::repo::CatalogItem {
+                    id: r.get("id"), name_fa: r.get("name_fa"),
+                    item_type: r.get("item_type"), currency: r.get("currency"),
+                    price: r.get("price_shahi"), active: r.get("active"),
+                },
+                owners: r.get("owners"), sales: r.get("sales"),
+                revenue_shahi: r.get("revenue"),
+            }
+        }).collect();
+        let recent_rows = sqlx::query(
+            "SELECT l.id, l.user_id, u.username, u.display_name, l.reference, \
+             -l.delta_shahi AS price, l.created_at, \
+             EXISTS (SELECT 1 FROM wallet_ledger r WHERE r.reason='shop_refund' \
+               AND r.reference=l.id::text) AS refunded \
+             FROM wallet_ledger l JOIN users u ON u.id=l.user_id \
+             WHERE l.reason='shop_purchase' ORDER BY l.created_at DESC LIMIT 100",
+        ).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        let recent_purchases = recent_rows.iter().map(|r| crate::repo::AdminPurchase {
+            ledger_id: r.get("id"), user_id: r.get("user_id"),
+            username: r.try_get("username").ok().flatten(),
+            display_name: r.get("display_name"),
+            item_id: r.try_get::<Option<String>, _>("reference").ok().flatten().unwrap_or_default(),
+            price_shahi: r.get("price"), created_at: r.get("created_at"),
+            refunded: r.get("refunded"),
+        }).collect();
+        let top_rows = sqlx::query(
+            "SELECT l.user_id, u.username, u.display_name, COUNT(*) AS purchases, \
+             COALESCE(SUM(-l.delta_shahi),0) AS spent \
+             FROM wallet_ledger l JOIN users u ON u.id=l.user_id \
+             WHERE l.reason='shop_purchase' \
+             GROUP BY l.user_id, u.username, u.display_name \
+             ORDER BY spent DESC LIMIT 20",
+        ).fetch_all(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        let top_buyers = top_rows.iter().map(|r| crate::repo::AdminTopBuyer {
+            user_id: r.get("user_id"),
+            username: r.try_get("username").ok().flatten(),
+            display_name: r.get("display_name"),
+            purchases: r.get("purchases"), spent_shahi: r.get("spent"),
+        }).collect();
+        Ok(crate::repo::AdminShop {
+            total_sales: items.iter().map(|i| i.sales).sum(),
+            total_revenue_shahi: items.iter().map(|i| i.revenue_shahi).sum(),
+            items, recent_purchases, top_buyers,
+        })
+    }
+    async fn admin_shop_set_price(&self, item_id: &str, price: i64) -> RepoResult<bool> {
+        let res = sqlx::query("UPDATE catalog_items SET price_shahi=$2 WHERE id=$1")
+            .bind(item_id).bind(price).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn admin_shop_set_active(&self, item_id: &str, active: bool) -> RepoResult<bool> {
+        let res = sqlx::query("UPDATE catalog_items SET active=$2 WHERE id=$1")
+            .bind(item_id).bind(active).execute(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn admin_shop_grant(&self, user_id: Uuid, item_id: &str) -> RepoResult<bool> {
+        let user = sqlx::query("SELECT id FROM users WHERE id=$1")
+            .bind(user_id).fetch_optional(&self.pool).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        if user.is_none() { return Err(RepoError("unknown user".into())); }
+        if self.catalog_item(item_id).await?.is_none() {
+            return Err(RepoError("unknown item".into()));
+        }
+        let res = sqlx::query(
+            "INSERT INTO inventory (user_id, item_id, acquired_at) VALUES ($1,$2,$3) \
+             ON CONFLICT (user_id, item_id) DO NOTHING",
+        ).bind(user_id).bind(item_id).bind(crate::repo::now_unix())
+        .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
+        Ok(res.rows_affected() > 0)
+    }
+    async fn admin_shop_refund(&self, ledger_id: Uuid) -> RepoResult<(Uuid, String, i64)> {
+        let mut tx = self.pool.begin().await.map_err(|e| RepoError(e.to_string()))?;
+        let row = sqlx::query(
+            "SELECT user_id, reference, -delta_shahi AS amount FROM wallet_ledger \
+             WHERE id=$1 AND reason='shop_purchase' FOR UPDATE",
+        ).bind(ledger_id).fetch_optional(&mut *tx).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        let Some(row) = row else { return Err(RepoError("unknown purchase".into())); };
+        let user_id: Uuid = row.get("user_id");
+        let item_id: String = row.try_get::<Option<String>, _>("reference")
+            .ok().flatten().unwrap_or_default();
+        let amount: i64 = row.get("amount");
+        let already = sqlx::query(
+            "SELECT id FROM wallet_ledger WHERE reason='shop_refund' AND reference=$1",
+        ).bind(ledger_id.to_string()).fetch_optional(&mut *tx).await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if already.is_some() { return Err(RepoError("already refunded".into())); }
+        sqlx::query(
+            "INSERT INTO wallets (user_id, balance_shahi, updated_at) VALUES ($1,0,$2) \
+             ON CONFLICT (user_id) DO NOTHING",
+        ).bind(user_id).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        let wrow = sqlx::query("SELECT balance_shahi FROM wallets WHERE user_id=$1 FOR UPDATE")
+            .bind(user_id).fetch_one(&mut *tx).await
+            .map_err(|e| RepoError(e.to_string()))?;
+        let balance: i64 = wrow.get::<i64, _>("balance_shahi") + amount;
+        sqlx::query("UPDATE wallets SET balance_shahi=$2, updated_at=$3 WHERE user_id=$1")
+            .bind(user_id).bind(balance).bind(crate::repo::now_unix())
+            .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO wallet_ledger \
+             (id, user_id, delta_shahi, balance_after, reason, reference, created_at) \
+             VALUES ($1,$2,$3,$4,'shop_refund',$5,$6)",
+        ).bind(Uuid::new_v4()).bind(user_id).bind(amount).bind(balance)
+        .bind(ledger_id.to_string()).bind(crate::repo::now_unix())
+        .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        sqlx::query("DELETE FROM inventory WHERE user_id=$1 AND item_id=$2")
+            .bind(user_id).bind(&item_id)
+            .execute(&mut *tx).await.map_err(|e| RepoError(e.to_string()))?;
+        tx.commit().await.map_err(|e| RepoError(e.to_string()))?;
+        Ok((user_id, item_id, amount))
+    }
 }
 
 /// Bug/crash logs (migration 0010). Rows arrive already sanitized
@@ -1330,5 +1512,84 @@ impl LogRepository for PostgresRepo {
         .bind(MAX_ROWS as i64)
         .execute(&self.pool).await.map_err(|e| RepoError(e.to_string()))?;
         Ok(())
+    }
+}
+
+// ماموریت روزانه (daily missions, owner 2026-12-27).
+use crate::repo::MissionRepository;
+
+#[async_trait]
+impl MissionRepository for PostgresRepo {
+    async fn record_match_missions(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        day_key: &str,
+    ) -> RepoResult<()> {
+        let applied = sqlx::query(
+            "INSERT INTO mission_applied_matches (match_id, applied_at) VALUES ($1,$2) \
+             ON CONFLICT (match_id) DO NOTHING",
+        )
+        .bind(match_id)
+        .bind(crate::repo::now_unix())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        if applied.rows_affected() == 0 {
+            return Ok(());
+        }
+        for (seat, user_id) in crate::repo::human_seats(players) {
+            let won = (seat as i16) % 2 == winner_team;
+            sqlx::query(
+                "INSERT INTO mission_progress \
+                 (user_id, day, played, won, won_hokm, won_shelem, won_haft) \
+                 VALUES ($1,$2,1,$3,$4,$5,$6) \
+                 ON CONFLICT (user_id, day) DO UPDATE SET \
+                 played = mission_progress.played + 1, \
+                 won = mission_progress.won + EXCLUDED.won, \
+                 won_hokm = mission_progress.won_hokm + EXCLUDED.won_hokm, \
+                 won_shelem = mission_progress.won_shelem + EXCLUDED.won_shelem, \
+                 won_haft = mission_progress.won_haft + EXCLUDED.won_haft",
+            )
+            .bind(user_id)
+            .bind(day_key)
+            .bind(i64::from(won))
+            .bind(i64::from(won && game == "hokm"))
+            .bind(i64::from(won && game == "shelem"))
+            .bind(i64::from(won && game == "haft"))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RepoError(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    async fn mission_counters(
+        &self,
+        user_id: Uuid,
+        day_keys: &[String],
+    ) -> RepoResult<crate::missions::MissionCounters> {
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(played),0) AS played, COALESCE(SUM(won),0) AS won, \
+             COALESCE(SUM(won_hokm),0) AS won_hokm, \
+             COALESCE(SUM(won_shelem),0) AS won_shelem, \
+             COALESCE(SUM(won_haft),0) AS won_haft \
+             FROM mission_progress WHERE user_id = $1 AND day = ANY($2)",
+        )
+        .bind(user_id)
+        .bind(day_keys)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| RepoError(e.to_string()))?;
+        Ok(crate::missions::MissionCounters {
+            played: row.try_get("played").unwrap_or(0),
+            won: row.try_get("won").unwrap_or(0),
+            won_hokm: row.try_get("won_hokm").unwrap_or(0),
+            won_shelem: row.try_get("won_shelem").unwrap_or(0),
+            won_haft: row.try_get("won_haft").unwrap_or(0),
+            referrals: 0,
+        })
     }
 }

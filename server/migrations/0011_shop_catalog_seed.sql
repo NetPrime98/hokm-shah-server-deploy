@@ -9,7 +9,4 @@ INSERT INTO catalog_items (id, item_type, price_shahi, active) VALUES
     ('frame_jeweled', 'frame', 300, TRUE),
     ('frame_anim_simorgh', 'frame', 600, TRUE),
     ('referral_claimed', 'marker', 0, FALSE)
-ON CONFLICT (id) DO UPDATE SET
-    item_type = EXCLUDED.item_type,
-    price_shahi = EXCLUDED.price_shahi,
-    active = EXCLUDED.active;
+ON CONFLICT (id) DO NOTHING;

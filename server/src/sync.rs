@@ -148,6 +148,16 @@ impl RemoteAccountRepo {
     }
 }
 
+
+impl RemoteAccountRepo {
+    async fn admin_call<T: DeserializeOwned>(
+        &self, method: &str, args: serde_json::Value, retries: u32,
+    ) -> RepoResult<T> {
+        self.post("/internal/admin/call",
+            serde_json::json!({ "method": method, "args": args }), retries).await
+    }
+}
+
 #[async_trait]
 impl UserRepository for RemoteAccountRepo {
     async fn create_user(&self, display_name: &str) -> RepoResult<UserRecord> {
@@ -324,6 +334,14 @@ impl WalletRepository for RemoteAccountRepo {
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>> {
         self.get(&format!("/internal/wallet/{user_id}/inventory")).await
     }
+    async fn catalog_item(&self, item_id: &str)
+        -> RepoResult<Option<crate::repo::CatalogItem>> {
+        self.admin_call("catalog_item",
+            serde_json::json!({ "item_id": item_id }), 2).await
+    }
+    async fn catalog(&self) -> RepoResult<Vec<crate::repo::CatalogItem>> {
+        self.admin_call("catalog", serde_json::json!({}), 2).await
+    }
 
     async fn purchase_item(
         &self,
@@ -474,5 +492,129 @@ impl LogRepository for RemoteAccountRepo {
         // Reads happen on the primary via /admin/api/logs; the
         // admin surface is closed on a secondary.
         Err(RepoError("logs are read on the primary server".into()))
+    }
+}
+
+// ماموریت روزانه: progress lives on the primary like wallet/rating.
+use crate::repo::MissionRepository;
+
+#[async_trait]
+impl MissionRepository for RemoteAccountRepo {
+    async fn record_match_missions(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        day_key: &str,
+    ) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .post(
+                "/internal/missions/record",
+                serde_json::json!({
+                    "match_id": match_id, "game": game,
+                    "players": players, "winner_team": winner_team,
+                    "day": day_key,
+                }),
+                3, // idempotent on match_id
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn mission_counters(
+        &self,
+        user_id: Uuid,
+        day_keys: &[String],
+    ) -> RepoResult<crate::missions::MissionCounters> {
+        self.post(
+            "/internal/missions/counters",
+            serde_json::json!({ "user_id": user_id, "days": day_keys }),
+            2,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl crate::repo::AdminRepository for RemoteAccountRepo {
+    async fn admin_stats(&self, now: i64) -> RepoResult<crate::repo::AdminStats> {
+        self.admin_call("stats", serde_json::json!({ "now": now }), 2).await
+    }
+    async fn admin_list_users(&self, query: &str, limit: i64, offset: i64, sort: &str, filter: &str)
+        -> RepoResult<Vec<crate::repo::AdminUser>> {
+        self.admin_call("users", serde_json::json!({
+            "q": query, "limit": limit, "offset": offset, "sort": sort, "filter": filter }), 2).await
+    }
+    async fn admin_trends(&self, now: i64, days: i64) -> RepoResult<Vec<crate::repo::AdminTrendDay>> {
+        self.admin_call("trends", serde_json::json!({ "now": now, "days": days }), 2).await
+    }
+    async fn admin_user_detail(&self, id: Uuid) -> RepoResult<Option<crate::repo::AdminUserDetail>> {
+        self.admin_call("user_detail", serde_json::json!({ "id": id }), 2).await
+    }
+    async fn admin_reports(&self, limit: i64) -> RepoResult<Vec<crate::repo::AdminReport>> {
+        self.admin_call("reports", serde_json::json!({ "limit": limit }), 2).await
+    }
+    async fn admin_set_report_status(&self, id: Uuid, status: &str) -> RepoResult<bool> {
+        self.admin_call("report_status", serde_json::json!({ "id": id, "status": status }), 0).await
+    }
+    async fn admin_audit_list(&self, limit: i64) -> RepoResult<Vec<crate::repo::AdminAudit>> {
+        self.admin_call("audit_list", serde_json::json!({ "limit": limit }), 2).await
+    }
+    async fn admin_audit_add(&self, action: &str, detail: &str) -> RepoResult<()> {
+        let _: serde_json::Value = self.admin_call("audit_add",
+            serde_json::json!({ "action": action, "detail": detail }), 0).await?;
+        Ok(())
+    }
+    async fn admin_set_banned(&self, id: Uuid, banned: bool, reason: Option<&str>, until: Option<i64>)
+        -> RepoResult<bool> {
+        self.admin_call("set_banned", serde_json::json!({
+            "id": id, "banned": banned, "reason": reason, "until": until }), 0).await
+    }
+    async fn admin_is_banned(&self, id: Uuid) -> RepoResult<bool> {
+        self.admin_call("is_banned", serde_json::json!({ "id": id }), 2).await
+    }
+    async fn admin_touch_last_seen(&self, id: Uuid, now: i64) -> RepoResult<()> {
+        let _: serde_json::Value = self.admin_call("touch",
+            serde_json::json!({ "id": id, "now": now }), 0).await?;
+        Ok(())
+    }
+    async fn list_news(&self, limit: i64) -> RepoResult<Vec<crate::repo::NewsItem>> {
+        self.admin_call("list_news", serde_json::json!({ "limit": limit }), 2).await
+    }
+    async fn admin_list_news(&self, limit: i64) -> RepoResult<Vec<crate::repo::NewsItem>> {
+        self.admin_call("admin_list_news", serde_json::json!({ "limit": limit }), 2).await
+    }
+    async fn create_news(&self, title: &str, body: &str, publish_at: Option<i64>, expires_at: Option<i64>)
+        -> RepoResult<crate::repo::NewsItem> {
+        self.admin_call("create_news", serde_json::json!({
+            "title": title, "body": body, "publish_at": publish_at, "expires_at": expires_at }), 0).await
+    }
+    async fn delete_news(&self, id: Uuid) -> RepoResult<bool> {
+        self.admin_call("delete_news", serde_json::json!({ "id": id }), 0).await
+    }
+    async fn list_user_news(&self, user_id: Uuid, limit: i64)
+        -> RepoResult<Vec<crate::repo::NewsItem>> {
+        self.admin_call("list_user_news",
+            serde_json::json!({ "user_id": user_id, "limit": limit }), 2).await
+    }
+    async fn admin_shop(&self) -> RepoResult<crate::repo::AdminShop> {
+        self.admin_call("shop", serde_json::json!({}), 2).await
+    }
+    async fn admin_shop_set_price(&self, item_id: &str, price: i64) -> RepoResult<bool> {
+        self.admin_call("shop_set_price",
+            serde_json::json!({ "item_id": item_id, "price": price }), 0).await
+    }
+    async fn admin_shop_set_active(&self, item_id: &str, active: bool) -> RepoResult<bool> {
+        self.admin_call("shop_set_active",
+            serde_json::json!({ "item_id": item_id, "active": active }), 0).await
+    }
+    async fn admin_shop_grant(&self, user_id: Uuid, item_id: &str) -> RepoResult<bool> {
+        self.admin_call("shop_grant",
+            serde_json::json!({ "user_id": user_id, "item_id": item_id }), 0).await
+    }
+    async fn admin_shop_refund(&self, ledger_id: Uuid) -> RepoResult<(Uuid, String, i64)> {
+        self.admin_call("shop_refund",
+            serde_json::json!({ "ledger_id": ledger_id }), 0).await
     }
 }

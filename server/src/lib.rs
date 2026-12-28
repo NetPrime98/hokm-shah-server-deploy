@@ -9,6 +9,7 @@
 //! `docs/protocol.md`.
 
 pub mod app;
+pub mod missions;
 pub mod auth;
 pub mod chat;
 pub mod client_logs;

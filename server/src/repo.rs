@@ -375,6 +375,11 @@ pub trait WalletRepository: Send + Sync {
     /// Grants a catalog item (inventory). Idempotent.
     async fn grant_item(&self, user_id: Uuid, item_id: &str) -> RepoResult<()>;
     async fn inventory(&self, user_id: Uuid) -> RepoResult<Vec<String>>;
+
+    /// Server catalog row for an item (price authority), if known.
+    async fn catalog_item(&self, item_id: &str) -> RepoResult<Option<CatalogItem>>;
+    /// Whole catalog (app + admin panel).
+    async fn catalog(&self) -> RepoResult<Vec<CatalogItem>>;
     /// Atomically buys a شاهی shop item: (new balance, already owned).
     /// Already-owned is a no-charge success; insufficient funds errors.
     async fn purchase_item(
@@ -383,6 +388,28 @@ pub trait WalletRepository: Send + Sync {
         item_id: &str,
         price_shahi: i64,
     ) -> RepoResult<(i64, bool)>;
+}
+
+/// ماموریت روزانه (daily missions, owner 2026-12-27): progress is
+/// recorded server-side from finished online matches only.
+/// Idempotent on match id. See missions.rs.
+#[async_trait]
+pub trait MissionRepository: Send + Sync {
+    async fn record_match_missions(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        day_key: &str,
+    ) -> RepoResult<()>;
+    /// Counters for one user on the given Tehran day keys
+    /// (missing days count as zero), summed.
+    async fn mission_counters(
+        &self,
+        user_id: Uuid,
+        day_keys: &[String],
+    ) -> RepoResult<crate::missions::MissionCounters>;
 }
 
 /// A player report (chat/moderation hook).
@@ -486,6 +513,88 @@ pub struct NewsItem {
     pub expires_at: Option<i64>,
 }
 
+
+/// One shop catalog row (owner 2026-12-28 admin shop section).
+/// Server is price authority: شاهی items are bought against this
+/// price/active flag; اشرفی items are offline in the app, listed
+/// here for the panel (sales data for them does not exist server-side).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogItem {
+    pub id: String, pub name_fa: String, pub item_type: String,
+    pub currency: String, pub price: i64, pub active: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminShopItem {
+    #[serde(flatten)] pub item: CatalogItem,
+    pub owners: i64, pub sales: i64, pub revenue_shahi: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminPurchase {
+    pub ledger_id: Uuid, pub user_id: Uuid,
+    pub username: Option<String>, pub display_name: String,
+    pub item_id: String, pub price_shahi: i64,
+    pub created_at: i64, pub refunded: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdminTopBuyer {
+    pub user_id: Uuid, pub username: Option<String>,
+    pub display_name: String, pub purchases: i64, pub spent_shahi: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AdminShop {
+    pub items: Vec<AdminShopItem>,
+    pub recent_purchases: Vec<AdminPurchase>,
+    pub top_buyers: Vec<AdminTopBuyer>,
+    pub total_sales: i64, pub total_revenue_shahi: i64,
+}
+/// Default catalog seed (id, name_fa, type, currency, price),
+/// mirroring the app ShopCatalog; admin edits persist over it.
+pub const DEFAULT_CATALOG: &[(&str, &str, &str, &str, i64)] = &[
+    ("deck_achaemenid", "دسته هخامنشی", "deck", "shahi", 400),
+    ("deck_parthian", "دسته اشکانی", "deck", "ashrafi", 800),
+    ("deck_sassanid", "دسته ساسانی", "deck", "shahi", 400),
+    ("deck_safavid", "دسته صفوی", "deck", "ashrafi", 1000),
+    ("deck_qajar", "دسته قاجاری", "deck", "ashrafi", 800),
+    ("deck_pahlavi", "دسته پهلوی", "deck", "shahi", 400),
+    ("deck_isfahan", "دسته کاشی اصفهان", "deck", "ashrafi", 600),
+    ("deck_garden", "دسته باغ ایرانی", "deck", "ashrafi", 600),
+    ("deck_simorgh", "دسته سیمرغ و شب", "deck", "ashrafi", 800),
+    ("deck_kilim", "دسته گلیم قشقایی", "deck", "ashrafi", 700),
+    ("deck_classic", "دسته کلاسیک", "deck", "ashrafi", 0),
+    ("deck_minimal", "دسته مینیمال سفید", "deck", "ashrafi", 0),
+    ("table_wooden", "میز چوبی شاهی", "table", "ashrafi", 0),
+    ("table_isfahan_tile", "میز کاشی اصفهان", "table", "ashrafi", 700),
+    ("table_red_carpet", "میز فرش قرمز", "table", "ashrafi", 800),
+    ("table_iranian_garden", "میز باغ ایرانی", "table", "ashrafi", 700),
+    ("table_royal_night", "میز شب سلطنتی", "table", "shahi", 350),
+    ("table_hybrid_ancient", "میز باستانی", "table", "ashrafi", 1000),
+    ("table_hybrid_achaemenid", "میز هخامنشی", "table", "ashrafi", 1000),
+    ("table_hybrid_sassanid", "میز ساسانی", "table", "ashrafi", 1000),
+    ("table_hybrid_yalda", "میز یلدا", "table", "ashrafi", 1200),
+    ("table_hybrid_nowruz", "میز نوروز", "table", "ashrafi", 1200),
+    ("table_hybrid_pahlavi", "میز پهلوی", "table", "ashrafi", 1400),
+    ("frame_gold", "قاب طلایی", "frame", "ashrafi", 500),
+    ("frame_jeweled", "قاب جواهرنشان", "frame", "shahi", 300),
+    ("frame_anim_wave", "قاب متحرک موج فیروزه", "frame", "ashrafi", 900),
+    ("frame_anim_gold", "قاب متحرک برق طلا", "frame", "ashrafi", 1000),
+    ("frame_anim_fire", "قاب متحرک شعله آتش", "frame", "ashrafi", 1200),
+    ("frame_anim_simorgh", "قاب متحرک بال سیمرغ", "frame", "shahi", 600),
+    ("frame_code_royal_sun", "قاب خورشید سلطنتی", "frame", "ashrafi", 1400),
+    ("frame_code_turquoise_girih", "قاب گره فیروزه‌ای", "frame", "ashrafi", 1600),
+    ("frame_code_simorgh_flame", "قاب شعله سیمرغ", "frame", "ashrafi", 1800),
+    ("frame_code_emerald_crown", "قاب تاج زمردی", "frame", "ashrafi", 2000),
+];
+pub fn default_catalog() -> Vec<CatalogItem> {
+    DEFAULT_CATALOG.iter().map(|(id, name, ty, cur, price)| CatalogItem {
+        id: id.to_string(), name_fa: name.to_string(),
+        item_type: ty.to_string(), currency: cur.to_string(),
+        price: *price, active: true,
+    }).collect()
+}
+
+pub const WELCOME_NEWS_TITLE: &str = "به حکم شاه خوش اومدی! 👑";
+pub const WELCOME_NEWS_BODY: &str = "سلام! خوش اومدی به حکم شاه. ۲۰۰ شاهی شروع بازی داری و هر روز هم ۵۰ شاهی جایزه روزانه می‌گیری. یه دست حکم یا شِلِم بزن و لذت ببر!";
+
 #[async_trait]
 pub trait AdminRepository: Send + Sync {
     async fn admin_stats(&self, now: i64) -> RepoResult<AdminStats>;
@@ -504,6 +613,16 @@ pub trait AdminRepository: Send + Sync {
     async fn admin_list_news(&self, limit: i64) -> RepoResult<Vec<NewsItem>>;
     async fn create_news(&self, title: &str, body: &str, publish_at: Option<i64>, expires_at: Option<i64>) -> RepoResult<NewsItem>;
     async fn delete_news(&self, id: Uuid) -> RepoResult<bool>;
+
+    async fn list_user_news(&self, user_id: Uuid, limit: i64) -> RepoResult<Vec<NewsItem>>;
+    async fn admin_shop(&self) -> RepoResult<AdminShop>;
+    async fn admin_shop_set_price(&self, item_id: &str, price: i64) -> RepoResult<bool>;
+    async fn admin_shop_set_active(&self, item_id: &str, active: bool) -> RepoResult<bool>;
+    /// Grant item to user; Ok(true)=newly granted, Ok(false)=already owned.
+    async fn admin_shop_grant(&self, user_id: Uuid, item_id: &str) -> RepoResult<bool>;
+    /// Refund one shop_purchase ledger row: credit back + remove
+    /// ownership, once only. Returns (user_id, item_id, amount).
+    async fn admin_shop_refund(&self, ledger_id: Uuid) -> RepoResult<(Uuid, String, i64)>;
 }
 
 #[async_trait]
@@ -537,11 +656,33 @@ pub struct InMemoryRepo {
     report_status: Mutex<HashMap<Uuid, String>>,
     audit: Mutex<Vec<AdminAudit>>,
     news: Mutex<Vec<NewsItem>>,
+    mission_progress: Mutex<HashMap<(Uuid, String), crate::missions::MissionCounters>>,
+    mission_applied: Mutex<std::collections::HashSet<Uuid>>,
+    catalog: Mutex<HashMap<String, CatalogItem>>,
+    user_news: Mutex<Vec<(Uuid, String, NewsItem)>>,
 }
 
 impl InMemoryRepo {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn push_welcome_news(&self, user_id: Uuid) {
+        let mut rows = self.user_news.lock().expect("repo lock");
+        if rows.iter().any(|(u, k, _)| *u == user_id && k == "welcome") { return; }
+        rows.push((user_id, "welcome".to_string(), NewsItem {
+            id: Uuid::new_v4(), title: WELCOME_NEWS_TITLE.to_string(),
+            body: WELCOME_NEWS_BODY.to_string(), created_at: now_unix(),
+            publish_at: None, expires_at: None,
+        }));
+    }
+
+    fn catalog_map(&self) -> HashMap<String, CatalogItem> {
+        let mut catalog = self.catalog.lock().expect("repo lock");
+        if catalog.is_empty() {
+            for item in default_catalog() { catalog.insert(item.id.clone(), item); }
+        }
+        catalog.clone()
     }
 
     /// Number of stored matches (test/diagnostic helper).
@@ -573,6 +714,7 @@ impl UserRepository for InMemoryRepo {
             .lock()
             .expect("repo lock")
             .insert(user.id, user.clone());
+        self.push_welcome_news(user.id);
         Ok(user)
     }
 
@@ -604,6 +746,8 @@ impl UserRepository for InMemoryRepo {
             username_changed_at: None,
         };
         users.insert(user.id, user.clone());
+        drop(users);
+        self.push_welcome_news(user.id);
         Ok(user)
     }
 
@@ -628,6 +772,8 @@ impl UserRepository for InMemoryRepo {
             username_changed_at: None,
         };
         users.insert(user.id, user.clone());
+        drop(users);
+        self.push_welcome_news(user.id);
         Ok(user)
     }
 
@@ -652,6 +798,8 @@ impl UserRepository for InMemoryRepo {
             username_changed_at: None,
         };
         users.insert(user.id, user.clone());
+        drop(users);
+        self.push_welcome_news(user.id);
         Ok(user)
     }
 
@@ -977,6 +1125,16 @@ impl WalletRepository for InMemoryRepo {
             .unwrap_or_default())
     }
 
+
+    async fn catalog_item(&self, item_id: &str) -> RepoResult<Option<CatalogItem>> {
+        Ok(self.catalog_map().get(item_id).cloned())
+    }
+    async fn catalog(&self) -> RepoResult<Vec<CatalogItem>> {
+        let mut items: Vec<CatalogItem> = self.catalog_map().values().cloned().collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(items)
+    }
+
     async fn purchase_item(
         &self,
         user_id: Uuid,
@@ -1052,6 +1210,53 @@ impl InMemoryRepo {
         Ok(balance)
     }
 }
+
+#[async_trait]
+impl MissionRepository for InMemoryRepo {
+    async fn record_match_missions(
+        &self,
+        match_id: Uuid,
+        game: &str,
+        players: &serde_json::Value,
+        winner_team: i16,
+        day_key: &str,
+    ) -> RepoResult<()> {
+        if !self.mission_applied.lock().expect("repo lock").insert(match_id) {
+            return Ok(());
+        }
+        let mut progress = self.mission_progress.lock().expect("repo lock");
+        for (seat, user_id) in human_seats(players) {
+            let c = progress.entry((user_id, day_key.to_string())).or_default();
+            c.played += 1;
+            if (seat as i16) % 2 == winner_team {
+                c.won += 1;
+                match game {
+                    "hokm" => c.won_hokm += 1,
+                    "shelem" => c.won_shelem += 1,
+                    "haft" => c.won_haft += 1,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn mission_counters(
+        &self,
+        user_id: Uuid,
+        day_keys: &[String],
+    ) -> RepoResult<crate::missions::MissionCounters> {
+        let progress = self.mission_progress.lock().expect("repo lock");
+        let mut total = crate::missions::MissionCounters::default();
+        for day in day_keys {
+            if let Some(c) = progress.get(&(user_id, day.clone())) {
+                total.add(c);
+            }
+        }
+        Ok(total)
+    }
+}
+
 
 #[async_trait]
 impl ModerationRepository for InMemoryRepo {
@@ -1288,6 +1493,128 @@ impl AdminRepository for InMemoryRepo {
         rows.retain(|n| n.id != id);
         Ok(rows.len() != before)
     }
+    async fn list_user_news(&self, user_id: Uuid, limit: i64) -> RepoResult<Vec<NewsItem>> {
+        let mut rows: Vec<NewsItem> = self.user_news.lock().expect("repo lock")
+            .iter().filter(|(u, _, _)| *u == user_id)
+            .map(|(_, _, n)| n.clone()).collect();
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        rows.truncate(limit.clamp(1, 100) as usize);
+        Ok(rows)
+    }
+    async fn admin_shop(&self) -> RepoResult<AdminShop> {
+        let catalog = self.catalog_map();
+        let ledger = self.ledger.lock().expect("repo lock").clone();
+        let inventory = self.inventory.lock().expect("repo lock").clone();
+        let users = self.users.lock().expect("repo lock").clone();
+        let refunded_ids: std::collections::HashSet<String> = ledger.iter()
+            .filter(|e| e.reason == "shop_refund")
+            .filter_map(|e| e.reference.clone()).collect();
+        let purchases: Vec<&LedgerEntry> = ledger.iter()
+            .filter(|e| e.reason == "shop_purchase").collect();
+        let mut items: Vec<AdminShopItem> = catalog.values().cloned().map(|item| {
+            let sales_rows: Vec<&&LedgerEntry> = purchases.iter()
+                .filter(|e| e.reference.as_deref() == Some(item.id.as_str())).collect();
+            let revenue: i64 = sales_rows.iter()
+                .filter(|e| !refunded_ids.contains(&e.id.to_string()))
+                .map(|e| -e.delta_shahi).sum();
+            AdminShopItem {
+                owners: inventory.values().filter(|v| v.contains(&item.id)).count() as i64,
+                sales: sales_rows.len() as i64,
+                revenue_shahi: revenue,
+                item,
+            }
+        }).collect();
+        items.sort_by(|a, b| a.item.item_type.cmp(&b.item.item_type)
+            .then(a.item.id.cmp(&b.item.id)));
+        let mut recent: Vec<AdminPurchase> = purchases.iter().map(|e| {
+            let u = users.get(&e.user_id);
+            AdminPurchase {
+                ledger_id: e.id, user_id: e.user_id,
+                username: u.and_then(|u| u.username.clone()),
+                display_name: u.map(|u| u.display_name.clone()).unwrap_or_default(),
+                item_id: e.reference.clone().unwrap_or_default(),
+                price_shahi: -e.delta_shahi, created_at: e.created_at,
+                refunded: refunded_ids.contains(&e.id.to_string()),
+            }
+        }).collect();
+        recent.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        recent.truncate(100);
+        let mut by_user: HashMap<Uuid, (i64, i64)> = HashMap::new();
+        for e in &purchases {
+            let row = by_user.entry(e.user_id).or_default();
+            row.0 += 1; row.1 += -e.delta_shahi;
+        }
+        let mut top: Vec<AdminTopBuyer> = by_user.into_iter().map(|(user_id, (n, spent))| {
+            let u = users.get(&user_id);
+            AdminTopBuyer { user_id,
+                username: u.and_then(|u| u.username.clone()),
+                display_name: u.map(|u| u.display_name.clone()).unwrap_or_default(),
+                purchases: n, spent_shahi: spent }
+        }).collect();
+        top.sort_by(|a, b| b.spent_shahi.cmp(&a.spent_shahi));
+        top.truncate(20);
+        Ok(AdminShop {
+            total_sales: purchases.len() as i64,
+            total_revenue_shahi: items.iter().map(|i| i.revenue_shahi).sum(),
+            items, recent_purchases: recent, top_buyers: top,
+        })
+    }
+    async fn admin_shop_set_price(&self, item_id: &str, price: i64) -> RepoResult<bool> {
+        let mut catalog = self.catalog.lock().expect("repo lock");
+        if catalog.is_empty() { for i in default_catalog() { catalog.insert(i.id.clone(), i); } }
+        match catalog.get_mut(item_id) {
+            Some(item) => { item.price = price; Ok(true) }
+            None => Ok(false),
+        }
+    }
+    async fn admin_shop_set_active(&self, item_id: &str, active: bool) -> RepoResult<bool> {
+        let mut catalog = self.catalog.lock().expect("repo lock");
+        if catalog.is_empty() { for i in default_catalog() { catalog.insert(i.id.clone(), i); } }
+        match catalog.get_mut(item_id) {
+            Some(item) => { item.active = active; Ok(true) }
+            None => Ok(false),
+        }
+    }
+    async fn admin_shop_grant(&self, user_id: Uuid, item_id: &str) -> RepoResult<bool> {
+        if !self.users.lock().expect("repo lock").contains_key(&user_id) {
+            return Err(RepoError("unknown user".into()));
+        }
+        if self.catalog_item(item_id).await?.is_none() {
+            return Err(RepoError("unknown item".into()));
+        }
+        let mut inventory = self.inventory.lock().expect("repo lock");
+        let items = inventory.entry(user_id).or_default();
+        if items.iter().any(|i| i == item_id) { return Ok(false); }
+        items.push(item_id.to_string());
+        Ok(true)
+    }
+    async fn admin_shop_refund(&self, ledger_id: Uuid) -> RepoResult<(Uuid, String, i64)> {
+        let mut wallets = self.wallets.lock().expect("repo lock");
+        let mut ledger = self.ledger.lock().expect("repo lock");
+        let mut inventory = self.inventory.lock().expect("repo lock");
+        let purchase = ledger.iter()
+            .find(|e| e.id == ledger_id && e.reason == "shop_purchase")
+            .cloned().ok_or_else(|| RepoError("unknown purchase".into()))?;
+        if ledger.iter().any(|e| e.reason == "shop_refund"
+            && e.reference.as_deref() == Some(&ledger_id.to_string())) {
+            return Err(RepoError("already refunded".into()));
+        }
+        let amount = -purchase.delta_shahi;
+        let item_id = purchase.reference.clone().unwrap_or_default();
+        let balance = wallets.get(&purchase.user_id).copied().unwrap_or(0) + amount;
+        wallets.insert(purchase.user_id, balance);
+        ledger.push(LedgerEntry {
+            id: Uuid::new_v4(), user_id: purchase.user_id,
+            delta_shahi: amount, balance_after: balance,
+            reason: "shop_refund".to_string(),
+            reference: Some(ledger_id.to_string()),
+            created_at: now_unix(),
+        });
+        if let Some(items) = inventory.get_mut(&purchase.user_id) {
+            items.retain(|i| i != &item_id);
+        }
+        Ok((purchase.user_id, item_id, amount))
+    }
 }
 
 /// In-memory presence store (tests / local dev).
@@ -1359,6 +1686,44 @@ mod tests {
         repo.apply_bot_learning(mid, "hokm", &players, 0, &serde_json::json!([7,2]), &log).await.unwrap();
         repo.apply_bot_learning(mid, "hokm", &players, 0, &serde_json::json!([7,2]), &log).await.unwrap();
         assert_eq!(repo.bot_profile(user, "hokm").await.unwrap().games, 9);
+    }
+
+
+    #[tokio::test]
+    async fn admin_shop_price_grant_refund_and_welcome_once() {
+        let repo = InMemoryRepo::new();
+        let user = repo.create_user("مهران").await.unwrap();
+        // Welcome letter exactly once; re-login (get_or_create) no dup.
+        assert_eq!(repo.list_user_news(user.id, 10).await.unwrap().len(), 1);
+        let again = repo.get_or_create_device_user("dev-welcome-1", "مهران").await.unwrap();
+        let again2 = repo.get_or_create_device_user("dev-welcome-1", "مهران").await.unwrap();
+        assert_eq!(again.id, again2.id);
+        assert_eq!(repo.list_user_news(again.id, 10).await.unwrap().len(), 1);
+        // Existing user created before feature: no welcome row.
+        assert!(repo.list_user_news(Uuid::new_v4(), 10).await.unwrap().is_empty());
+        // Price edit is the catalog authority.
+        assert!(repo.admin_shop_set_price("deck_achaemenid", 450).await.unwrap());
+        assert_eq!(repo.catalog_item("deck_achaemenid").await.unwrap().unwrap().price, 450);
+        assert!(repo.admin_shop_set_active("deck_achaemenid", false).await.unwrap());
+        assert!(!repo.catalog_item("deck_achaemenid").await.unwrap().unwrap().active);
+        assert!(!repo.admin_shop_set_price("nope", 1).await.unwrap());
+        // Grant once, second is already-owned.
+        assert!(repo.admin_shop_grant(user.id, "frame_jeweled").await.unwrap());
+        assert!(!repo.admin_shop_grant(user.id, "frame_jeweled").await.unwrap());
+        assert!(repo.admin_shop_grant(Uuid::new_v4(), "frame_jeweled").await.is_err());
+        // Purchase then refund once only; balance and ownership restored.
+        repo.credit(user.id, 500, "starter", Some("starter")).await.unwrap();
+        assert_eq!(repo.purchase_item(user.id, "deck_sassanid", 400).await.unwrap(), (100, false));
+        let shop = repo.admin_shop().await.unwrap();
+        assert_eq!(shop.total_sales, 1);
+        assert_eq!(shop.total_revenue_shahi, 400);
+        let ledger_id = shop.recent_purchases[0].ledger_id;
+        let (uid, item, amount) = repo.admin_shop_refund(ledger_id).await.unwrap();
+        assert_eq!((uid, item.as_str(), amount), (user.id, "deck_sassanid", 400));
+        assert_eq!(repo.balance(user.id).await.unwrap(), 500);
+        assert!(!repo.inventory(user.id).await.unwrap().contains(&"deck_sassanid".to_string()));
+        assert!(repo.admin_shop_refund(ledger_id).await.is_err());
+        assert_eq!(repo.admin_shop().await.unwrap().total_revenue_shahi, 0);
     }
 
     #[tokio::test]
