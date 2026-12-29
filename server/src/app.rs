@@ -3897,7 +3897,7 @@ async fn internal_wheel_record(
 /// The ledger reference makes it idempotent on the account primary,
 /// so reopening the app (or switching gameplay servers) can never
 /// grant it twice for the same day.
-const DAILY_REWARD_SHAHI: i64 = 50;
+const DAILY_REWARD_SHAHI: i64 = 0; // owner 2026-12-29: moved to missions حضور (۲۰), manual claim
 
 fn tehran_day_key(unix_seconds: i64) -> String {
     // Iran is UTC+03:30 year-round (no DST since 2023).

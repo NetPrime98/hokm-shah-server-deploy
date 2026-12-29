@@ -640,7 +640,7 @@ pub fn default_catalog() -> Vec<CatalogItem> {
 }
 
 pub const WELCOME_NEWS_TITLE: &str = "به حکم شاه خوش اومدی! 👑";
-pub const WELCOME_NEWS_BODY: &str = "سلام! خوش اومدی به حکم شاه. ۲۰۰ شاهی شروع بازی داری و هر روز هم ۵۰ شاهی جایزه روزانه می‌گیری. یه دست حکم یا شِلِم بزن و لذت ببر!";
+pub const WELCOME_NEWS_BODY: &str = "سلام! خوش اومدی به حکم شاه. ۲۰۰ شاهی شروع بازی داری و هر روز هم از بخش ماموریت‌ها ۲۰ شاهی حضور روزانه بگیر. یه دست حکم یا شِلِم بزن و لذت ببر!";
 
 #[async_trait]
 pub trait AdminRepository: Send + Sync {

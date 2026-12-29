@@ -9,7 +9,7 @@
 //! Reward mix (owner 2026-12-28: «ترکیبی از اشرفی و شاهی باشه»,
 //! after «اینطوری که کسی از ما دیگه شاهی نمیخره»): mostly اشرفی
 //! (offline/phone currency) with a little شاهی. Free شاهی from
-//! missions is capped at ۴۵/day; شاهی mainly comes from purchase
+//! missions is capped at ۴۵/day including the ۲۰ حضور mission; شاهی mainly comes from purchase
 //! and invite. The اشرفی part is applied by the client once per
 //! claim reference (server records the claim; see Stores.kt).
 //!
@@ -50,6 +50,7 @@ impl MissionCounters {
             Metric::WonShelem => self.won_shelem,
             Metric::WonHaft => self.won_haft,
             Metric::Referrals => self.referrals,
+            Metric::CheckIn => 1,
         }
     }
 }
@@ -62,6 +63,10 @@ pub enum Metric {
     WonShelem,
     WonHaft,
     Referrals,
+    /// Daily حضور: opening the missions page that day is the
+    /// presence; claim is manual (owner 2026-12-29, replaces the
+    /// automatic ۵۰ daily login reward with ۲۰ in missions).
+    CheckIn,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -97,27 +102,28 @@ pub fn week_day_numbers(day_number: i64) -> Vec<i64> {
     (start..start + 7).collect()
 }
 
-/// The three daily missions for a Tehran day number. Rotation:
+/// The daily missions (حضور + three rotating) for a Tehran day number. Rotation:
 /// play mission alternates 3/5 matches, win mission alternates
 /// 2/3 wins, special mission cycles game wins + invite.
 pub fn daily_missions(day_number: i64) -> Vec<MissionDef> {
     let play = if day_number.rem_euclid(2) == 0 {
-        MissionDef { id: "play3", title_fa: "۳ دست آنلاین بازی کن", target: 3, reward_shahi: 10, reward_ashrafi: 50, metric: Metric::Played, weekly: false }
+        MissionDef { id: "play3", title_fa: "۳ دست آنلاین بازی کن", target: 3, reward_shahi: 5, reward_ashrafi: 50, metric: Metric::Played, weekly: false }
     } else {
-        MissionDef { id: "play5", title_fa: "۵ دست آنلاین بازی کن", target: 5, reward_shahi: 10, reward_ashrafi: 80, metric: Metric::Played, weekly: false }
+        MissionDef { id: "play5", title_fa: "۵ دست آنلاین بازی کن", target: 5, reward_shahi: 5, reward_ashrafi: 80, metric: Metric::Played, weekly: false }
     };
     let win = if day_number.rem_euclid(2) == 0 {
-        MissionDef { id: "win2", title_fa: "۲ دست آنلاین ببر", target: 2, reward_shahi: 15, reward_ashrafi: 80, metric: Metric::Won, weekly: false }
+        MissionDef { id: "win2", title_fa: "۲ دست آنلاین ببر", target: 2, reward_shahi: 10, reward_ashrafi: 80, metric: Metric::Won, weekly: false }
     } else {
-        MissionDef { id: "win3", title_fa: "۳ دست آنلاین ببر", target: 3, reward_shahi: 20, reward_ashrafi: 100, metric: Metric::Won, weekly: false }
+        MissionDef { id: "win3", title_fa: "۳ دست آنلاین ببر", target: 3, reward_shahi: 10, reward_ashrafi: 100, metric: Metric::Won, weekly: false }
     };
     let special = match day_number.rem_euclid(4) {
-        0 => MissionDef { id: "win_hokm", title_fa: "یه دست حکم آنلاین ببر", target: 1, reward_shahi: 15, reward_ashrafi: 80, metric: Metric::WonHokm, weekly: false },
-        1 => MissionDef { id: "win_shelem", title_fa: "یه دست شِلِم آنلاین ببر", target: 1, reward_shahi: 15, reward_ashrafi: 80, metric: Metric::WonShelem, weekly: false },
-        2 => MissionDef { id: "win_haft", title_fa: "یه دست هفت‌وچهار آنلاین ببر", target: 1, reward_shahi: 15, reward_ashrafi: 80, metric: Metric::WonHaft, weekly: false },
-        _ => MissionDef { id: "invite1", title_fa: "یه دوستت رو بیار تو بازی", target: 1, reward_shahi: 15, reward_ashrafi: 100, metric: Metric::Referrals, weekly: false },
+        0 => MissionDef { id: "win_hokm", title_fa: "یه دست حکم آنلاین ببر", target: 1, reward_shahi: 10, reward_ashrafi: 80, metric: Metric::WonHokm, weekly: false },
+        1 => MissionDef { id: "win_shelem", title_fa: "یه دست شِلِم آنلاین ببر", target: 1, reward_shahi: 10, reward_ashrafi: 80, metric: Metric::WonShelem, weekly: false },
+        2 => MissionDef { id: "win_haft", title_fa: "یه دست هفت‌وچهار آنلاین ببر", target: 1, reward_shahi: 10, reward_ashrafi: 80, metric: Metric::WonHaft, weekly: false },
+        _ => MissionDef { id: "invite1", title_fa: "یه دوستت رو بیار تو بازی", target: 1, reward_shahi: 10, reward_ashrafi: 100, metric: Metric::Referrals, weekly: false },
     };
-    vec![play, win, special]
+    let checkin = MissionDef { id: "checkin", title_fa: "حضور روزانه؛ امروز اومدی تو بازی", target: 1, reward_shahi: 20, reward_ashrafi: 0, metric: Metric::CheckIn, weekly: false };
+    vec![checkin, play, win, special]
 }
 
 /// The weekly mission (same every week for now).
@@ -185,15 +191,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn three_daily_plus_weekly_and_rotation() {
+    fn checkin_plus_three_daily_plus_weekly_and_rotation() {
         for day in 20_000..20_014 {
             let ms = missions_for_day(day);
-            assert_eq!(ms.len(), 4);
-            assert_eq!(ms.iter().filter(|m| !m.weekly).count(), 3);
-            assert!(ms[3].weekly);
+            assert_eq!(ms.len(), 5);
+            assert_eq!(ms.iter().filter(|m| !m.weekly).count(), 4);
+            assert!(ms[4].weekly);
         }
         // Special mission cycles through all four kinds.
-        let specials: Vec<&str> = (0..4).map(|d| daily_missions(20_000 + d)[2].id).collect();
+        let specials: Vec<&str> = (0..4).map(|d| daily_missions(20_000 + d)[3].id).collect();
         assert_eq!(specials.len(), 4);
         assert!(specials.contains(&"invite1"));
     }
@@ -206,9 +212,11 @@ mod tests {
             let daily = daily_missions(day);
             let shahi: i64 = daily.iter().map(|m| m.reward_shahi).sum();
             let ashrafi: i64 = daily.iter().map(|m| m.reward_ashrafi).sum();
-            assert!(shahi <= 50, "day {day}: {shahi} free shahi");
+            assert!(shahi <= 45, "day {day}: {shahi} free shahi");
+            assert_eq!(daily[0].id, "checkin");
+            assert_eq!(daily[0].reward_shahi, 20);
             assert!(ashrafi >= 200, "day {day}: {ashrafi} ashrafi");
-            assert!(daily.iter().all(|m| m.reward_ashrafi > m.reward_shahi));
+            assert!(daily[1..].iter().all(|m| m.reward_ashrafi > m.reward_shahi));
         }
         let weekly = weekly_mission();
         assert_eq!(weekly.reward_ashrafi, 300);
@@ -237,7 +245,7 @@ mod tests {
         let v = mission_view(&ms[0], &daily, &weekly, false);
         assert!(v.done);
         assert_eq!(v.progress, v.target);
-        let w = mission_view(&ms[3], &daily, &weekly, false);
+        let w = mission_view(&ms[4], &daily, &weekly, false);
         assert_eq!(w.progress, 9);
         assert!(!w.done);
         assert_ne!(
@@ -245,8 +253,8 @@ mod tests {
             claim_reference("2026-12-29", 100, &ms[0])
         );
         assert_eq!(
-            claim_reference("2026-12-28", 100, &ms[3]),
-            claim_reference("2027-01-01", 100, &ms[3])
+            claim_reference("2026-12-28", 100, &ms[4]),
+            claim_reference("2027-01-01", 100, &ms[4])
         );
     }
 }
